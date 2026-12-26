@@ -20,9 +20,10 @@ use crate::hydrology::{HydrologyConfig, HydrologyResult, solve_hydrology};
 use crate::noise::FractalParams;
 use crate::tectonics::{
     BlendMode, CanyonMeanderConfig, LochConfig, StrataConfig, TectonicConfig, VolcanoConfig,
-    apply_canyon_meander, apply_domain_warp, apply_fbm, apply_glacial_valley,
-    apply_highland_escarpment, apply_island_archipelago, apply_ridged, apply_river_or_loch_basin,
-    apply_strata_terrace, apply_swiss, apply_tectonic_voronoi, apply_volcano_caldera,
+    apply_canyon_meander, apply_canyon_river_ribbon, apply_domain_warp, apply_fbm,
+    apply_glacial_valley, apply_highland_escarpment, apply_island_archipelago, apply_ridged,
+    apply_river_or_loch_basin, apply_strata_terrace, apply_swiss, apply_tectonic_voronoi,
+    apply_volcano_caldera,
 };
 use std::collections::HashMap;
 use std::time::Instant;
@@ -76,7 +77,8 @@ pub fn preset_dsl(name: &str, resolution: usize, seed_override: Option<u32>) -> 
                 "| erode_glacial snowline=1500 strength=0.78 iters=24\n",
                 "| erode_sw iters={sw_iters} rain=0.022 evap=0.015 kc=5.2 ks=0.42 kd=0.30\n",
                 "| erode_drop count={drops} radius=3 inertia=0.26 cap=9.2 erode=0.40\n",
-                "| ridged freq=9.5 oct=4 lac=2.18 gain=0.50 sharp=2.3 amp=115 mode=add\n",
+                "| ridged freq=9.5 oct=4 lac=2.18 gain=0.50 sharp=2.3 amp=125 mode=add\n",
+                "| erode_wind iters=20 azimuth=305 strength=0.30 carry=1.5\n",
                 "| thermal iters=60 talus=32 rock=56 rate=0.34\n",
                 "| hydro fill_lakes=true min_lake=6.0 max_lake=95 min_flow=520 carve=16 wf_slope=36 wf_flow=4200\n",
                 "| biome theme=alpine snowline=0.42 timberline=0.44 moisture=1.18\n",
@@ -98,7 +100,9 @@ pub fn preset_dsl(name: &str, resolution: usize, seed_override: Option<u32>) -> 
                 "| erode_sw iters={sw_iters} rain=0.016 evap=0.018 kc=4.8 ks=0.42 kd=0.28\n",
                 "| erode_drop count={drops} radius=3 inertia=0.20 cap=8.2 erode=0.38\n",
                 "| thermal iters=52 talus=31 rock=64 rate=0.30\n",
+                "| erode_wind iters=26 azimuth=290 strength=0.42 carry=1.8\n",
                 "| hydro fill_lakes=false min_lake=8.0 max_lake=20 min_flow=420 carve=18 wf_slope=48 wf_flow=99999999\n",
+                "| canyon_river floor=0.026 meander=0.22 freq=1.15 depth=9.5\n",
                 "| biome theme=canyon snowline=1.40 timberline=0.22 moisture=0.32\n",
                 "| scatter min_dist=44 max=9000\n"
             ),
@@ -467,6 +471,19 @@ pub fn execute_pipeline(
                         tributaries: get_f32(&st.args, "tribs", 0.68),
                         seed: stage_seed,
                     },
+                );
+            }
+            "canyon_river" => {
+                apply_canyon_river_ribbon(
+                    &mut hf,
+                    CanyonMeanderConfig {
+                        floor_width: get_f32(&st.args, "floor", 0.026),
+                        meander_amp: get_f32(&st.args, "meander", 0.22),
+                        meander_freq: get_f32(&st.args, "freq", 1.15),
+                        seed: stage_seed,
+                        ..CanyonMeanderConfig::default()
+                    },
+                    get_f32(&st.args, "depth", 9.0),
                 );
             }
             "glacial_valley" | "fjord" => {

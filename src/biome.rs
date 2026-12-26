@@ -217,7 +217,7 @@ pub fn compute_biomes(hf: &HeightField, cfg: BiomeConfig) -> BiomeMap {
             let sed = hf.sediment[i];
             let wear = hf.wear[i];
             let hard = hf.hardness[i];
-            let is_lake = hf.lake[i] > 0.35;
+            let is_lake = hf.lake[i] > 0.35 || hf.river_depth[i] > 0.25;
             let is_sea = elev < sea;
             let river_w = ((hf.flow[i] / river_thresh) - 0.55).clamp(0.0, 1.0);
 

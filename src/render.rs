@@ -298,7 +298,7 @@ impl<'a> RenderScene<'a> {
         let mut max_wear = 1.0f32;
         for i in 0..n {
             let z = heights[i];
-            let ws = z.max(sea).max(z + hf.lake[i]);
+            let ws = z.max(sea).max(z + hf.lake[i]).max(z + hf.river_depth[i]);
             water_surf[i] = ws;
             if z < min_h {
                 min_h = z;

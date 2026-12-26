@@ -428,13 +428,14 @@ pub fn solve_hydrology(hf: &mut HeightField, cfg: HydrologyConfig) -> HydrologyR
 
     let rivers = extract_river_polylines(w, h, &post_heights, &flow, &d8_down, eff_river_thresh);
 
-    // Smoothly widen major high-flow river channels (eliminates 1-pixel stair-step D8 river lines)
+    // Smoothly widen major high-flow river channels & compute physical river_depth (meters)
+    // along low-slope valley floors so major rivers reflect canyon walls & alpine peaks physically!
     let mut smooth_flow = flow.clone();
+    hf.river_depth.fill(0.0);
     for y in 2..h - 2 {
         for x in 2..w - 2 {
             let i = y * w + x;
             if flow[i] < eff_river_thresh * 0.35 && hf.lake[i] <= 0.1 {
-                // Check if immediately adjacent to a strong river centerline
                 let nb_max = flow[i - 1]
                     .max(flow[i + 1])
                     .max(flow[i - w])
@@ -442,7 +443,6 @@ pub fn solve_hydrology(hf: &mut HeightField, cfg: HydrologyConfig) -> HydrologyR
                 if nb_max >= eff_river_thresh * 1.4 {
                     let nb_avg = 0.25
                         * (flow[i - 1] + flow[i + 1] + flow[i - w] + flow[i + w]);
-                    // Only widen into low-lying valley floor pixels at similar elevation
                     let z_self = post_heights[i];
                     let z_min_nb = post_heights[i - 1]
                         .min(post_heights[i + 1])
@@ -455,6 +455,64 @@ pub fn solve_hydrology(hf: &mut HeightField, cfg: HydrologyConfig) -> HydrologyR
             }
         }
     }
+
+    // Stamp coherent hydraulic-geometry river surface depth along gentle major river courses
+    for r in &rivers {
+        if r.max_flow < eff_river_thresh * 1.6 {
+            continue;
+        }
+        // Smooth elevation monotonically downstream along the spline
+        let mut mono_z: Vec<f32> = r.points.iter().map(|p| p[2]).collect();
+        for k in 1..mono_z.len() {
+            if mono_z[k] > mono_z[k - 1] {
+                mono_z[k] = mono_z[k - 1];
+            }
+        }
+        for (k, pt) in r.points.iter().enumerate() {
+            let cx = pt[0].round() as isize;
+            let cy = pt[1].round() as isize;
+            let q_ratio = (pt[3] / eff_river_thresh).clamp(0.5, 40.0);
+            let half_w_cells = ((q_ratio.powf(0.32) * 1.35 * (w as f32 / 512.0)).clamp(1.2, 6.5)) as isize;
+            let center_depth = (1.5 + q_ratio.ln_1p() * 1.8).clamp(1.5, 8.5);
+            let surf_z = mono_z[k] + 0.6;
+            for oy in -half_w_cells..=half_w_cells {
+                for ox in -half_w_cells..=half_w_cells {
+                    let nx = cx + ox;
+                    let ny = cy + oy;
+                    if nx < 1 || nx >= (w - 1) as isize || ny < 1 || ny >= (h - 1) as isize {
+                        continue;
+                    }
+                    let dist = ((ox * ox + oy * oy) as f32).sqrt() / (half_w_cells as f32 + 0.5);
+                    if dist >= 1.0 {
+                        continue;
+                    }
+                    let ni = (ny as usize) * w + (nx as usize);
+                    if post_heights[ni] <= sea + 0.5 || hf.lake[ni] > 0.3 || hf.waterfall[ni] > 0.2 {
+                        continue;
+                    }
+                    let slope_deg = hf.slope_rad(nx as usize, ny as usize).to_degrees();
+                    if slope_deg > 18.0 {
+                        continue;
+                    }
+                    let prof = (1.0 - dist * dist).powf(1.2);
+                    let target_bed = surf_z - center_depth * prof;
+                    let cur = hf.elevation_idx(ni);
+                    if cur > target_bed && (cur - surf_z) < 6.0 {
+                        let cut = (cur - target_bed).min(center_depth * 1.2);
+                        let from_sed = cut.min(hf.sediment[ni]);
+                        hf.sediment[ni] -= from_sed;
+                        hf.bedrock[ni] -= cut - from_sed;
+                    }
+                    let new_bed = hf.elevation_idx(ni);
+                    let depth = (surf_z - new_bed).clamp(0.0, center_depth * 1.25);
+                    if depth > hf.river_depth[ni] {
+                        hf.river_depth[ni] = depth;
+                    }
+                }
+            }
+        }
+    }
+
     hf.flow = smooth_flow;
 
     HydrologyResult {

@@ -168,3 +168,9 @@
   - 火山破火山口升级为不对称锯齿双峰环壁（打破完美几何圆锥轮廓），并将外环礁珊瑚沙洲 Motu 拉近环抱翡翠礁湖。
   - 苏格兰高地两侧山脊升级为格伦科三姐妹峰式锐利冰蚀山肩。
 - **验证**：35/35 单元测试与集成测试全绿、`clippy --all-targets -- -D warnings` 零警告。
+
+## `v2.3.0` — 真实三维河流水面水深模型（`river_depth`）与大峡谷翡翠科罗拉多大河
+- 扩展 [`src/field.rs`](./src/field.rs) 新增物理河流水深图层 `river_depth`（米制），接入 [`src/hydrology.rs`](./src/hydrology.rs) 按水力几何宽度律自动在缓坡主干河道生成平滑连续河槽与真实水深。
+- 新增 [`src/tectonics.rs`](./src/tectonics.rs) `apply_canyon_river_ribbon`（DSL 算子 `canyon_river`），在大峡谷马蹄湾底部生成连贯、宽阔、单调下坡的翡翠科罗拉多大河，并在 [`src/render.rs`](./src/render.rs) 统一纳入物理水体 Beer-Lambert 折射与镜面反射水面。
+- 将风成侵蚀 `erode_wind` 融入 `alpine` 与 `canyon` 旗舰预设。
+- **验证**：35/35 单元测试与集成测试全绿、`clippy --all-targets -- -D warnings` 零警告。

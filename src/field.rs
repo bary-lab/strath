@@ -44,6 +44,8 @@ pub struct HeightField {
     pub flow: Vec<f32>,
     /// Filled depression / alpine lake water depth in meters (`>= 0`).
     pub lake: Vec<f32>,
+    /// Coherent flowing river surface depth in meters (`>= 0`) for physical water refraction & reflections.
+    pub river_depth: Vec<f32>,
     /// Cumulative eroded depth in meters (`>= 0`).
     pub wear: Vec<f32>,
     /// Cumulative deposited thickness in meters (`>= 0`).
@@ -72,6 +74,7 @@ impl HeightField {
             water: vec![0.0; n],
             flow: vec![0.0; n],
             lake: vec![0.0; n],
+            river_depth: vec![0.0; n],
             wear: vec![0.0; n],
             deposition: vec![0.0; n],
             glacial: vec![0.0; n],
@@ -258,6 +261,7 @@ impl HeightField {
             + check(&self.water)
             + check(&self.flow)
             + check(&self.lake)
+            + check(&self.river_depth)
             + check(&self.wear)
             + check(&self.deposition)
             + check(&self.glacial)

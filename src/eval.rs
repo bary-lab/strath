@@ -377,6 +377,7 @@ pub fn evaluate_and_autofix(hf: &mut HeightField) -> EvalReport {
             &mut hf.water,
             &mut hf.flow,
             &mut hf.lake,
+            &mut hf.river_depth,
             &mut hf.wear,
             &mut hf.deposition,
             &mut hf.glacial,

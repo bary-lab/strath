@@ -468,7 +468,6 @@ impl Default for CanyonMeanderConfig {
 }
 
 /// Carves a grand Horseshoe-bend meandering river gorge with strictly monotonic downstream riverbed slope
-/// (so the Colorado-style river flows cleanly through the canyon without ponding into artificial lakes!)
 /// and branching desert side canyons & isolated mesas/buttes.
 pub fn apply_canyon_meander(hf: &mut HeightField, cfg: CanyonMeanderConfig) {
     let w = hf.width;
@@ -490,7 +489,6 @@ pub fn apply_canyon_meander(hf: &mut HeightField, cfg: CanyonMeanderConfig) {
         tileable: hf.scale.tileable,
     };
 
-    // Sample a smooth, sweeping Horseshoe-Bend meander (broad cinematic curves, zero sharp kinks)
     let samples = 280usize;
     let mut curve = Vec::with_capacity(samples);
     for i in 0..samples {
@@ -520,26 +518,108 @@ pub fn apply_canyon_meander(hf: &mut HeightField, cfg: CanyonMeanderConfig) {
             }
 
             let d_eff = (min_d + wall_jitter).max(0.0);
-            let river_bed = 1.0 - smoothstep(cfg.floor_width * 0.65, cfg.floor_width * 1.45, min_d + wall_jitter * 0.28);
+            let river_bed = 1.0 - smoothstep(cfg.floor_width * 0.55, cfg.floor_width * 1.35, min_d + wall_jitter * 0.22);
             let inner = 1.0 - smoothstep(cfg.floor_width, cfg.floor_width * 2.8, d_eff);
             let mid_bench = 1.0 - smoothstep(cfg.floor_width * 2.2, cfg.rim_width * 0.68, d_eff);
             let outer = 1.0 - smoothstep(cfg.rim_width * 0.55, cfg.rim_width, d_eff);
             let wall_profile = (0.40 * inner + 0.35 * mid_bench + 0.25 * outer).clamp(0.0, 1.0);
 
-            // Dendritic side canyons & mesa alcoves
             let trib_sig = 1.0 - ridged_multifractal(u, v, trib_p, 2.2);
             let trib_zone = smoothstep(cfg.floor_width * 1.5, cfg.rim_width * 0.85, min_d)
                 * (1.0 - smoothstep(cfg.rim_width * 0.9, cfg.rim_width * 2.6, min_d));
             let trib_cut = (1.0 - smoothstep(0.20, 0.52, trib_sig)) * trib_zone * cfg.tributaries * 0.58;
 
             let base_plateau = *cell;
-            // Strictly monotonic graded river channel descending cleanly so the emerald Colorado river flows continuously!
             let river_floor_m = 620.0 - 210.0 * best_t;
             let target_carved = base_plateau - wall_profile.max(trib_cut) * cfg.depth_m;
-            let carved = target_carved * (1.0 - inner * 0.82) + (river_floor_m + 35.0) * (inner * 0.82);
+            let carved = target_carved * (1.0 - inner * 0.84) + (river_floor_m + 32.0) * (inner * 0.84);
             *cell = carved * (1.0 - river_bed) + river_floor_m * river_bed;
         }
     });
+}
+
+/// Fills a continuous, broad emerald Colorado-style river ribbon cleanly along the canyon centerline
+/// post-erosion so the incised canyon floor carries a lustrous, mirror-reflective river.
+pub fn apply_canyon_river_ribbon(hf: &mut HeightField, cfg: CanyonMeanderConfig, river_depth_m: f32) {
+    let w = hf.width;
+    let h = hf.height;
+    let noise_p = FractalParams {
+        freq: 3.0,
+        octaves: 3,
+        lacunarity: 2.0,
+        gain: 0.5,
+        seed: cfg.seed,
+        tileable: hf.scale.tileable,
+    };
+    let samples = 280usize;
+    let mut curve = Vec::with_capacity(samples);
+    for i in 0..samples {
+        let t = i as f32 / (samples - 1) as f32;
+        let phase = t * std::f32::consts::TAU * cfg.meander_freq + 0.35;
+        let cx = 0.50 + cfg.meander_amp * phase.sin() + 0.12 * (t - 0.5);
+        let cy = t;
+        // Sample smoothed natural floor height along the river centerline
+        let gx = (cx * (w - 1) as f32).clamp(0.0, (w - 1) as f32) as usize;
+        let gy = (cy * (h - 1) as f32).clamp(0.0, (h - 1) as f32) as usize;
+        let z = hf.elevation(gx, gy);
+        curve.push((cx, cy, t, z));
+    }
+    // Enforce monotonic downstream water surface along the canyon river
+    let mut surf = vec![0.0f32; samples];
+    surf[0] = curve[0].3 + 5.0;
+    for i in 1..samples {
+        surf[i] = (curve[i].3 + 5.0).min(surf[i - 1] - 0.35);
+    }
+    // Smooth the water surface gently over 5-sample window
+    let surf_copy = surf.clone();
+    for i in 2..samples - 2 {
+        surf[i] = 0.2 * (surf_copy[i - 2] + surf_copy[i - 1] + surf_copy[i] + surf_copy[i + 1] + surf_copy[i + 2]);
+    }
+
+    let half_w = (cfg.floor_width * 0.72).max(0.011);
+    for y in 0..h {
+        let v = y as f32 / (h - 1).max(1) as f32;
+        for x in 0..w {
+            let u = x as f32 / (w - 1).max(1) as f32;
+            let mut min_d = f32::INFINITY;
+            let mut best_idx = 0usize;
+            for (idx, &(cx, cy, _, _)) in curve.iter().enumerate() {
+                let dx = u - cx;
+                let dy = v - cy;
+                let d = (dx * dx + dy * dy).sqrt();
+                if d < min_d {
+                    min_d = d;
+                    best_idx = idx;
+                }
+            }
+            let jitter = fbm(u * 2.0, v * 2.0, noise_p) * 0.004;
+            let d = (min_d + jitter).max(0.0);
+            if d < half_w * 1.8 {
+                let i = y * w + x;
+                let water_surf = surf[best_idx];
+                let cur = hf.elevation_idx(i);
+                let bank_t = 1.0 - smoothstep(half_w * 0.75, half_w * 1.8, d);
+                if d < half_w {
+                    let depth_prof = (1.0 - (d / half_w).powi(2)).powf(0.85);
+                    let target_bed = water_surf - river_depth_m * depth_prof;
+                    if cur > target_bed {
+                        let drop = cur - target_bed;
+                        let from_sed = drop.min(hf.sediment[i]);
+                        hf.sediment[i] -= from_sed;
+                        hf.bedrock[i] -= drop - from_sed;
+                    }
+                    let actual_d = (water_surf - hf.elevation_idx(i)).max(0.0);
+                    hf.river_depth[i] = hf.river_depth[i].max(actual_d);
+                } else if cur > water_surf - 2.0 && cur < water_surf + 28.0 {
+                    // Smooth alluvial sandbar banks tapering naturally into canyon walls
+                    let target_bank = water_surf + (1.0 - bank_t) * 20.0;
+                    let blended = cur * (1.0 - bank_t * 0.65) + target_bank * (bank_t * 0.65);
+                    let delta = blended - cur;
+                    hf.bedrock[i] += delta;
+                }
+            }
+        }
+    }
 }
 
 /// Configuration for a cohesive glacially scoured lake / Scottish Loch basin.
