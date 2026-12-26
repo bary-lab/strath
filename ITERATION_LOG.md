@@ -26,3 +26,11 @@
   - `apply_canyon_meander`（马蹄湾蜿蜒深切主峡谷 + 树枝状支峡谷）
   - `apply_glacial_valley`、`apply_island_archipelago`、`apply_highland_escarpment`
 - **验证**：8/8 单元测试通过、`RUSTFLAGS="-D warnings"` + `clippy -D warnings` 零警告。
+
+## `v0.3.0` — 多核物理侵蚀核心（浅水方程 + 粒子雨滴 + 热力崩塌 + 冰川 + 海岸）
+- 新增 [`src/erosion.rs`](./src/erosion.rs) 实现 5 大多物理场 CPU 多核参考求解器：
+  - **8 邻域各向同性浅水方程网格流**（Pipe-Model SWE，消除纯 4 管十字伪影，严格流量 $K$ 缩放保证水体非负，双层基岩/沉积+岩性硬度差异侵蚀，半拉格朗日输沙）
+  - **粒子雨滴水力侵蚀**（预计算旋转对称侵蚀刷核、惯性追踪、双线性坡度、无单像素尖刺）
+  - **严格质量守恒 8 邻域热力/碎石坡侵蚀**（区分硬岩悬崖安息角与松散碎石安息角，实测质量守恒相对误差 `< 1e-4`）
+  - **冰川 U 形谷磨损与冰碛沉积** + **海岸波浪海蚀崖与浅滩砂沉积**
+- **验证**：11/11 单元测试通过、`RUSTFLAGS="-D warnings"` + `clippy -D warnings` 零警告。
