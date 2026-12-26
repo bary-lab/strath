@@ -1,73 +1,412 @@
 use std::path::Path;
+use std::time::Instant;
+use strath::dsl::{execute_pipeline, parse_dsl, preset_dsl, preset_names};
 use strath::erosion::{DropletConfig, ShallowWaterConfig, ThermalConfig};
+use strath::eval::{evaluate_and_autofix, evaluate_terrain};
 use strath::field::{HeightField, WorldScale};
-use strath::gpu::{ComputeBackend, active_device_info, erode_droplets, erode_shallow_water, erode_thermal};
-use strath::io::png::write_heightmap_png16;
+use strath::gpu::{
+    ComputeBackend, active_device_info, erode_droplets, erode_shallow_water, erode_thermal,
+};
+use strath::io::mesh::{build_rtin_lod_mesh, write_glb, write_obj, write_usda};
+use strath::io::png::write_rgb8_png;
+use strath::io::raster::{
+    write_exr, write_heightmap_png, write_normal_map_png, write_r16, write_rivers_geojson,
+    write_scatter_csv, write_splatmaps,
+};
+use strath::mcp::McpServer;
 use strath::noise::FractalParams;
+use strath::render::{AerialConfig, render_aerial, render_diagnostic, render_satellite};
 use strath::tectonics::{BlendMode, apply_ridged};
+
+fn print_usage() {
+    println!(
+        concat!(
+            "strath {} — AI-native pure Rust GPU hydraulic erosion terrain & open-world generator\n\n",
+            "USAGE:\n",
+            "  strath info\n",
+            "  strath presets [--show <alpine|canyon|volcanic|highland>]\n",
+            "  strath build [--preset <name> | --dsl <file>] [--res <N>] [--seed <S>] [--cpu]\n",
+            "               [--autofix] [--out <dir>] [--render] [--render-size <WxH>] [--export-all] [--lod-error <m>]\n",
+            "  strath eval  [--preset <name> | --dsl <file>] [--res <N>] [--seed <S>] [--cpu] [--autofix]\n",
+            "  strath bench [--sizes 1024,2048,4096] [--iters 200] [--droplets 250000] [--cpu-compare]\n",
+            "  strath mcp\n"
+        ),
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn flag_val<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    args.windows(2)
+        .find(|w| w[0] == flag)
+        .map(|w| w[1].as_str())
+}
+
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|a| a == flag)
+}
+
+fn load_dsl(args: &[String], res: usize) -> Result<String, String> {
+    if let Some(path) = flag_val(args, "--dsl") {
+        std::fs::read_to_string(path).map_err(|e| format!("failed to read `{path}`: {e}"))
+    } else {
+        let preset = flag_val(args, "--preset").unwrap_or("alpine");
+        let seed = flag_val(args, "--seed").and_then(|s| s.parse::<u32>().ok());
+        preset_dsl(preset, res, seed).ok_or_else(|| {
+            format!(
+                "unknown preset `{preset}` (available: {})",
+                preset_names().join(", ")
+            )
+        })
+    }
+}
+
+fn cmd_info() {
+    let dev = active_device_info(ComputeBackend::Auto);
+    let tier = if cfg!(feature = "gpu") {
+        "full (wgpu GPU + CPU fallback)"
+    } else {
+        "lite (CPU multi-core, zero GPU)"
+    };
+    println!(
+        "strath {} | tier={} | device={} | backend={} | gpu={} | max_storage_buf={} MiB",
+        env!("CARGO_PKG_VERSION"),
+        tier,
+        dev.name,
+        dev.backend,
+        dev.is_gpu,
+        dev.max_storage_buffer_bytes / (1024 * 1024)
+    );
+}
+
+fn cmd_presets(args: &[String]) {
+    if let Some(name) = flag_val(args, "--show") {
+        if let Some(dsl) = preset_dsl(name, 1024, None) {
+            println!("{dsl}");
+        } else {
+            eprintln!("unknown preset `{name}`");
+            std::process::exit(1);
+        }
+    } else {
+        println!("Built-in cinematic presets: {}", preset_names().join(", "));
+        println!("Use `strath presets --show <name>` to inspect the compact pipeline DSL.");
+    }
+}
+
+fn cmd_build(args: &[String]) {
+    let res = flag_val(args, "--res")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(512);
+    let out_dir = flag_val(args, "--out").unwrap_or("out");
+    let use_cpu = has_flag(args, "--cpu");
+    let do_autofix = has_flag(args, "--autofix");
+    let do_render = has_flag(args, "--render") || has_flag(args, "--export-all");
+    let do_export_all = has_flag(args, "--export-all");
+    let lod_err = flag_val(args, "--lod-error")
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(4.5);
+
+    let (rw, rh) = flag_val(args, "--render-size")
+        .and_then(|s| s.split_once('x'))
+        .and_then(|(w, h)| Some((w.parse::<usize>().ok()?, h.parse::<usize>().ok()?)))
+        .unwrap_or((1280, 720));
+
+    let dsl_src = match load_dsl(args, res) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    };
+    let pipe = match parse_dsl(&dsl_src) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("DSL parse error: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let pref = if use_cpu {
+        ComputeBackend::Cpu
+    } else {
+        ComputeBackend::Auto
+    };
+    let mut pkg = match execute_pipeline(&pipe, pref, Some(res)) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("pipeline execution error: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let report = if do_autofix {
+        evaluate_and_autofix(&mut pkg.field)
+    } else {
+        evaluate_terrain(&pkg.field)
+    };
+
+    let dir = Path::new(out_dir);
+    std::fs::create_dir_all(dir).expect("failed to create output directory");
+
+    // Always write 16-bit heightmap PNG + audit report JSON
+    write_heightmap_png(&dir.join("height16.png"), &pkg.field)
+        .expect("failed to write height16.png");
+    std::fs::write(dir.join("eval_report.json"), report.to_json())
+        .expect("failed to write eval_report.json");
+    std::fs::write(dir.join("pipeline.strath"), &dsl_src).expect("failed to write pipeline.strath");
+
+    let mut mesh_summary = String::new();
+    if do_export_all {
+        let t_exp = Instant::now();
+        write_r16(&dir.join("height16.r16"), &pkg.field).expect("write r16");
+        write_exr(&dir.join("height32.exr"), &pkg.field).expect("write exr");
+        write_normal_map_png(&dir.join("normal.png"), &pkg.field).expect("write normal");
+        write_splatmaps(&dir.join("splat0.png"), &dir.join("splat1.png"), &pkg.biomes)
+            .expect("write splatmaps");
+        write_scatter_csv(&dir.join("scatter.csv"), &pkg.scatter).expect("write scatter");
+        write_rivers_geojson(&dir.join("rivers.geojson"), &pkg.hydrology.rivers, &pkg.field)
+            .expect("write rivers");
+
+        let mesh0 = build_rtin_lod_mesh(&pkg.field, lod_err, 513);
+        let mesh1 = build_rtin_lod_mesh(&pkg.field, lod_err * 3.0, 513);
+        let mesh2 = build_rtin_lod_mesh(&pkg.field, lod_err * 8.0, 513);
+        mesh0.verify_watertight().expect("LOD0 watertight check failed");
+        mesh1.verify_watertight().expect("LOD1 watertight check failed");
+        mesh2.verify_watertight().expect("LOD2 watertight check failed");
+
+        write_glb(&dir.join("terrain_lod0.glb"), &mesh0).expect("write lod0 glb");
+        write_glb(&dir.join("terrain_lod1.glb"), &mesh1).expect("write lod1 glb");
+        write_glb(&dir.join("terrain_lod2.glb"), &mesh2).expect("write lod2 glb");
+        write_obj(&dir.join("terrain_lod0.obj"), &mesh0).expect("write obj");
+        write_usda(&dir.join("terrain_lod0.usda"), &mesh0).expect("write usda");
+
+        mesh_summary = format!(
+            " | export={:.1}ms LOD0={}tris LOD1={}tris LOD2={}tris (watertight)",
+            t_exp.elapsed().as_secs_f64() * 1000.0,
+            mesh0.triangle_count(),
+            mesh1.triangle_count(),
+            mesh2.triangle_count()
+        );
+    }
+
+    let mut render_summary = String::new();
+    if do_render {
+        let t_ren = Instant::now();
+        let acfg = AerialConfig::for_theme(pkg.theme, rw, rh);
+        let aerial = render_aerial(&pkg.field, &pkg.biomes, acfg);
+        write_rgb8_png(&dir.join("aerial.png"), rw, rh, &aerial).expect("write aerial.png");
+
+        let sat_sz = rh.min(1024);
+        let sat = render_satellite(
+            &pkg.field,
+            &pkg.biomes,
+            sat_sz,
+            sat_sz,
+            acfg.sun_elev_deg + 10.0,
+            acfg.sun_azimuth_deg,
+        );
+        write_rgb8_png(&dir.join("satellite.png"), sat_sz, sat_sz, &sat)
+            .expect("write satellite.png");
+
+        let diag = render_diagnostic(&pkg.field, sat_sz, sat_sz);
+        let dw = (sat_sz / 2) * 2;
+        write_rgb8_png(&dir.join("diagnostic.png"), dw, dw, &diag).expect("write diagnostic.png");
+        render_summary = format!(" | render={:.1}ms ({rw}x{rh})", t_ren.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    let (lo, hi) = pkg.field.elevation_range();
+    println!(
+        "[strath] built {}x{} theme={} backend={} gpu={} sim={:.1}ms elev=[{:.1}m..{:.1}m] score={}/100 rivers={} wf={} lakes={} scatter={}{}{}",
+        pkg.field.width,
+        pkg.field.height,
+        pkg.theme.name(),
+        pkg.backend_name,
+        pkg.used_gpu,
+        pkg.total_ms,
+        lo,
+        hi,
+        report.score,
+        pkg.hydrology.rivers.len(),
+        pkg.hydrology.waterfalls.len(),
+        pkg.hydrology.lake_cell_count,
+        pkg.scatter.len(),
+        mesh_summary,
+        render_summary
+    );
+}
+
+fn cmd_eval(args: &[String]) {
+    let res = flag_val(args, "--res")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(512);
+    let use_cpu = has_flag(args, "--cpu");
+    let do_autofix = has_flag(args, "--autofix");
+    let dsl_src = load_dsl(args, res).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    });
+    let pipe = parse_dsl(&dsl_src).unwrap_or_else(|e| {
+        eprintln!("DSL parse error: {e}");
+        std::process::exit(1);
+    });
+    let pref = if use_cpu {
+        ComputeBackend::Cpu
+    } else {
+        ComputeBackend::Auto
+    };
+    let mut pkg = execute_pipeline(&pipe, pref, Some(res)).unwrap_or_else(|e| {
+        eprintln!("execution error: {e}");
+        std::process::exit(1);
+    });
+    let rep = if do_autofix {
+        evaluate_and_autofix(&mut pkg.field)
+    } else {
+        evaluate_terrain(&pkg.field)
+    };
+    println!("{}", rep.to_json());
+}
+
+fn cmd_bench(args: &[String]) {
+    let sizes_str = flag_val(args, "--sizes").unwrap_or("1024,2048,4096");
+    let sw_iters = flag_val(args, "--iters")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(200);
+    let droplets = flag_val(args, "--droplets")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(500_000);
+    let cpu_compare = has_flag(args, "--cpu-compare");
+    let dev = active_device_info(ComputeBackend::Auto);
+
+    println!(
+        "=== strath {} Benchmark | device={} ({}) ===",
+        env!("CARGO_PKG_VERSION"),
+        dev.name,
+        dev.backend
+    );
+
+    for tok in sizes_str.split(',') {
+        let Ok(sz) = tok.trim().parse::<usize>() else {
+            continue;
+        };
+        let t_init = Instant::now();
+        let mut base = HeightField::new(sz, sz, WorldScale::default());
+        apply_ridged(&mut base, FractalParams::default(), 2.3, 2400.0, BlendMode::Replace);
+        let init_ms = t_init.elapsed().as_secs_f64() * 1000.0;
+        let field_mem_mb = (sz * sz * 4 * 10) as f64 / (1024.0 * 1024.0);
+
+        let mut hf_gpu = base.clone();
+        let t_sw = Instant::now();
+        let sw_g = erode_shallow_water(
+            &mut hf_gpu,
+            ShallowWaterConfig {
+                iterations: sw_iters,
+                ..ShallowWaterConfig::default()
+            },
+            ComputeBackend::Auto,
+        );
+        let sw_ms = t_sw.elapsed().as_secs_f64() * 1000.0;
+
+        let t_dr = Instant::now();
+        let dr_g = erode_droplets(
+            &mut hf_gpu,
+            DropletConfig {
+                droplets,
+                ..DropletConfig::default()
+            },
+            ComputeBackend::Auto,
+        );
+        let dr_ms = t_dr.elapsed().as_secs_f64() * 1000.0;
+
+        let t_th = Instant::now();
+        let th_g = erode_thermal(
+            &mut hf_gpu,
+            ThermalConfig {
+                iterations: 60,
+                ..ThermalConfig::default()
+            },
+            ComputeBackend::Auto,
+        );
+        let th_ms = t_th.elapsed().as_secs_f64() * 1000.0;
+
+        let t_mesh = Instant::now();
+        let mesh = build_rtin_lod_mesh(&hf_gpu, 4.0, 513);
+        let mesh_ms = t_mesh.elapsed().as_secs_f64() * 1000.0;
+
+        println!(
+            "RES={sz}x{sz} | mem~{field_mem_mb:.1}MiB | ridged={init_ms:.1}ms | SW({sw_iters}it,gpu={sw_g})={sw_ms:.1}ms | Drop({droplets},gpu={dr_g})={dr_ms:.1}ms | Thermal(60it,gpu={th_g})={th_ms:.1}ms | RTIN_LOD={mesh_ms:.1}ms ({}tris)",
+            mesh.triangle_count()
+        );
+
+        if cpu_compare && sz <= 2048 {
+            let mut hf_cpu = base;
+            let cpu_sw_iters = if sz >= 2048 { 40 } else { sw_iters };
+            let tc_sw = Instant::now();
+            erode_shallow_water(
+                &mut hf_cpu,
+                ShallowWaterConfig {
+                    iterations: cpu_sw_iters,
+                    ..ShallowWaterConfig::default()
+                },
+                ComputeBackend::Cpu,
+            );
+            let cpu_sw_ms = tc_sw.elapsed().as_secs_f64() * 1000.0 * (sw_iters as f64 / cpu_sw_iters as f64);
+
+            let tc_dr = Instant::now();
+            erode_droplets(
+                &mut hf_cpu,
+                DropletConfig {
+                    droplets,
+                    ..DropletConfig::default()
+                },
+                ComputeBackend::Cpu,
+            );
+            let cpu_dr_ms = tc_dr.elapsed().as_secs_f64() * 1000.0;
+
+            let tc_th = Instant::now();
+            erode_thermal(
+                &mut hf_cpu,
+                ThermalConfig {
+                    iterations: 60,
+                    ..ThermalConfig::default()
+                },
+                ComputeBackend::Cpu,
+            );
+            let cpu_th_ms = tc_th.elapsed().as_secs_f64() * 1000.0;
+
+            println!(
+                "  CPU-ref ({sz}x{sz}): SW({sw_iters}it est)={cpu_sw_ms:.1}ms ({:.1}x speedup) | Drop({droplets})={cpu_dr_ms:.1}ms ({:.1}x) | Thermal(60it)={cpu_th_ms:.1}ms ({:.1}x)",
+                cpu_sw_ms / sw_ms.max(0.1),
+                cpu_dr_ms / dr_ms.max(0.1),
+                cpu_th_ms / th_ms.max(0.1),
+            );
+        }
+    }
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() > 1 && (args[1] == "--version" || args[1] == "-V") {
-        println!("strath {}", env!("CARGO_PKG_VERSION"));
+    if args.len() <= 1 {
+        print_usage();
         return;
     }
-    let dev = active_device_info(ComputeBackend::Auto);
-    if args.len() > 1 && args[1] == "info" {
-        println!(
-            "strath {} | device={} | backend={} | gpu={} | max_buf={} MiB",
-            env!("CARGO_PKG_VERSION"),
-            dev.name,
-            dev.backend,
-            dev.is_gpu,
-            dev.max_storage_buffer_bytes / (1024 * 1024)
-        );
-        return;
-    }
-
-    let size = 256usize;
-    let mut hf = HeightField::new(size, size, WorldScale::default());
-    apply_ridged(&mut hf, FractalParams::default(), 2.2, 2400.0, BlendMode::Replace);
-    let sw_gpu = erode_shallow_water(
-        &mut hf,
-        ShallowWaterConfig {
-            iterations: 80,
-            ..ShallowWaterConfig::default()
-        },
-        ComputeBackend::Auto,
-    );
-    let dr_gpu = erode_droplets(
-        &mut hf,
-        DropletConfig {
-            droplets: 32_768,
-            ..DropletConfig::default()
-        },
-        ComputeBackend::Auto,
-    );
-    let th_gpu = erode_thermal(
-        &mut hf,
-        ThermalConfig {
-            iterations: 40,
-            ..ThermalConfig::default()
-        },
-        ComputeBackend::Auto,
-    );
-    let (lo, hi) = hf.elevation_range();
-    println!(
-        "strath {} | device={} | gpu(sw={},dr={},th={}) | {}x{} [{:.1}m .. {:.1}m]",
-        env!("CARGO_PKG_VERSION"),
-        dev.name,
-        sw_gpu,
-        dr_gpu,
-        th_gpu,
-        hf.width,
-        hf.height,
-        lo,
-        hi
-    );
-    if args.len() > 2 && args[1] == "demo" {
-        let combined = hf.combined_heights();
-        write_heightmap_png16(Path::new(&args[2]), hf.width, hf.height, &combined, lo, hi)
-            .expect("failed to write 16-bit PNG");
+    match args[1].as_str() {
+        "-h" | "--help" | "help" => print_usage(),
+        "-V" | "--version" => println!("strath {}", env!("CARGO_PKG_VERSION")),
+        "info" => cmd_info(),
+        "presets" => cmd_presets(&args[2..]),
+        "build" => cmd_build(&args[2..]),
+        "eval" => cmd_eval(&args[2..]),
+        "bench" => cmd_bench(&args[2..]),
+        "mcp" => {
+            let mut srv = McpServer::new();
+            if let Err(e) = srv.run_stdio() {
+                eprintln!("mcp io error: {e}");
+                std::process::exit(1);
+            }
+        }
+        other => {
+            eprintln!("unknown subcommand `{other}`");
+            print_usage();
+            std::process::exit(1);
+        }
     }
 }

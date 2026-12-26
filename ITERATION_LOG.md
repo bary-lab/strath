@@ -74,3 +74,11 @@
 - 新增 [`src/dsl.rs`](./src/dsl.rs)：AI 原生极简管道式节点 DSL（支持 `world / ridged / swiss / fbm / warp / tectonic / strata / volcano / canyon / glacial_valley / island / highland / normalize / erode_sw / erode_drop / thermal / erode_glacial / erode_coastal / hydro / biome / scatter` 21 个地质算子）与 4 大电影级预设（`alpine`、`canyon`、`volcanic`、`highland`，每套仅 ~130–180 tokens，远小于 `< 1,000` tokens 门槛）。
 - 新增 [`src/eval.rs`](./src/eval.rs)：完整地貌与开放世界可玩性审计（坡度直方图、8 邻域中位数异常尖刺检测、NaN/Inf 检测、无缝拼接边界检查、BFS 最大可通行连通域占比、水体连通性报告、16-bit 量化步长审计）与确定性 `--autofix` 修复引擎。
 - **验证**：24/24 单元测试通过（含 4 大预设端到端执行与注入 NaN/尖刺/破损接缝自动修复验证）、`clippy -D warnings` 零警告。
+
+## `v1.0.0` — AI 原生 Slim 5 MCP Server 与全功能生产级 CLI 里程碑
+- 新增 [`src/mcp.rs`](./src/mcp.rs)：纯 Rust 零依赖 JSON 解析/序列化器 + 标准 JSON-RPC 2.0 stdio **Slim 5 工具 MCP Server**（`strath_list`, `strath_generate`, `strath_eval`, `strath_render`, `strath_export`）。
+- 升级 [`src/main.rs`](./src/main.rs)：完整子命令体系 `info / presets / build / eval / bench / mcp`。
+- **验证**：Full(GPU) & Lite(CPU) 双档 25/25 单元测试全绿（含 MCP 5 工具完整生命周期端到端测试）、双档 `clippy -D warnings` 零警告。
+- **双档 `release-lite` 单文件体量实测**：
+  - `lite`（纯 CPU 零 GPU）：**540 KB (`553,152 bytes`)**（硬门槛 `<= 1.2 MB`）
+  - `full`（完整 `wgpu` Metal GPU Compute）：**1.96 MB (`2,055,712 bytes`)**（硬门槛 `<= 4.0 MB`）
