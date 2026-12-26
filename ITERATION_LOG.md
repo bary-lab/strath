@@ -196,3 +196,11 @@
   - 每块瓦片自动导出水密 RTIN LOD `.glb` 网格、8 通道 Biome Splatmap，并产出含官方 UE5 Landscape `ue5_landscape_z_scale` 与世界坐标偏移的 `manifest.json`。
 - 在 [`src/main.rs`](./src/main.rs) 新增 `strath tile` 子命令。
 - **验证**：38/38 单元测试与集成测试全绿（含 `.r16` 逐字节边界 0 误差与水密性/JSON 清单验证）、`clippy --all-targets -- -D warnings` 零警告。
+
+## `v2.7.0` — 游戏引擎开箱即用 PBR 烘焙贴图直出（Albedo + ORM + Erosion Masks）
+- 在 [`src/io/raster.rs`](./src/io/raster.rs) 新增 3 大多核并行纯 Rust PBR 纹理烘焙导出器：
+  - `write_albedo_png`（无烘焙阴影的 4 大主题 PBR BaseColor sRGB PNG，融合红岩沉积层、花岗岩节理、冲刷沟壑与岸线湿润）。
+  - `write_orm_png`（glTF/UE5/Unity 标准 ORM 打包线性贴图：`R = 8向多尺度 Horizon AO`、`G = 物理 Roughness`、`B = Wetness/Specularity 遮罩`）。
+  - `write_erosion_masks_png`（工业程序化材质四通道 RGBA 遮罩：`R = Wear冲刷`、`G = Deposition沉积`、`B = Flow汇流`、`A = 凸起山脊/悬崖`）。
+- 完整接入 `strath build --export-all` 与 MCP `strath_export`（单次直出全部 14 项工业级资产）。
+- **验证**：39/39 单元测试与集成测试全绿（全 4 主题 PBR 贴图烘焙 + MCP 资产导出校验）、`clippy --all-targets -- -D warnings` 零警告。

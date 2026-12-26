@@ -10,8 +10,9 @@ use strath::gpu::{
 use strath::io::mesh::{build_rtin_lod_mesh, write_glb, write_obj, write_usda};
 use strath::io::png::write_rgb8_png;
 use strath::io::raster::{
-    write_exr, write_heightmap_png, write_normal_map_png, write_r16, write_rivers_geojson,
-    write_scatter_csv, write_splatmaps,
+    write_albedo_png, write_erosion_masks_png, write_exr, write_heightmap_png,
+    write_normal_map_png, write_orm_png, write_r16, write_rivers_geojson, write_scatter_csv,
+    write_splatmaps,
 };
 use strath::mcp::McpServer;
 use strath::noise::FractalParams;
@@ -167,6 +168,10 @@ fn cmd_build(args: &[String]) {
         write_r16(&dir.join("height16.r16"), &pkg.field).expect("write r16");
         write_exr(&dir.join("height32.exr"), &pkg.field).expect("write exr");
         write_normal_map_png(&dir.join("normal.png"), &pkg.field).expect("write normal");
+        write_albedo_png(&dir.join("albedo.png"), &pkg.field, &pkg.biomes).expect("write albedo");
+        write_orm_png(&dir.join("orm.png"), &pkg.field, &pkg.biomes).expect("write orm");
+        write_erosion_masks_png(&dir.join("erosion_masks.png"), &pkg.field, &pkg.biomes)
+            .expect("write erosion masks");
         write_splatmaps(&dir.join("splat0.png"), &dir.join("splat1.png"), &pkg.biomes)
             .expect("write splatmaps");
         write_scatter_csv(&dir.join("scatter.csv"), &pkg.scatter).expect("write scatter");

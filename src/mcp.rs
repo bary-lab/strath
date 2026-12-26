@@ -12,8 +12,9 @@ use crate::gpu::{ComputeBackend, active_device_info};
 use crate::io::mesh::{build_rtin_lod_mesh, write_glb, write_obj, write_usda};
 use crate::io::png::write_rgb8_png;
 use crate::io::raster::{
-    write_exr, write_heightmap_png, write_normal_map_png, write_r16, write_rivers_geojson,
-    write_scatter_csv, write_splatmaps,
+    write_albedo_png, write_erosion_masks_png, write_exr, write_heightmap_png,
+    write_normal_map_png, write_orm_png, write_r16, write_rivers_geojson, write_scatter_csv,
+    write_splatmaps,
 };
 use crate::render::{AerialConfig, render_aerial, render_diagnostic, render_satellite};
 use std::collections::HashMap;
@@ -489,6 +490,9 @@ impl McpServer {
                 let p_r16 = dir.join("height16.r16");
                 let p_exr = dir.join("height32.exr");
                 let p_nrm = dir.join("normal.png");
+                let p_alb = dir.join("albedo.png");
+                let p_orm = dir.join("orm.png");
+                let p_msk = dir.join("erosion_masks.png");
                 let p_sp0 = dir.join("splat0.png");
                 let p_sp1 = dir.join("splat1.png");
                 let p_scat = dir.join("scatter.csv");
@@ -501,6 +505,10 @@ impl McpServer {
                 write_r16(&p_r16, &pkg.field).map_err(|e| e.to_string())?;
                 write_exr(&p_exr, &pkg.field).map_err(|e| e.to_string())?;
                 write_normal_map_png(&p_nrm, &pkg.field).map_err(|e| e.to_string())?;
+                write_albedo_png(&p_alb, &pkg.field, &pkg.biomes).map_err(|e| e.to_string())?;
+                write_orm_png(&p_orm, &pkg.field, &pkg.biomes).map_err(|e| e.to_string())?;
+                write_erosion_masks_png(&p_msk, &pkg.field, &pkg.biomes)
+                    .map_err(|e| e.to_string())?;
                 write_splatmaps(&p_sp0, &p_sp1, &pkg.biomes).map_err(|e| e.to_string())?;
                 write_scatter_csv(&p_scat, &pkg.scatter).map_err(|e| e.to_string())?;
                 write_rivers_geojson(&p_riv, &pkg.hydrology.rivers, &pkg.field)
@@ -515,6 +523,7 @@ impl McpServer {
                     concat!(
                         "{{\"out_dir\":\"{}\",\"lod_vertices\":{},\"lod_triangles\":{},",
                         "\"files\":[\"height16.png\",\"height16.r16\",\"height32.exr\",\"normal.png\",",
+                        "\"albedo.png\",\"orm.png\",\"erosion_masks.png\",",
                         "\"splat0.png\",\"splat1.png\",\"scatter.csv\",\"rivers.geojson\",",
                         "\"terrain_lod0.glb\",\"terrain_lod0.obj\",\"terrain_lod0.usda\"]}}"
                     ),
@@ -618,6 +627,9 @@ mod tests {
         assert!(tmp.join("terrain_lod0.glb").exists());
         assert!(tmp.join("terrain_lod0.usda").exists());
         assert!(tmp.join("height32.exr").exists());
+        assert!(tmp.join("albedo.png").exists());
+        assert!(tmp.join("orm.png").exists());
+        assert!(tmp.join("erosion_masks.png").exists());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

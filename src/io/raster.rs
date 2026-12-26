@@ -4,10 +4,12 @@
 //! - Tangent-space normal map PNG & Biome Splatmap PNGs
 //! - Vegetation scatter JSON/CSV & River GeoJSON
 
-use crate::biome::{BiomeMap, ScatterInstance};
+use crate::biome::{BiomeMap, BiomeTheme, ScatterInstance};
 use crate::field::HeightField;
 use crate::hydrology::RiverPolyline;
 use crate::io::png::{write_heightmap_png16, write_rgb8_png, write_rgba8_png};
+use crate::noise::gradient_noise_2d_deriv;
+use crate::parallel::par_for_each_row_mut;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
@@ -164,6 +166,274 @@ pub fn write_splatmaps(
     write_rgba8_png(path1, biomes.width, biomes.height, &biomes.splat1_rgba8())
 }
 
+#[inline]
+fn lin_to_srgb_u8(u: f32) -> u8 {
+    let c = u.clamp(0.0, 1.0);
+    let s = if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (s.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+#[inline]
+fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let tc = t.clamp(0.0, 1.0);
+    [
+        a[0] + (b[0] - a[0]) * tc,
+        a[1] + (b[1] - a[1]) * tc,
+        a[2] + (b[2] - a[2]) * tc,
+    ]
+}
+
+/// Bakes a shadow-free, engine-ready PBR BaseColor (Albedo) sRGB 8-bit PNG directly from the
+/// 8-channel biome map, erosion wear/deposition, geological strata, and rock fractures.
+pub fn write_albedo_png(path: &Path, hf: &HeightField, biomes: &BiomeMap) -> io::Result<()> {
+    let w = hf.width;
+    let h = hf.height;
+    let heights = hf.combined_heights();
+    let max_wear = hf.wear.iter().copied().fold(1.0f32, f32::max);
+    let sea = hf.scale.sea_level_m;
+    let theme = biomes.theme;
+    let mut rgb = vec![0u8; w * h * 3];
+
+    par_for_each_row_mut(&mut rgb, w * 3, |y, row| {
+        let v = y as f32 / (h - 1).max(1) as f32;
+        for x in 0..w {
+            let u = x as f32 / (w - 1).max(1) as f32;
+            let idx = y * w + x;
+            let z = heights[idx];
+            let bw = biomes.weights[idx];
+            let wear_n = (hf.wear[idx] / (max_wear * 0.25 + 1.0)).clamp(0.0, 1.0);
+            let dep_n = (hf.deposition[idx] / (hf.deposition[idx] + 8.0)).clamp(0.0, 1.0);
+            let (m1, _, _) = gradient_noise_2d_deriv(u * 46.0, v * 46.0, 991, 0);
+            let (m2, _, _) = gradient_noise_2d_deriv(u * 140.0, v * 140.0, 1483, 0);
+            let micro = m1 * 0.65 + m2 * 0.35;
+            let strata_phase = z * 0.048 + m1 * 1.35 + (u - 0.5) * 3.8 - (v - 0.5) * 2.4;
+            let strata_band = ((strata_phase.sin() * 0.5 + 0.5) * 0.58
+                + ((strata_phase * 2.45 + 0.7).cos() * 0.5 + 0.5) * 0.28
+                + ((strata_phase * 5.3 - 0.4).sin() * 0.5 + 0.5) * 0.14)
+                .clamp(0.0, 1.0);
+            let granite = (((u * 28.0 + v * 16.0 + m1 * 2.4).sin() * 0.5 + 0.5) * 0.55
+                + ((u * 65.0 - v * 48.0 + m2 * 1.8).cos() * 0.5 + 0.5) * 0.45)
+                .clamp(0.0, 1.0);
+
+            let (c_snow, c_cliff, c_meadow, c_forest, c_sand, c_wet, c_strata, c_water) =
+                match theme {
+                    BiomeTheme::Alpine => (
+                        [0.84, 0.89, 0.96],
+                        [
+                            0.095 * (0.76 + 0.44 * granite),
+                            0.108 * (0.76 + 0.44 * granite),
+                            0.132 * (0.76 + 0.44 * granite),
+                        ],
+                        [
+                            0.12 * (0.82 + 0.34 * micro),
+                            0.24 * (0.82 + 0.34 * micro),
+                            0.068 * (0.82 + 0.34 * micro),
+                        ],
+                        [
+                            0.024 * (0.78 + 0.42 * micro),
+                            0.078 * (0.78 + 0.42 * micro),
+                            0.032 * (0.78 + 0.42 * micro),
+                        ],
+                        [0.22, 0.215, 0.205],
+                        [0.07, 0.175, 0.060],
+                        [0.14, 0.155, 0.18],
+                        [0.024, 0.14, 0.24],
+                    ),
+                    BiomeTheme::Canyon => {
+                        let deep = [0.36, 0.085, 0.045];
+                        let terra = [0.56, 0.19, 0.075];
+                        let ochre = [0.68, 0.36, 0.15];
+                        let cream = [0.72, 0.56, 0.36];
+                        let rock = if strata_band < 0.34 {
+                            lerp3(deep, terra, strata_band / 0.34)
+                        } else if strata_band < 0.72 {
+                            lerp3(terra, ochre, (strata_band - 0.34) / 0.38)
+                        } else {
+                            lerp3(ochre, cream, (strata_band - 0.72) / 0.28)
+                        };
+                        (
+                            cream,
+                            [rock[0] * 0.86, rock[1] * 0.86, rock[2] * 0.86],
+                            [0.34, 0.27, 0.14],
+                            [0.11, 0.16, 0.07],
+                            [0.64, 0.44, 0.26],
+                            [0.14, 0.24, 0.11],
+                            rock,
+                            [0.025, 0.19, 0.16],
+                        )
+                    }
+                    BiomeTheme::Volcanic => (
+                        [0.72, 0.72, 0.74],
+                        [
+                            0.045 * (0.75 + 0.45 * granite),
+                            0.044 * (0.75 + 0.45 * granite),
+                            0.050 * (0.75 + 0.45 * granite),
+                        ],
+                        [0.085, 0.23, 0.045],
+                        [0.022, 0.105, 0.026],
+                        [0.74, 0.67, 0.52],
+                        [0.04, 0.16, 0.045],
+                        [0.068, 0.062, 0.066],
+                        [0.025, 0.24, 0.30],
+                    ),
+                    BiomeTheme::Highland => (
+                        [0.78, 0.82, 0.86],
+                        [
+                            0.092 * (0.80 + 0.38 * granite),
+                            0.098 * (0.80 + 0.38 * granite),
+                            0.108 * (0.80 + 0.38 * granite),
+                        ],
+                        lerp3([0.16, 0.145, 0.055], [0.22, 0.115, 0.145], (m1 * 0.5 + 0.5).clamp(0.0, 1.0)),
+                        [0.032, 0.088, 0.036],
+                        [0.24, 0.21, 0.17],
+                        [0.095, 0.185, 0.055],
+                        [0.115, 0.120, 0.130],
+                        [0.022, 0.085, 0.115],
+                    ),
+                };
+
+            let cols = [c_snow, c_cliff, c_meadow, c_forest, c_sand, c_wet, c_strata, c_water];
+            let mut acc = [0.0f32; 3];
+            for k in 0..8 {
+                acc[0] += cols[k][0] * bw[k];
+                acc[1] += cols[k][1] * bw[k];
+                acc[2] += cols[k][2] * bw[k];
+            }
+            let wear_mul = 1.0 - wear_n * 0.22 * (1.0 - bw[0]);
+            acc = [acc[0] * wear_mul, acc[1] * wear_mul, acc[2] * wear_mul];
+            acc = lerp3(acc, c_sand, dep_n * 0.15 * (1.0 - bw[0]) * (1.0 - bw[7]));
+
+            let is_water = z < sea || hf.lake[idx] > 0.25 || hf.river_depth[idx] > 0.12;
+            if is_water {
+                acc = lerp3(acc, c_water, 0.78);
+            } else if z < sea + 5.0 {
+                let wet = (1.0 - (z - sea) / 5.0) * 0.32;
+                acc = [acc[0] * (1.0 - wet), acc[1] * (1.0 - wet), acc[2] * (1.0 - wet)];
+            }
+
+            row[x * 3] = lin_to_srgb_u8(acc[0]);
+            row[x * 3 + 1] = lin_to_srgb_u8(acc[1]);
+            row[x * 3 + 2] = lin_to_srgb_u8(acc[2]);
+        }
+    });
+    write_rgb8_png(path, w, h, &rgb)
+}
+
+/// Bakes a glTF / UE5 / Unity-standard linear ORM PBR map PNG:
+/// - `R` = Multi-scale 8-compass Horizon Ambient Occlusion `[0..255]`
+/// - `G` = Physically based surface Roughness `[0..255]` (water ~0.08, snow ~0.46, rock ~0.78, foliage ~0.90)
+/// - `B` = Surface Wetness / Specular Mask `[0..255]` (water/river/shoreline/wetlands)
+pub fn write_orm_png(path: &Path, hf: &HeightField, biomes: &BiomeMap) -> io::Result<()> {
+    let w = hf.width;
+    let h = hf.height;
+    let heights = hf.combined_heights();
+    let cell_m = hf.cell_size_m().max(0.25);
+    let sea = hf.scale.sea_level_m;
+    let mut rgb = vec![0u8; w * h * 3];
+
+    let h_ref = &heights;
+    par_for_each_row_mut(&mut rgb, w * 3, |y, row| {
+        let dirs: [(isize, isize); 8] = [
+            (1, 0), (-1, 0), (0, 1), (0, -1),
+            (1, 1), (-1, 1), (1, -1), (-1, -1),
+        ];
+        for x in 0..w {
+            let idx = y * w + x;
+            let hc = h_ref[idx];
+            let mut occ = 0.0f32;
+            for &(dx, dy) in &dirs {
+                let mut max_ang = 0.0f32;
+                for &step in &[2isize, 6, 14] {
+                    let nx = (x as isize + dx * step).clamp(0, (w - 1) as isize) as usize;
+                    let ny = (y as isize + dy * step).clamp(0, (h - 1) as isize) as usize;
+                    let dist = ((dx * dx + dy * dy) as f32).sqrt() * (step as f32) * cell_m;
+                    let dh = h_ref[ny * w + nx] - hc;
+                    if dh > 0.0 {
+                        let s = dh / dist.max(1e-3);
+                        let ang = s / (1.0 + s * s).sqrt();
+                        if ang > max_ang {
+                            max_ang = ang;
+                        }
+                    }
+                }
+                occ += max_ang;
+            }
+            let ao = (1.0 - (occ / 8.0) * 1.12).clamp(0.14, 1.0);
+
+            let bw = biomes.weights[idx];
+            // Per-biome physical roughness: [snow, cliff, meadow, forest, sand, wetland, strata, water]
+            let rough_ch = [0.46f32, 0.78, 0.88, 0.92, 0.84, 0.56, 0.74, 0.08];
+            let mut rough = 0.0f32;
+            for k in 0..8 {
+                rough += bw[k] * rough_ch[k];
+            }
+            let water_cov = if hc < sea || hf.lake[idx] > 0.25 || hf.river_depth[idx] > 0.12 {
+                1.0f32
+            } else {
+                bw[7]
+            };
+            let shore_wet = if hc >= sea && hc < sea + 6.0 {
+                1.0 - (hc - sea) / 6.0
+            } else {
+                0.0
+            };
+            let wetness = (water_cov.max(biomes.wetness[idx] * 0.75).max(shore_wet * 0.85)
+                + bw[5] * 0.45)
+                .clamp(0.0, 1.0);
+            // Wet rock/sand gets visibly glossier (lower roughness)
+            rough = (rough * (1.0 - wetness * 0.55) + 0.07 * water_cov).clamp(0.05, 0.98);
+
+            row[x * 3] = (ao * 255.0).round() as u8;
+            row[x * 3 + 1] = (rough * 255.0).round() as u8;
+            row[x * 3 + 2] = (wetness * 255.0).round() as u8;
+        }
+    });
+    write_rgb8_png(path, w, h, &rgb)
+}
+
+/// Bakes industrial geological masks into a single RGBA8 PNG for procedural material graphs
+/// (Unreal Material Layer Blend / Houdini / Blender Shader Nodes):
+/// - `R` = Hydraulic Wear (carved gully intensity)
+/// - `G` = Sediment Deposition (alluvial fans & scree thickness)
+/// - `B` = Hydrology Flow (log-normalized drainage network)
+/// - `A` = Exposed Convexity & Cliff Mask (ridge edge wear & cliff selector)
+pub fn write_erosion_masks_png(
+    path: &Path,
+    hf: &HeightField,
+    biomes: &BiomeMap,
+) -> io::Result<()> {
+    let w = hf.width;
+    let h = hf.height;
+    let max_wear = hf.wear.iter().copied().fold(1e-3f32, f32::max);
+    let max_dep = hf.deposition.iter().copied().fold(1e-3f32, f32::max);
+    let max_flow = hf.flow.iter().copied().fold(1.0f32, f32::max);
+    let flow_log_max = max_flow.ln_1p().max(1.0);
+    let mut rgba = vec![0u8; w * h * 4];
+
+    par_for_each_row_mut(&mut rgba, w * 4, |y, row| {
+        for x in 0..w {
+            let idx = y * w + x;
+            let wear = (hf.wear[idx] / (max_wear * 0.30 + 1e-4)).clamp(0.0, 1.0);
+            let dep = (hf.deposition[idx] / (max_dep * 0.30 + 1e-4)).clamp(0.0, 1.0);
+            let flow = (hf.flow[idx].ln_1p() / flow_log_max).clamp(0.0, 1.0);
+            let nrm = hf.normal_at(x, y);
+            let steep = (1.0 - nrm[1].clamp(0.0, 1.0)) * 2.4;
+            let convex = (biomes.curvature[idx] * 2.5 + 0.5).clamp(0.0, 1.0);
+            let ridge_cliff = (steep * 0.65 + convex * 0.35).clamp(0.0, 1.0);
+
+            row[x * 4] = (wear * 255.0).round() as u8;
+            row[x * 4 + 1] = (dep * 255.0).round() as u8;
+            row[x * 4 + 2] = (flow * 255.0).round() as u8;
+            row[x * 4 + 3] = (ridge_cliff * 255.0).round() as u8;
+        }
+    });
+    write_rgba8_png(path, w, h, &rgba)
+}
+
 /// Writes Poisson-disk vegetation scatter point cloud to CSV.
 pub fn write_scatter_csv(path: &Path, instances: &[ScatterInstance]) -> io::Result<()> {
     let mut f = BufWriter::new(File::create(path)?);
@@ -243,5 +513,42 @@ mod tests {
         let last = u16::from_le_bytes([raw[raw.len() - 2], raw[raw.len() - 1]]);
         assert_eq!(first, 0);
         assert_eq!(last, 65535);
+    }
+
+    #[test]
+    fn pbr_albedo_orm_and_erosion_masks_bake_valid_pngs() {
+        use crate::biome::{BiomeConfig, compute_biomes};
+        use crate::noise::FractalParams;
+        use crate::tectonics::{BlendMode, apply_ridged};
+
+        let mut hf = HeightField::new(48, 48, WorldScale::default());
+        apply_ridged(&mut hf, FractalParams::default(), 2.2, 1800.0, BlendMode::Replace);
+        for i in 0..hf.len() {
+            hf.wear[i] = (i % 17) as f32 * 0.4;
+            hf.deposition[i] = ((i * 3) % 11) as f32 * 0.3;
+            hf.flow[i] = 1.0 + (i % 50) as f32 * 4.0;
+        }
+        let dir = std::env::temp_dir().join("strath_pbr_bake_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        for theme in [
+            BiomeTheme::Alpine,
+            BiomeTheme::Canyon,
+            BiomeTheme::Volcanic,
+            BiomeTheme::Highland,
+        ] {
+            let bm = compute_biomes(&hf, BiomeConfig::for_theme(theme));
+            let p_alb = dir.join(format!("{}_albedo.png", theme.name()));
+            let p_orm = dir.join(format!("{}_orm.png", theme.name()));
+            let p_msk = dir.join(format!("{}_masks.png", theme.name()));
+            write_albedo_png(&p_alb, &hf, &bm).unwrap();
+            write_orm_png(&p_orm, &hf, &bm).unwrap();
+            write_erosion_masks_png(&p_msk, &hf, &bm).unwrap();
+            for p in [&p_alb, &p_orm, &p_msk] {
+                let bytes = std::fs::read(p).unwrap();
+                assert_eq!(&bytes[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+                assert!(bytes.len() > 256);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
