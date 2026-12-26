@@ -161,3 +161,10 @@
   - 将连续的 `ShallowWater`、`Droplets`、`Thermal` 阶段合并至单次显存驻留会话中（单次上传 + 共享复用的 `flux_card / flux_diag` 显存缓冲 + 零中间回读 + 单次读回），大幅降低 2K/4K 峰值显存与 CPU↔GPU 传输开销。
 - 升级 [`src/dsl.rs`](./src/dsl.rs)：DSL 管线执行器自动识别并融合连续 GPU 侵蚀算子（`lite` 档与 `--cpu` 模式透明回退顺序 CPU 执行）。
 - **验证**：Full(GPU) & Lite(CPU) 双模式 34/34 测试全绿、`clippy --all-targets -- -D warnings` 零警告。
+
+## `v2.2.0` — 风成侵蚀算子（`erode_wind` 雅丹/风沙/雪檐）与不对称火山/高地峰脊升级
+- 新增 [`src/erosion.rs`](./src/erosion.rs) `erode_wind_cpu`（并接入 DSL `erode_wind`）：严格质量守恒的方向性风蚀与背风面盐跃堆积（风沙丘、雅丹流线崖、阿尔卑斯雪檐），实测质量守恒误差 `< 1e-4`。
+- 升级 [`src/tectonics.rs`](./src/tectonics.rs)：
+  - 火山破火山口升级为不对称锯齿双峰环壁（打破完美几何圆锥轮廓），并将外环礁珊瑚沙洲 Motu 拉近环抱翡翠礁湖。
+  - 苏格兰高地两侧山脊升级为格伦科三姐妹峰式锐利冰蚀山肩。
+- **验证**：35/35 单元测试与集成测试全绿、`clippy --all-targets -- -D warnings` 零警告。

@@ -9,7 +9,8 @@ use crate::biome::{
     scatter_vegetation,
 };
 use crate::erosion::{
-    DropletConfig, ShallowWaterConfig, ThermalConfig, erode_coastal_cpu, erode_glacial_cpu,
+    DropletConfig, ShallowWaterConfig, ThermalConfig, WindConfig, erode_coastal_cpu,
+    erode_glacial_cpu, erode_wind_cpu,
 };
 use crate::field::{HeightField, WorldScale};
 use crate::gpu::{
@@ -524,6 +525,17 @@ pub fn execute_pipeline(
                     get_f32(&st.args, "band", 32.0),
                     get_f32(&st.args, "strength", 0.7),
                     get_u32(&st.args, "iters", 20),
+                );
+            }
+            "erode_wind" => {
+                erode_wind_cpu(
+                    &mut hf,
+                    WindConfig {
+                        iterations: get_u32(&st.args, "iters", 30),
+                        azimuth_deg: get_f32(&st.args, "azimuth", 315.0),
+                        strength: get_f32(&st.args, "strength", 0.38),
+                        carry_cells: get_f32(&st.args, "carry", 1.6),
+                    },
                 );
             }
             "hydro" => {

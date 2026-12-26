@@ -412,19 +412,26 @@ pub fn apply_volcano_caldera(hf: &mut HeightField, cfg: VolcanoConfig) {
             let cone = (1.0 / (1.0 + (r * 1.95).powf(2.05)))
                 * (1.0 - smoothstep(0.92, 1.55, r));
 
-            // Organic fractal lava buttresses & parasitic ridge spurs (NO periodic sin(angle*11) spokes!)
-            let lava_ridge = ridged_multifractal(u, v, ridge_p, 2.0)
-                * smoothstep(cfg.crater_ratio * 0.9, cfg.crater_ratio * 1.5, r)
+            // Organic fractal lava buttresses, parasitic ridge spurs & asymmetric jagged caldera peaks
+            // (breaks uniform cone silhouette into dramatic Bora-Bora / Santorini volcanic massif!)
+            let ang = dy.atan2(dx);
+            let asym_rim = 1.0
+                + 0.16 * (ang - 0.85).cos()
+                + 0.11 * (ang * 2.0 + 1.1).sin()
+                + 0.08 * (ang * 3.0 - 0.6).cos();
+            let lava_ridge = ridged_multifractal(u, v, ridge_p, 2.2)
+                * smoothstep(cfg.crater_ratio * 0.75, cfg.crater_ratio * 1.35, r)
                 * (1.0 - smoothstep(0.55, 1.25, r));
 
-            // Slightly irregular rim crest around caldera
-            let rim_noise = 1.0 + 0.14 * fbm(u * 2.5, v * 2.5, shape_p);
+            // Slightly irregular jagged caldera crest around the crater rim
+            let rim_noise = 1.0 + 0.18 * fbm(u * 2.6, v * 2.6, shape_p);
             let crater_r = cfg.crater_ratio.clamp(0.08, 0.50) * rim_noise;
-            let in_crater = 1.0 - smoothstep(crater_r * 0.45, crater_r * 1.02, r);
-            // Subtle rim shoulder uplift just outside caldera lip
-            let rim_lip = (-(r - crater_r * 1.06).powi(2) / (0.055 * 0.055)).exp() * 0.08;
+            let in_crater = 1.0 - smoothstep(crater_r * 0.42, crater_r * 1.02, r);
+            // Dramatic jagged caldera rim pinnacles (higher on one side, breached lower saddle on opposite side)
+            let rim_lip = (-(r - crater_r * 1.08).powi(2) / (0.062 * 0.062)).exp()
+                * (0.14 * asym_rim + 0.08 * lava_ridge);
 
-            let profile = (cone * (1.0 + cfg.flank_ridges * lava_ridge)
+            let profile = (cone * (0.92 + 0.12 * asym_rim) * (1.0 + cfg.flank_ridges * 1.25 * lava_ridge)
                 + rim_lip
                 - in_crater * cfg.crater_depth)
                 .max(0.0);
@@ -707,23 +714,22 @@ pub fn apply_island_archipelago(
             let dy2 = v - 0.31;
             let d2 = (dx2 * dx2 + dy2 * dy2).sqrt() * 2.1 + warp * 0.65;
 
-            // Low sandy coral barrier motu / atoll islands rising cleanly above sea level around the turquoise lagoon!
+            // Low sandy coral barrier motu / atoll islands rising cleanly inside the turquoise lagoon!
             let ang = dy1.atan2(dx1);
-            let atoll_arc = smoothstep(-0.05, 0.52, (ang - 0.72).cos());
-            // Natural coral lagoon channel passes breaking the barrier reef into scenic motu islets
-            let motu_break = smoothstep(-0.12, 0.25, (ang * 5.0 + 0.4).sin());
-            let reef_r = coast_radius * 1.36;
-            let reef_strip = (-(d1 - reef_r).powi(2) / (0.036 * 0.036)).exp() * atoll_arc;
+            let atoll_arc = smoothstep(-0.25, 0.35, (ang - 0.78).cos());
+            let motu_break = smoothstep(-0.10, 0.28, (ang * 5.0 + 0.3).sin());
+            let reef_r = coast_radius * 1.24;
+            let reef_strip = (-(d1 - reef_r).powi(2) / (0.032 * 0.032)).exp() * atoll_arc;
             let motu_sand = reef_strip * (0.35 + 0.65 * motu_break);
 
             let d_land = d1.min(d2);
             let land_mask = (1.0 - smoothstep(coast_radius * 0.55, coast_radius * 0.98, d_land))
                 .clamp(0.0, 1.0);
             // Wide shallow coral lagoon shelf extending out to & slightly beyond the barrier reef
-            let lagoon_shelf = 1.0 - smoothstep(coast_radius * 0.92, coast_radius * 1.62, d_land);
+            let lagoon_shelf = 1.0 - smoothstep(coast_radius * 0.88, coast_radius * 1.56, d_land);
 
             let current = *cell;
-            let land_elev = current * land_mask + motu_sand * 46.0;
+            let land_elev = current * land_mask + motu_sand * 42.0;
             let ocean_base = sea_floor_m + (shelf_depth_m - sea_floor_m) * lagoon_shelf;
             let combined_mask = (land_mask + motu_sand * 0.92).clamp(0.0, 1.0);
             *cell = ocean_base * (1.0 - combined_mask) + land_elev;
@@ -783,11 +789,11 @@ pub fn apply_highland_escarpment(hf: &mut HeightField, relief_m: f32, seed: u32)
                 * (1.0 - smoothstep(0.16, 0.38, glen_dist))
                 * 0.042;
 
-            // Majestic flanking Highland Munros rising smoothly on west & east sides of the strath
-            let flank_peaks = smoothstep(0.10, 0.40, glen_dist)
-                * (0.46 * ridged_multifractal(u, v, crag_p, 1.95)
-                    + 0.30 * swiss_turbulence(u, v, crag_p, 0.18))
-                * (1.0 - 0.32 * smoothstep(0.75, 1.0, v));
+            // Majestic Glencoe-style sharp flanking Highland Munros rising dramatically on west & east sides
+            let flank_peaks = smoothstep(0.10, 0.38, glen_dist)
+                * (0.56 * ridged_multifractal(u, v, crag_p, 2.25)
+                    + 0.28 * swiss_turbulence(u, v, crag_p, 0.20))
+                * (1.0 - 0.28 * smoothstep(0.76, 1.0, v));
 
             // Smooth wetland strath floor (zero pitted craters inside the valley & loch!)
             let valley_flat_mask = smoothstep(0.08, 0.28, glen_dist)

@@ -859,6 +859,138 @@ pub fn erode_coastal_cpu(hf: &mut HeightField, wave_band_m: f32, strength: f32, 
     }
 }
 
+/// Configuration for directional Aeolian (wind) erosion & leeward drift/dune deposition.
+#[derive(Debug, Clone, Copy)]
+pub struct WindConfig {
+    /// Number of saltation & suspension passes.
+    pub iterations: u32,
+    /// Prevailing wind direction azimuth in degrees (`0` = +X east, `90` = +Y south).
+    pub azimuth_deg: f32,
+    /// Erosion/saltation strength in `[0.05, 1.0]`.
+    pub strength: f32,
+    /// Step transport distance in grid cells per iteration (e.g. `1.2..2.8`).
+    pub carry_cells: f32,
+}
+
+impl Default for WindConfig {
+    fn default() -> Self {
+        Self {
+            iterations: 35,
+            azimuth_deg: 315.0,
+            strength: 0.35,
+            carry_cells: 1.6,
+        }
+    }
+}
+
+/// Mass-conserving directional Aeolian (wind) erosion:
+/// Scours exposed windward crests/canyon walls (yardangs & sharp arêtes) and deposits
+/// streamlined saltation drifts/dunes/snow cornices in sheltered leeward wakes.
+pub fn erode_wind_cpu(hf: &mut HeightField, cfg: WindConfig) {
+    if cfg.iterations == 0 || cfg.strength <= 0.0 {
+        return;
+    }
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    let sea = hf.scale.sea_level_m;
+    let cell_m = hf.cell_size_m().max(0.25);
+    let tileable = hf.scale.tileable;
+
+    let rad = cfg.azimuth_deg.to_radians();
+    let wx = rad.cos();
+    let wy = rad.sin();
+    let step_cells = cfg.carry_cells.clamp(0.8, 3.5);
+    let str_c = cfg.strength.clamp(0.02, 1.0);
+    let max_lift = (cell_m * 0.08 * str_c).max(0.05);
+
+    let mut delta_out = vec![0.0f32; n];
+    let mut delta_in = vec![0.0f32; n];
+
+    for _ in 0..cfg.iterations {
+        let heights = hf.combined_heights();
+        delta_out.fill(0.0);
+        delta_in.fill(0.0);
+
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                let z = heights[i];
+                if z <= sea + 1.0 || hf.lake[i] > 0.3 {
+                    continue;
+                }
+                let nrm = hf.normal_at(x, y);
+                // Windward facing intensity (positive when surface faces INTO the incoming wind)
+                let windward = -(nrm[0] * wx + nrm[2] * wy);
+                if windward <= 0.04 {
+                    continue;
+                }
+                // Upwind elevation check: exposed peaks experience stronger shear than sheltered valleys
+                let ux = x as isize - (wx * 3.0).round() as isize;
+                let uy = y as isize - (wy * 3.0).round() as isize;
+                let (cux, cuy) = hf.coord(ux, uy);
+                let shelter = ((heights[cuy * w + cux] - z) / (3.0 * cell_m)).clamp(0.0, 1.0);
+                let exposure = (1.0 - shelter) * windward;
+                if exposure <= 0.02 {
+                    continue;
+                }
+
+                // Lift soft sediment easily, abrade rock slowly according to hardness
+                let hard = hf.hardness[i].clamp(0.08, 0.98);
+                let lift = (exposure * max_lift * (1.0 - 0.55 * hard)).min(max_lift);
+                if lift <= 1e-5 {
+                    continue;
+                }
+
+                // Deposit downwind into bilinearly distributed destination cells (strictly mass-conserving!)
+                let dx_f = x as f32 + wx * step_cells;
+                let dy_f = y as f32 + wy * step_cells;
+                if !tileable
+                    && (dx_f < 0.0 || dx_f >= (w - 1) as f32 || dy_f < 0.0 || dy_f >= (h - 1) as f32)
+                {
+                    continue;
+                }
+                let (x0, x1, tx) = if tileable {
+                    let rx = dx_f.rem_euclid(w as f32);
+                    let ix = rx.floor() as usize % w;
+                    (ix, (ix + 1) % w, rx - rx.floor())
+                } else {
+                    let ix = dx_f.floor() as usize;
+                    (ix, (ix + 1).min(w - 1), dx_f - ix as f32)
+                };
+                let (y0, y1, ty) = if tileable {
+                    let ry = dy_f.rem_euclid(h as f32);
+                    let iy = ry.floor() as usize % h;
+                    (iy, (iy + 1) % h, ry - ry.floor())
+                } else {
+                    let iy = dy_f.floor() as usize;
+                    (iy, (iy + 1).min(h - 1), dy_f - iy as f32)
+                };
+
+                delta_out[i] += lift;
+                delta_in[y0 * w + x0] += lift * (1.0 - tx) * (1.0 - ty);
+                delta_in[y0 * w + x1] += lift * tx * (1.0 - ty);
+                delta_in[y1 * w + x0] += lift * (1.0 - tx) * ty;
+                delta_in[y1 * w + x1] += lift * tx * ty;
+            }
+        }
+
+        for i in 0..n {
+            let out_m = delta_out[i];
+            if out_m > 0.0 {
+                let from_sed = out_m.min(hf.sediment[i]);
+                hf.sediment[i] -= from_sed;
+                hf.bedrock[i] -= out_m - from_sed;
+                hf.wear[i] += out_m;
+            }
+            let in_m = delta_in[i];
+            if in_m > 0.0 {
+                hf.deposit_cell(i, in_m);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -921,5 +1053,35 @@ mod tests {
         erode_coastal_cpu(&mut hf, 45.0, 0.6, 15);
         assert_eq!(hf.count_non_finite(), 0);
         assert!(hf.glacial.iter().copied().sum::<f32>() > 0.1);
+    }
+
+    #[test]
+    fn wind_erosion_conserves_mass_and_sculpts_leeward_drift() {
+        let mut hf = HeightField::new(
+            64,
+            64,
+            WorldScale {
+                world_size_m: 1024.0,
+                max_elevation_m: 1200.0,
+                sea_level_m: -100.0,
+                tileable: true,
+            },
+        );
+        apply_ridged(&mut hf, FractalParams::default(), 2.2, 900.0, BlendMode::Replace);
+        let vol0 = hf.total_solid_volume_m3();
+        erode_wind_cpu(
+            &mut hf,
+            WindConfig {
+                iterations: 25,
+                azimuth_deg: 315.0,
+                strength: 0.65,
+                carry_cells: 1.8,
+            },
+        );
+        let vol1 = hf.total_solid_volume_m3();
+        let rel = (vol1 - vol0).abs() / vol0.abs().max(1.0);
+        assert!(rel < 1e-4, "wind erosion mass drift {rel}");
+        assert_eq!(hf.count_non_finite(), 0);
+        assert!(hf.deposition.iter().copied().sum::<f32>() > 1.0);
     }
 }
