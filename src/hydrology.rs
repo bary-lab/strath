@@ -194,7 +194,7 @@ pub fn solve_hydrology(hf: &mut HeightField, cfg: HydrologyConfig) -> HydrologyR
         // Connected-component BFS over depressed basins
         let mut visited = vec![false; n];
         let mut queue = VecDeque::new();
-        let min_basin_cells = ((n as f32 / (512.0 * 512.0)) * 28.0).max(8.0) as usize;
+        let min_basin_cells = ((n as f32 / (512.0 * 512.0)) * 95.0).max(18.0) as usize;
         let max_basin_cells = (n as f32 * 0.25) as usize;
 
         for start in 0..n {
@@ -256,7 +256,10 @@ pub fn solve_hydrology(hf: &mut HeightField, cfg: HydrologyConfig) -> HydrologyR
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_unstable_by(|&a, &b| filled[b].total_cmp(&filled[a]));
 
-    // 3. Multiple Flow Direction (Freeman MFD) flow accumulation with orographic rainfall weight
+    // 3. Hybrid MFD / D8 flow accumulation:
+    //    - Steep natural slopes use Freeman MFD for smooth dendritic hillslope dispersion
+    //    - Flat Priority-Flood-filled planes (`filled - orig > 0.05`) use strict D8 steepest path
+    //      so drained basins never fan out into diamond/triangular wavefront artifacts!
     let (lo, hi) = hf.elevation_range();
     let span = (hi - lo).max(1.0);
     let mut flow = vec![0.0f32; n];
@@ -277,6 +280,7 @@ pub fn solve_hydrology(hf: &mut HeightField, cfg: HydrologyConfig) -> HydrologyR
         }
         let cx = (i % w) as isize;
         let cy = (i / w) as isize;
+        let in_filled_flat = (filled[i] - orig_heights[i]) > 0.05;
 
         let mut weights = [0.0f32; 8];
         let mut sum_w = 0.0f32;
@@ -303,7 +307,11 @@ pub fn solve_hydrology(hf: &mut HeightField, cfg: HydrologyConfig) -> HydrologyR
             }
         }
         d8_down[i] = best_ni;
-        if sum_w > 0.0 {
+        if in_filled_flat {
+            if best_ni != usize::MAX {
+                flow[best_ni] += flow[i];
+            }
+        } else if sum_w > 0.0 {
             let f_self = flow[i];
             for (k, &(ox, oy, _)) in NB8.iter().enumerate() {
                 if weights[k] > 0.0 {

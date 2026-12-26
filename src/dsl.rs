@@ -18,10 +18,10 @@ use crate::gpu::{
 use crate::hydrology::{HydrologyConfig, HydrologyResult, solve_hydrology};
 use crate::noise::FractalParams;
 use crate::tectonics::{
-    BlendMode, CanyonMeanderConfig, StrataConfig, TectonicConfig, VolcanoConfig,
+    BlendMode, CanyonMeanderConfig, LochConfig, StrataConfig, TectonicConfig, VolcanoConfig,
     apply_canyon_meander, apply_domain_warp, apply_fbm, apply_glacial_valley,
-    apply_highland_escarpment, apply_island_archipelago, apply_ridged, apply_strata_terrace,
-    apply_swiss, apply_tectonic_voronoi, apply_volcano_caldera,
+    apply_highland_escarpment, apply_island_archipelago, apply_ridged, apply_river_or_loch_basin,
+    apply_strata_terrace, apply_swiss, apply_tectonic_voronoi, apply_volcano_caldera,
 };
 use std::collections::HashMap;
 use std::time::Instant;
@@ -65,19 +65,20 @@ pub fn preset_dsl(name: &str, resolution: usize, seed_override: Option<u32>) -> 
     match name.to_ascii_lowercase().as_str() {
         "alpine" | "alps" => Some(format!(
             concat!(
-                "world res={res} size=9600 max_h=2950 sea=0 tileable=false seed={seed}\n",
-                "| ridged freq=1.35 oct=8 lac=2.08 gain=0.52 sharp=2.35 amp=1750 mode=replace\n",
+                "world res={res} size=9600 max_h=3050 sea=0 tileable=false seed={seed}\n",
+                "| ridged freq=1.35 oct=8 lac=2.08 gain=0.52 sharp=2.45 amp=1850 mode=replace\n",
                 "| swiss freq=2.2 oct=7 lac=2.10 gain=0.52 warp=0.25 amp=780 mode=add\n",
-                "| tectonic plates=2 uplift=820 fault=180 warp=0.26\n",
+                "| tectonic plates=2 uplift=880 fault=180 warp=0.26\n",
                 "| warp freq=1.25 oct=3 strength=0.11\n",
-                "| glacial_valley depth=880 width=0.23 bend=0.14\n",
-                "| normalize min=220 max=2980\n",
-                "| erode_glacial snowline=1650 strength=0.75 iters=24\n",
+                "| glacial_valley depth=940 width=0.23 bend=0.14\n",
+                "| normalize min=220 max=3080\n",
+                "| erode_glacial snowline=1500 strength=0.78 iters=24\n",
                 "| erode_sw iters={sw_iters} rain=0.022 evap=0.015 kc=5.2 ks=0.42 kd=0.30\n",
-                "| erode_drop count={drops} radius=3 inertia=0.26 cap=8.8 erode=0.38\n",
-                "| thermal iters=70 talus=32 rock=54 rate=0.34\n",
-                "| hydro fill_lakes=true min_lake=2.5 max_lake=95 min_flow=420 carve=16 wf_slope=34 wf_flow=3200\n",
-                "| biome theme=alpine snowline=0.58 timberline=0.44 moisture=1.15\n",
+                "| erode_drop count={drops} radius=3 inertia=0.26 cap=9.2 erode=0.40\n",
+                "| ridged freq=9.5 oct=4 lac=2.18 gain=0.50 sharp=2.3 amp=115 mode=add\n",
+                "| thermal iters=60 talus=32 rock=56 rate=0.34\n",
+                "| hydro fill_lakes=true min_lake=6.0 max_lake=95 min_flow=520 carve=16 wf_slope=36 wf_flow=4200\n",
+                "| biome theme=alpine snowline=0.42 timberline=0.44 moisture=1.18\n",
                 "| scatter min_dist=36 max=14000\n"
             ),
             res = res,
@@ -88,15 +89,15 @@ pub fn preset_dsl(name: &str, resolution: usize, seed_override: Option<u32>) -> 
         "canyon" | "grand_canyon" => Some(format!(
             concat!(
                 "world res={res} size=9200 max_h=1950 sea=0 tileable=false seed={seed}\n",
-                "| fbm freq=1.2 oct=5 lac=2.04 gain=0.46 amp=260 mode=replace\n",
-                "| swiss freq=2.0 oct=5 lac=2.08 gain=0.48 warp=0.14 amp=220 mode=add\n",
-                "| normalize min=1460 max=1920\n",
-                "| canyon depth=920 floor=0.024 rim=0.175 meander=0.21 freq=1.35 tribs=0.72\n",
-                "| strata bands=14 terrace=0.62 tilt_x=95 tilt_y=-55 fold=65 contrast=0.88\n",
+                "| fbm freq=1.2 oct=5 lac=2.04 gain=0.46 amp=240 mode=replace\n",
+                "| swiss freq=2.0 oct=5 lac=2.08 gain=0.48 warp=0.14 amp=200 mode=add\n",
+                "| normalize min=1480 max=1920\n",
+                "| canyon depth=940 floor=0.026 rim=0.185 meander=0.22 freq=1.15 tribs=0.74\n",
+                "| strata bands=14 terrace=0.64 tilt_x=95 tilt_y=-55 fold=60 contrast=0.88\n",
                 "| erode_sw iters={sw_iters} rain=0.016 evap=0.018 kc=4.8 ks=0.42 kd=0.28\n",
-                "| erode_drop count={drops} radius=3 inertia=0.20 cap=8.0 erode=0.38\n",
-                "| thermal iters=55 talus=31 rock=64 rate=0.30\n",
-                "| hydro fill_lakes=false min_lake=5.0 max_lake=20 min_flow=340 carve=18 wf_slope=45 wf_flow=99999999\n",
+                "| erode_drop count={drops} radius=3 inertia=0.20 cap=8.2 erode=0.38\n",
+                "| thermal iters=52 talus=31 rock=64 rate=0.30\n",
+                "| hydro fill_lakes=false min_lake=8.0 max_lake=20 min_flow=420 carve=18 wf_slope=48 wf_flow=99999999\n",
                 "| biome theme=canyon snowline=1.40 timberline=0.22 moisture=0.32\n",
                 "| scatter min_dist=44 max=9000\n"
             ),
@@ -108,17 +109,17 @@ pub fn preset_dsl(name: &str, resolution: usize, seed_override: Option<u32>) -> 
         "volcanic" | "volcano" | "island" => Some(format!(
             concat!(
                 "world res={res} size=8600 max_h=1450 sea=0 tileable=false seed={seed}\n",
-                "| ridged freq=2.2 oct=6 lac=2.10 gain=0.50 sharp=1.95 amp=280 mode=replace\n",
-                "| volcano cx=0.45 cy=0.48 radius=0.33 height=1380 crater=0.22 depth=0.42 ribs=0.22\n",
-                "| volcano cx=0.77 cy=0.31 radius=0.14 height=520 crater=0.18 depth=0.32 ribs=0.16\n",
+                "| ridged freq=2.2 oct=6 lac=2.10 gain=0.50 sharp=1.95 amp=260 mode=replace\n",
+                "| volcano cx=0.45 cy=0.48 radius=0.33 height=1360 crater=0.22 depth=0.36 ribs=0.24\n",
+                "| volcano cx=0.77 cy=0.31 radius=0.14 height=520 crater=0.18 depth=0.28 ribs=0.16\n",
                 "| warp freq=1.7 oct=3 strength=0.055\n",
-                "| island sea_floor=-180 shelf=-10 radius=0.35\n",
+                "| island sea_floor=-180 shelf=-9 radius=0.35\n",
                 "| erode_sw iters={sw_iters} rain=0.024 evap=0.014 kc=5.0 ks=0.44 kd=0.32\n",
-                "| erode_drop count={drops} radius=3 inertia=0.24 cap=8.5 erode=0.38\n",
-                "| erode_coastal band=28 strength=0.72 iters=20\n",
-                "| thermal iters=65 talus=31 rock=50 rate=0.34\n",
-                "| hydro fill_lakes=true min_lake=2.5 max_lake=130 min_flow=420 carve=12 wf_slope=42 wf_flow=99999999\n",
-                "| biome theme=volcanic snowline=1.35 timberline=0.66 moisture=1.45\n",
+                "| erode_drop count={drops} radius=3 inertia=0.24 cap=8.8 erode=0.40\n",
+                "| erode_coastal band=26 strength=0.72 iters=20\n",
+                "| thermal iters=60 talus=31 rock=52 rate=0.34\n",
+                "| hydro fill_lakes=true min_lake=12.0 max_lake=260 min_flow=520 carve=10 wf_slope=45 wf_flow=99999999\n",
+                "| biome theme=volcanic snowline=1.35 timberline=0.72 moisture=1.55\n",
                 "| scatter min_dist=32 max=15000\n"
             ),
             res = res,
@@ -130,15 +131,16 @@ pub fn preset_dsl(name: &str, resolution: usize, seed_override: Option<u32>) -> 
             concat!(
                 "world res={res} size=7800 max_h=1180 sea=0 tileable=false seed={seed}\n",
                 "| highland relief=1120\n",
-                "| swiss freq=2.6 oct=6 lac=2.12 gain=0.50 warp=0.18 amp=240 mode=add\n",
-                "| strata bands=9 terrace=0.32 tilt_x=50 tilt_y=35 fold=55 contrast=0.60\n",
+                "| swiss freq=2.6 oct=6 lac=2.12 gain=0.50 warp=0.18 amp=220 mode=add\n",
+                "| strata bands=9 terrace=0.34 tilt_x=50 tilt_y=35 fold=50 contrast=0.60\n",
                 "| warp freq=1.5 oct=3 strength=0.075\n",
                 "| normalize min=35 max=1160\n",
                 "| erode_sw iters={sw_iters} rain=0.028 evap=0.012 kc=4.8 ks=0.38 kd=0.32\n",
                 "| erode_drop count={drops} radius=3 inertia=0.28 cap=7.4 erode=0.32\n",
-                "| thermal iters=55 talus=31 rock=54 rate=0.32\n",
-                "| hydro fill_lakes=true min_lake=2.0 max_lake=85 min_flow=320 carve=16 wf_slope=22 wf_flow=950\n",
-                "| biome theme=highland snowline=0.96 timberline=0.38 moisture=1.70\n",
+                "| thermal iters=52 talus=31 rock=54 rate=0.32\n",
+                "| loch cx=0.50 cy=0.73 rx=0.17 ry=0.11 bias=12 depth=52\n",
+                "| hydro fill_lakes=true min_lake=10.0 max_lake=95 min_flow=380 carve=16 wf_slope=22 wf_flow=950\n",
+                "| biome theme=highland snowline=0.96 timberline=0.40 moisture=1.75\n",
                 "| scatter min_dist=34 max=14000\n"
             ),
             res = res,
@@ -429,6 +431,20 @@ pub fn execute_pipeline(
             }
             "highland" => {
                 apply_highland_escarpment(&mut hf, get_f32(&st.args, "relief", 1300.0), stage_seed);
+            }
+            "loch" => {
+                apply_river_or_loch_basin(
+                    &mut hf,
+                    LochConfig {
+                        cx: get_f32(&st.args, "cx", 0.50),
+                        cy: get_f32(&st.args, "cy", 0.72),
+                        rx: get_f32(&st.args, "rx", 0.16),
+                        ry: get_f32(&st.args, "ry", 0.11),
+                        water_level_bias_m: get_f32(&st.args, "bias", 12.0),
+                        max_depth_m: get_f32(&st.args, "depth", 50.0),
+                        seed: stage_seed,
+                    },
+                );
             }
             "normalize" => {
                 let default_max = hf.scale.max_elevation_m;

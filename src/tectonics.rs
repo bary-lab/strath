@@ -483,17 +483,14 @@ pub fn apply_canyon_meander(hf: &mut HeightField, cfg: CanyonMeanderConfig) {
         tileable: hf.scale.tileable,
     };
 
-    // Sample dramatic S-curve meandering canyon entering at north-west and exiting south-east
-    let samples = 200usize;
+    // Sample a smooth, sweeping Horseshoe-Bend meander (broad cinematic curves, zero sharp kinks)
+    let samples = 280usize;
     let mut curve = Vec::with_capacity(samples);
     for i in 0..samples {
         let t = i as f32 / (samples - 1) as f32;
-        let base_x = 0.26 + 0.48 * t;
-        let base_y = t;
-        let phase = t * std::f32::consts::TAU * cfg.meander_freq + 0.45;
-        let sway = cfg.meander_amp * phase.sin() + 0.30 * cfg.meander_amp * (phase * 1.85 - 0.7).cos();
-        let cx = base_x + sway * 0.86;
-        let cy = base_y - sway * 0.26;
+        let phase = t * std::f32::consts::TAU * cfg.meander_freq + 0.35;
+        let cx = 0.50 + cfg.meander_amp * phase.sin() + 0.12 * (t - 0.5);
+        let cy = t;
         curve.push((cx, cy, t));
     }
 
@@ -501,7 +498,7 @@ pub fn apply_canyon_meander(hf: &mut HeightField, cfg: CanyonMeanderConfig) {
         let v = y as f32 / (h - 1).max(1) as f32;
         for (x, cell) in row.iter_mut().enumerate() {
             let u = x as f32 / (w - 1).max(1) as f32;
-            let wall_jitter = fbm(u, v, noise_p) * 0.036;
+            let wall_jitter = fbm(u, v, noise_p) * 0.032;
 
             let mut min_d = f32::INFINITY;
             let mut best_t = 0.0f32;
@@ -516,26 +513,80 @@ pub fn apply_canyon_meander(hf: &mut HeightField, cfg: CanyonMeanderConfig) {
             }
 
             let d_eff = (min_d + wall_jitter).max(0.0);
-            let inner = 1.0 - smoothstep(cfg.floor_width, cfg.floor_width * 2.5, d_eff);
-            let mid_bench = 1.0 - smoothstep(cfg.floor_width * 2.0, cfg.rim_width * 0.65, d_eff);
+            let river_bed = 1.0 - smoothstep(cfg.floor_width * 0.65, cfg.floor_width * 1.45, min_d + wall_jitter * 0.28);
+            let inner = 1.0 - smoothstep(cfg.floor_width, cfg.floor_width * 2.8, d_eff);
+            let mid_bench = 1.0 - smoothstep(cfg.floor_width * 2.2, cfg.rim_width * 0.68, d_eff);
             let outer = 1.0 - smoothstep(cfg.rim_width * 0.55, cfg.rim_width, d_eff);
-            // Classic Grand Canyon stepped amphitheater: inner gorge + Tonto Platform bench + outer redwall cliff
-            let wall_profile = (0.42 * inner + 0.34 * mid_bench + 0.24 * outer).clamp(0.0, 1.0);
+            let wall_profile = (0.40 * inner + 0.35 * mid_bench + 0.25 * outer).clamp(0.0, 1.0);
 
             // Dendritic side canyons & mesa alcoves
             let trib_sig = 1.0 - ridged_multifractal(u, v, trib_p, 2.2);
-            let trib_zone = smoothstep(cfg.floor_width * 1.4, cfg.rim_width * 0.85, min_d)
+            let trib_zone = smoothstep(cfg.floor_width * 1.5, cfg.rim_width * 0.85, min_d)
                 * (1.0 - smoothstep(cfg.rim_width * 0.9, cfg.rim_width * 2.6, min_d));
-            let trib_cut = (1.0 - smoothstep(0.20, 0.52, trib_sig)) * trib_zone * cfg.tributaries * 0.56;
+            let trib_cut = (1.0 - smoothstep(0.20, 0.52, trib_sig)) * trib_zone * cfg.tributaries * 0.58;
 
             let base_plateau = *cell;
-            // Strictly monotonic graded river floor descending from 680m (t=0) down to 440m (t=1)
-            let river_floor_m = 680.0 - 240.0 * best_t;
+            // Strictly monotonic graded river channel descending cleanly so the emerald Colorado river flows continuously!
+            let river_floor_m = 620.0 - 210.0 * best_t;
             let target_carved = base_plateau - wall_profile.max(trib_cut) * cfg.depth_m;
-            // Smoothly blend river channel floor to exact graded profile so the main river never stalls
-            *cell = target_carved * (1.0 - inner * 0.88) + river_floor_m * (inner * 0.88);
+            let carved = target_carved * (1.0 - inner * 0.82) + (river_floor_m + 35.0) * (inner * 0.82);
+            *cell = carved * (1.0 - river_bed) + river_floor_m * river_bed;
         }
     });
+}
+
+/// Configuration for a cohesive glacially scoured lake / Scottish Loch basin.
+#[derive(Debug, Clone, Copy)]
+pub struct LochConfig {
+    pub cx: f32,
+    pub cy: f32,
+    pub rx: f32,
+    pub ry: f32,
+    pub water_level_bias_m: f32,
+    pub max_depth_m: f32,
+    pub seed: u32,
+}
+
+/// Carves a continuous, smooth-bottomed Scottish Loch / valley lake basin into bedrock
+/// so Priority-Flood fills a single cohesive mirror lake rather than fragmented puddles.
+pub fn apply_river_or_loch_basin(hf: &mut HeightField, cfg: LochConfig) {
+    let w = hf.width;
+    let h = hf.height;
+    let p = FractalParams {
+        freq: 3.0,
+        octaves: 4,
+        lacunarity: 2.0,
+        gain: 0.5,
+        seed: cfg.seed,
+        tileable: hf.scale.tileable,
+    };
+    let center_x = ((cfg.cx * (w - 1) as f32).round() as usize).min(w - 1);
+    let center_y = ((cfg.cy * (h - 1) as f32).round() as usize).min(h - 1);
+    let target_surf = hf.elevation(center_x, center_y) + cfg.water_level_bias_m;
+
+    for y in 0..h {
+        let v = y as f32 / (h - 1).max(1) as f32;
+        for x in 0..w {
+            let u = x as f32 / (w - 1).max(1) as f32;
+            let dx = (u - cfg.cx) / cfg.rx.max(0.02);
+            let dy = (v - cfg.cy) / cfg.ry.max(0.02);
+            let r = (dx * dx + dy * dy).sqrt() + fbm(u * 2.0, v * 2.0, p) * 0.24;
+            if r < 1.35 {
+                let basin_t = 1.0 - smoothstep(0.15, 1.05, r);
+                let shore_t = 1.0 - smoothstep(0.85, 1.35, r);
+                let i = y * w + x;
+                let cur = hf.elevation_idx(i);
+                let bed_target = target_surf - basin_t * cfg.max_depth_m + (1.0 - basin_t) * 18.0;
+                let blended = cur * (1.0 - shore_t * 0.85) + bed_target * (shore_t * 0.85);
+                if blended < cur {
+                    let drop = cur - blended;
+                    let from_sed = drop.min(hf.sediment[i]);
+                    hf.sediment[i] -= from_sed;
+                    hf.bedrock[i] -= drop - from_sed;
+                }
+            }
+        }
+    }
 }
 
 /// Carves a sweeping open-ended glacial U-shaped valley and flanking alpine massif framing
@@ -631,23 +682,25 @@ pub fn apply_island_archipelago(
             let dy2 = v - 0.31;
             let d2 = (dx2 * dx2 + dy2 * dy2).sqrt() * 2.1 + warp * 0.65;
 
-            // Low sandy coral barrier motu / atoll enclosing a wide crystal-clear turquoise lagoon!
+            // Low sandy coral barrier motu / atoll islands rising cleanly above sea level around the turquoise lagoon!
             let ang = dy1.atan2(dx1);
-            let atoll_arc = smoothstep(0.15, 0.72, (ang - 0.68).cos())
-                * (1.0 - smoothstep(0.88, 0.99, (ang - 0.68).cos()).mul_add(0.45, 0.0));
-            let reef_r = coast_radius * 1.38;
-            let reef_strip = (-(d1 - reef_r).powi(2) / (0.028 * 0.028)).exp() * atoll_arc;
+            let atoll_arc = smoothstep(-0.05, 0.52, (ang - 0.72).cos());
+            // Natural coral lagoon channel passes breaking the barrier reef into scenic motu islets
+            let motu_break = smoothstep(-0.12, 0.25, (ang * 5.0 + 0.4).sin());
+            let reef_r = coast_radius * 1.36;
+            let reef_strip = (-(d1 - reef_r).powi(2) / (0.036 * 0.036)).exp() * atoll_arc;
+            let motu_sand = reef_strip * (0.35 + 0.65 * motu_break);
 
             let d_land = d1.min(d2);
             let land_mask = (1.0 - smoothstep(coast_radius * 0.55, coast_radius * 0.98, d_land))
                 .clamp(0.0, 1.0);
-            // Wide shallow coral lagoon shelf extending out to the barrier reef
-            let lagoon_shelf = 1.0 - smoothstep(coast_radius * 0.92, coast_radius * 1.56, d_land);
+            // Wide shallow coral lagoon shelf extending out to & slightly beyond the barrier reef
+            let lagoon_shelf = 1.0 - smoothstep(coast_radius * 0.92, coast_radius * 1.62, d_land);
 
             let current = *cell;
-            let land_elev = current * land_mask + reef_strip * 26.0;
+            let land_elev = current * land_mask + motu_sand * 46.0;
             let ocean_base = sea_floor_m + (shelf_depth_m - sea_floor_m) * lagoon_shelf;
-            let combined_mask = (land_mask + reef_strip * 0.85).clamp(0.0, 1.0);
+            let combined_mask = (land_mask + motu_sand * 0.92).clamp(0.0, 1.0);
             *cell = ocean_base * (1.0 - combined_mask) + land_elev;
         }
     });

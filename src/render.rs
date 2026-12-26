@@ -463,8 +463,8 @@ impl<'a> RenderScene<'a> {
         let hard = Self::bilerp(&self.hf.hardness, i00, i10, i01, i11, tx, tz);
 
         let mut bw = [0.0f32; 8];
-        for k in 0..8 {
-            bw[k] = self.biomes.weights[i00][k] * w00
+        for (k, dst) in bw.iter_mut().enumerate() {
+            *dst = self.biomes.weights[i00][k] * w00
                 + self.biomes.weights[i10][k] * w10
                 + self.biomes.weights[i01][k] * w01
                 + self.biomes.weights[i11][k] * w11;
