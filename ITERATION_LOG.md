@@ -51,3 +51,9 @@
   - **水力几何河床自适应雕刻** + 河岸侧向平滑。
   - **瀑布落差检测 (`WaterfallSite`)** 与 **主干河道中心线矢量化 (`RiverPolyline`)**。
 - **验证**：15/15 单元测试通过（含精确堰塞口水位填洼、人工断崖瀑布命中与河道提取）、`clippy -D warnings` 零警告。
+
+## `v0.6.0` — 生态群落 8 通道 Splatmap 与 Bridson 泊松盘植被散布
+- 新增 [`src/biome.rs`](./src/biome.rs)：
+  - 基于海拔、坡度、Laplacian 曲率、太阳朝向日照（Insolation）、地形湿润指数（TWI）、沉积/冲刷、岩性硬度，自动生成严格归一化（$\sum w = 1$）的 **8 通道语义 Biome Splatmap**（雪/冰、悬崖岩、高山草甸/石南/灌丛、针叶林/热带林、碎石坡/河滩砂石、湿地/泥炭/河岸、沉积岩阶/火山玄武岩、水体），内置 `Alpine` / `Canyon` / `Volcanic` / `Highland` 4 大生态主题。
+  - 实现 $O(N)$ 网格加速 **Bridson Poisson-Disk Sampling** 植被/漂砾点云散布（严格最小间距、坡度过滤、避水避雪）。
+- **验证**：17/17 单元测试通过（全主题权重归一化、泊松盘最小间距与避水校验）、`clippy -D warnings` 零警告。
