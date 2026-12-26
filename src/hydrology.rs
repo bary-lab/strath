@@ -1,12 +1,13 @@
-//! Hydrological network solver:
-//! - Barnes (2014) Priority-Flood depression filling for alpine/crater/valley lakes
+//! Hydrological network solver (v1.1.0):
+//! - Barnes (2014) Priority-Flood depression filling with connected-basin whole-lake validation
+//!   (eliminates hollow "donut" lakes and prevents flooding open canyon river channels)
 //! - Freeman MFD (Multiple Flow Direction) flow accumulation with topological sort
 //! - Hydraulic-geometry adaptive river channel carving
-//! - Waterfall drop detection & river spline centerline extraction
+//! - Strict high-flow escarpment waterfall detection & river spline vectorization
 
 use crate::field::HeightField;
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, VecDeque};
 use std::f32::consts::SQRT_2;
 
 /// Hydrology solver configuration.
@@ -16,15 +17,15 @@ pub struct HydrologyConfig {
     pub fill_lakes: bool,
     /// Minimum depression depth (m) required to classify as a standing lake.
     pub min_lake_depth_m: f32,
-    /// Maximum lake fill depth (m) clamped to avoid flooding entire macro-basins.
+    /// Maximum basin max-depth (m) eligible to form a lake; deeper macro-basins are drained instead of flooded.
     pub max_lake_depth_m: f32,
-    /// Flow accumulation threshold (in equivalent cells) for river channel classification.
+    /// Flow accumulation threshold (in equivalent cells at 512²) for river channel classification.
     pub min_river_flow: f32,
     /// Adaptive river channel carve depth scale in meters (`0.0` disables carving).
     pub carve_depth_m: f32,
-    /// Minimum slope (degrees) for waterfall detection along rivers.
+    /// Minimum slope (degrees) for waterfall detection along major rivers.
     pub waterfall_slope_deg: f32,
-    /// Minimum flow accumulation required for a waterfall site.
+    /// Minimum flow accumulation (at 512²) required for a waterfall site (must be a real river, not a dry gully).
     pub min_waterfall_flow: f32,
     /// MFD flow concentration exponent (`1.0` = diffusive, `1.5..2.0` = sharp rivers).
     pub mfd_exponent: f32,
@@ -34,13 +35,13 @@ impl Default for HydrologyConfig {
     fn default() -> Self {
         Self {
             fill_lakes: true,
-            min_lake_depth_m: 1.5,
-            max_lake_depth_m: 160.0,
-            min_river_flow: 180.0,
+            min_lake_depth_m: 2.0,
+            max_lake_depth_m: 140.0,
+            min_river_flow: 380.0,
             carve_depth_m: 14.0,
-            waterfall_slope_deg: 24.0,
-            min_waterfall_flow: 95.0,
-            mfd_exponent: 1.45,
+            waterfall_slope_deg: 30.0,
+            min_waterfall_flow: 1800.0,
+            mfd_exponent: 1.65,
         }
     }
 }
@@ -88,7 +89,6 @@ impl Eq for MinCell {}
 
 impl Ord for MinCell {
     fn cmp(&self, other: &Self) -> Ordering {
-        // Reversed order so BinaryHeap acts as a min-heap
         other
             .elev
             .total_cmp(&self.elev)
@@ -122,7 +122,6 @@ pub fn priority_flood(heights: &[f32], width: usize, height: usize, sea_level_m:
     let mut visited = vec![false; n];
     let mut open = BinaryHeap::with_capacity(width * 2 + height * 2);
 
-    // Seed edges and ocean cells below sea level as drainage outlets
     for y in 0..height {
         for x in 0..width {
             let i = y * width + x;
@@ -155,11 +154,7 @@ pub fn priority_flood(heights: &[f32], width: usize, height: usize, sea_level_m:
             }
             visited[ni] = true;
             let orig = heights[ni];
-            let new_e = if orig <= elev {
-                elev + eps
-            } else {
-                orig
-            };
+            let new_e = if orig <= elev { elev + eps } else { orig };
             filled[ni] = new_e;
             open.push(MinCell {
                 elev: new_e,
@@ -170,8 +165,8 @@ pub fn priority_flood(heights: &[f32], width: usize, height: usize, sea_level_m:
     filled
 }
 
-/// Runs complete hydrological conditioning, lake extraction, MFD flow accumulation,
-/// river channel carving, waterfall detection, and river spline vectorization.
+/// Runs complete hydrological conditioning, connected-basin lake extraction, MFD flow accumulation,
+/// river channel carving, strict waterfall detection, and river spline vectorization.
 pub fn solve_hydrology(hf: &mut HeightField, cfg: HydrologyConfig) -> HydrologyResult {
     let w = hf.width;
     let h = hf.height;
@@ -182,18 +177,77 @@ pub fn solve_hydrology(hf: &mut HeightField, cfg: HydrologyConfig) -> HydrologyR
     let orig_heights = hf.combined_heights();
     let filled = priority_flood(&orig_heights, w, h, sea);
 
-    // 1. Extract natural depression lakes
+    // 1. Extract natural depression lakes per connected basin (guarantees flat mirror lakes, NEVER hollow rings!)
     let mut lake_cell_count = 0usize;
     hf.lake.fill(0.0);
-    if cfg.fill_lakes {
+    if cfg.fill_lakes && cfg.max_lake_depth_m > cfg.min_lake_depth_m {
+        let mut raw_dep = vec![0.0f32; n];
         for i in 0..n {
-            if orig_heights[i] <= sea {
+            if orig_heights[i] > sea + 0.5 {
+                let d = (filled[i] - orig_heights[i]).max(0.0);
+                if d > 0.15 {
+                    raw_dep[i] = d;
+                }
+            }
+        }
+
+        // Connected-component BFS over depressed basins
+        let mut visited = vec![false; n];
+        let mut queue = VecDeque::new();
+        let min_basin_cells = ((n as f32 / (512.0 * 512.0)) * 28.0).max(8.0) as usize;
+        let max_basin_cells = (n as f32 * 0.25) as usize;
+
+        for start in 0..n {
+            if raw_dep[start] <= 0.15 || visited[start] {
                 continue;
             }
-            let depth = (filled[i] - orig_heights[i]).max(0.0);
-            if depth >= cfg.min_lake_depth_m && depth <= cfg.max_lake_depth_m {
-                hf.lake[i] = depth;
-                lake_cell_count += 1;
+            visited[start] = true;
+            queue.push_back(start);
+            let mut cells = Vec::new();
+            let mut max_depth = 0.0f32;
+            let mut spill_level = f32::INFINITY;
+
+            while let Some(u) = queue.pop_front() {
+                cells.push(u);
+                if raw_dep[u] > max_depth {
+                    max_depth = raw_dep[u];
+                }
+                if filled[u] < spill_level {
+                    spill_level = filled[u];
+                }
+                let ux = u % w;
+                let uy = u / w;
+                for (nx, ny) in [
+                    (ux.wrapping_sub(1), uy),
+                    (ux + 1, uy),
+                    (ux, uy.wrapping_sub(1)),
+                    (ux, uy + 1),
+                ] {
+                    if nx < w && ny < h {
+                        let ni = ny * w + nx;
+                        if raw_dep[ni] > 0.15 && !visited[ni] {
+                            visited[ni] = true;
+                            queue.push_back(ni);
+                        }
+                    }
+                }
+            }
+
+            // Accept only natural-sized lakes; reject tiny noisy puddles and overly deep flooded canyons
+            if cells.len() >= min_basin_cells
+                && cells.len() <= max_basin_cells
+                && max_depth >= cfg.min_lake_depth_m
+                && max_depth <= cfg.max_lake_depth_m
+            {
+                // Cap water surface uniformly at the basin's exact spill level -> guaranteed flat mirror lake
+                let lake_surface = spill_level;
+                for &u in &cells {
+                    let d = (lake_surface - orig_heights[u]).max(0.0);
+                    if d > 0.05 {
+                        hf.lake[u] = d;
+                        lake_cell_count += 1;
+                    }
+                }
             }
         }
     }
@@ -213,7 +267,6 @@ pub fn solve_hydrology(hf: &mut HeightField, cfg: HydrologyConfig) -> HydrologyR
         }
     }
 
-    // Also record primary steepest-descent downstream index for river vector extraction
     let mut d8_down = vec![usize::MAX; n];
     let p_exp = cfg.mfd_exponent.clamp(1.0, 3.0);
 
@@ -261,26 +314,24 @@ pub fn solve_hydrology(hf: &mut HeightField, cfg: HydrologyConfig) -> HydrologyR
         }
     }
 
-    // Scale threshold gracefully with map resolution so 256..4096 terrains share natural river density
-    let res_scale = (n as f32 / (512.0 * 512.0)).sqrt().max(0.35);
-    let eff_river_thresh = (cfg.min_river_flow * res_scale).max(16.0);
-    let eff_wf_thresh = (cfg.min_waterfall_flow * res_scale).max(12.0);
+    // Scale thresholds with map area (`(w*h) / 512^2`) since flow accumulation scales linearly with cell count!
+    let area_scale = (n as f32 / (512.0 * 512.0)).max(0.06);
+    let eff_river_thresh = (cfg.min_river_flow * area_scale).max(16.0);
+    let eff_wf_thresh = (cfg.min_waterfall_flow * area_scale).max(20.0);
 
-    // 4. Adaptive fluvial channel carving & bank smoothing
+    // 4. Adaptive fluvial channel carving & gentle bank rounding
     if cfg.carve_depth_m > 0.0 {
         let mut carve_map = vec![0.0f32; n];
         for i in 0..n {
-            if orig_heights[i] <= sea + 0.5 || hf.lake[i] > 0.5 {
+            if orig_heights[i] <= sea + 0.5 || hf.lake[i] > 0.3 {
                 continue;
             }
-            if flow[i] > eff_river_thresh * 0.45 {
+            if flow[i] > eff_river_thresh * 0.5 {
                 let q = (flow[i] / eff_river_thresh).clamp(0.0, 64.0);
-                // Hydraulic power law: deeper & wider downstream, soft shoulder near threshold
                 let depth = (q.ln_1p() / 4.2).min(1.0) * cfg.carve_depth_m;
                 carve_map[i] = depth;
             }
         }
-        // 1-pass gentle lateral bank diffusion so channels have smooth sloped banks instead of 1-px trenches
         let mut smoothed_carve = carve_map.clone();
         for y in 1..h - 1 {
             for x in 1..w - 1 {
@@ -292,64 +343,64 @@ pub fn solve_hydrology(hf: &mut HeightField, cfg: HydrologyConfig) -> HydrologyR
         }
         for (i, &c) in smoothed_carve.iter().enumerate() {
             if c > 0.02 {
-                let cut = hf.erode_cell(i, c);
-                // Keep carved channel cleanly above sea floor unless near coast
+                let _ = hf.erode_cell(i, c);
                 let cur = hf.elevation_idx(i);
-                if orig_heights[i] > sea && cur < sea - 2.5 {
-                    hf.bedrock[i] += (sea - 2.5) - cur;
+                if orig_heights[i] > sea && cur < sea - 2.0 {
+                    hf.bedrock[i] += (sea - 2.0) - cur;
                 }
-                let _ = cut;
             }
         }
     }
 
-    // 5. Waterfall detection on high-flow steep escarpments
+    // 5. Strict waterfall detection: ONLY major accumulated rivers plunging over steep escarpment ledges!
     hf.waterfall.fill(0.0);
     let mut waterfalls = Vec::new();
-    let min_wf_tan = cfg.waterfall_slope_deg.clamp(10.0, 80.0).to_radians().tan();
+    let min_wf_tan = cfg.waterfall_slope_deg.clamp(15.0, 82.0).to_radians().tan();
     let post_heights = hf.combined_heights();
 
-    for y in 1..h - 1 {
-        for x in 1..w - 1 {
-            let i = y * w + x;
-            if post_heights[i] <= sea + 2.0 || hf.lake[i] > 1.0 || flow[i] < eff_wf_thresh {
-                continue;
-            }
-            let down = d8_down[i];
-            if down == usize::MAX {
-                continue;
-            }
-            let dx = (down % w) as isize - x as isize;
-            let dy = (down / w) as isize - y as isize;
-            let dist = ((dx * dx + dy * dy) as f32).sqrt() * cell_m;
-            let drop_m = (post_heights[i] - post_heights[down]).max(0.0);
-            let slope_tan = drop_m / dist.max(1e-3);
-            if slope_tan >= min_wf_tan && drop_m >= cell_m * 0.35 {
-                let intensity = ((flow[i] / eff_wf_thresh).ln_1p() * (slope_tan / min_wf_tan))
-                    .clamp(0.0, 5.0);
-                hf.waterfall[i] = intensity;
-                waterfalls.push(WaterfallSite {
-                    x,
-                    y,
-                    elevation_m: post_heights[i],
-                    drop_m,
-                    flow: flow[i],
-                });
+    if cfg.min_waterfall_flow < 1e7 {
+        for y in 2..h - 2 {
+            for x in 2..w - 2 {
+                let i = y * w + x;
+                if post_heights[i] <= sea + 4.0 || hf.lake[i] > 0.5 || flow[i] < eff_wf_thresh {
+                    continue;
+                }
+                let down = d8_down[i];
+                if down == usize::MAX {
+                    continue;
+                }
+                let dx = (down % w) as isize - x as isize;
+                let dy = (down / w) as isize - y as isize;
+                let dist = ((dx * dx + dy * dy) as f32).sqrt() * cell_m;
+                let drop_m = (post_heights[i] - post_heights[down]).max(0.0);
+                let slope_tan = drop_m / dist.max(1e-3);
+                if slope_tan >= min_wf_tan && drop_m >= cell_m * 0.45 {
+                    let intensity = ((flow[i] / eff_wf_thresh).ln_1p() * (slope_tan / min_wf_tan))
+                        .clamp(0.0, 3.0);
+                    hf.waterfall[i] = intensity;
+                    waterfalls.push(WaterfallSite {
+                        x,
+                        y,
+                        elevation_m: post_heights[i],
+                        drop_m,
+                        flow: flow[i],
+                    });
+                }
             }
         }
     }
-    // Keep top non-overlapping waterfall sites sorted by drop * flow
+
     waterfalls.sort_by(|a, b| (b.drop_m * b.flow).total_cmp(&(a.drop_m * a.flow)));
     let mut filtered_wf: Vec<WaterfallSite> = Vec::new();
     for wf in waterfalls {
         let too_close = filtered_wf.iter().any(|o| {
             let dx = o.x as isize - wf.x as isize;
             let dy = o.y as isize - wf.y as isize;
-            dx * dx + dy * dy < 64
+            dx * dx + dy * dy < 100
         });
         if !too_close {
             filtered_wf.push(wf);
-            if filtered_wf.len() >= 32 {
+            if filtered_wf.len() >= 16 {
                 break;
             }
         }
@@ -388,7 +439,6 @@ fn extract_river_polylines(
     min_flow: f32,
 ) -> Vec<RiverPolyline> {
     let n = w * h;
-    // Build highest-flow upstream parent for each cell along D8 tree
     let mut best_up = vec![usize::MAX; n];
     let mut best_up_flow = vec![0.0f32; n];
     for i in 0..n {
@@ -399,10 +449,9 @@ fn extract_river_polylines(
         }
     }
 
-    // Find river mouths / sinks with highest flow
     let mut mouths: Vec<usize> = (0..n)
         .filter(|&i| {
-            flow[i] >= min_flow * 2.0
+            flow[i] >= min_flow * 1.5
                 && (d8_down[i] == usize::MAX
                     || flow[d8_down[i]] < flow[i]
                     || (i % w == 0 || i % w == w - 1 || i / w == 0 || i / w == h - 1))
@@ -420,7 +469,7 @@ fn extract_river_polylines(
         let mut cur = mouth;
         let mut max_f = flow[mouth];
         let mut steps = 0usize;
-        while cur < n && !visited[cur] && flow[cur] >= min_flow * 0.5 && steps < w + h {
+        while cur < n && !visited[cur] && flow[cur] >= min_flow * 0.45 && steps < w + h {
             visited[cur] = true;
             max_f = max_f.max(flow[cur]);
             pts.push([
@@ -433,7 +482,7 @@ fn extract_river_polylines(
             steps += 1;
         }
         if pts.len() >= 6 {
-            pts.reverse(); // headwater -> mouth
+            pts.reverse();
             rivers.push(RiverPolyline {
                 points: pts,
                 max_flow: max_f,
@@ -456,7 +505,6 @@ mod tests {
         let w = 32;
         let h = 32;
         let mut elev = vec![100.0f32; w * h];
-        // Bowl crater centered at (16, 16) down to 40m with rim at 100m, lowest lip at 80m
         for y in 0..h {
             for x in 0..w {
                 let dx = x as f32 - 16.0;
@@ -467,7 +515,6 @@ mod tests {
                 }
             }
         }
-        // Carve spill lip on east rim down to 80m
         for x in 20..w {
             elev[16 * w + x] = 80.0;
         }
@@ -477,6 +524,48 @@ mod tests {
             (center_fill - 80.0).abs() < 0.05,
             "expected basin filled to lip ~80m, got {center_fill}"
         );
+    }
+
+    #[test]
+    fn lakes_never_form_hollow_rings_and_have_flat_surface() {
+        let mut hf = HeightField::new(64, 64, WorldScale::default());
+        for y in 0..64 {
+            for x in 0..64 {
+                let dx = x as f32 - 32.0;
+                let dy = y as f32 - 32.0;
+                let r = (dx * dx + dy * dy).sqrt();
+                let i = hf.idx(x, y);
+                hf.bedrock[i] = if r < 14.0 {
+                    500.0 - (1.0 - r / 14.0) * 80.0
+                } else {
+                    500.0
+                };
+            }
+        }
+        let res = solve_hydrology(
+            &mut hf,
+            HydrologyConfig {
+                fill_lakes: true,
+                min_lake_depth_m: 2.0,
+                max_lake_depth_m: 120.0,
+                carve_depth_m: 0.0,
+                ..HydrologyConfig::default()
+            },
+        );
+        assert!(res.lake_cell_count > 100);
+        // Deepest center must be flooded (no hollow donut!)
+        assert!(hf.lake[hf.idx(32, 32)] > 70.0);
+        // All lake surface elevations must lie on a single flat mirror plane
+        let mut lo = f32::INFINITY;
+        let mut hi = f32::NEG_INFINITY;
+        for i in 0..hf.len() {
+            if hf.lake[i] > 0.5 {
+                let s = hf.elevation_idx(i) + hf.lake[i];
+                lo = lo.min(s);
+                hi = hi.max(s);
+            }
+        }
+        assert!(hi - lo < 0.05, "lake surface not flat: {lo}..{hi}");
     }
 
     #[test]
@@ -491,7 +580,6 @@ mod tests {
                 tileable: false,
             },
         );
-        // Sloping V-valley with a steep waterfall cliff halfway down
         for y in 0..96 {
             for x in 0..96 {
                 let u = (x as f32 - 48.0).abs() / 48.0;
@@ -510,9 +598,9 @@ mod tests {
         let res = solve_hydrology(
             &mut hf,
             HydrologyConfig {
-                min_river_flow: 40.0,
-                min_waterfall_flow: 25.0,
-                waterfall_slope_deg: 20.0,
+                min_river_flow: 180.0,
+                min_waterfall_flow: 400.0,
+                waterfall_slope_deg: 22.0,
                 ..HydrologyConfig::default()
             },
         );

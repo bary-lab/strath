@@ -1,7 +1,5 @@
-//! Geological tectonic primitives and macro-landform generators:
-//! Ridged multifractal, Swiss turbulence, Domain Warping, Voronoi tectonic plates & faults,
-//! sedimentary Strata/Terraces (with hardness stratification), Volcano Calderas,
-//! Canyon Meanders, Glacial U-Valleys/Fjords, Island/Lagoon Shelves, and Highland Plateaus.
+//! Geological tectonic primitives and macro-landform generators (v1.1.0):
+//! Realistic Earth-scale proportions — no Voronoi honeycomb artifacts, no artificial umbrella volcano ribs!
 
 use crate::field::HeightField;
 use crate::noise::{
@@ -72,7 +70,7 @@ pub fn apply_swiss(
     });
 }
 
-/// Applies multi-octave FBM relief (useful for macro undulation or micro rock detail).
+/// Applies multi-octave FBM relief.
 pub fn apply_fbm(hf: &mut HeightField, params: FractalParams, amp_m: f32, mode: BlendMode) {
     let w = hf.width;
     let h = hf.height;
@@ -158,11 +156,11 @@ pub fn apply_domain_warp(hf: &mut HeightField, params: FractalParams, strength: 
 /// Parameters for Voronoi tectonic plate uplift and thrust-fault ridges.
 #[derive(Debug, Clone, Copy)]
 pub struct TectonicConfig {
-    /// Grid density of Voronoi plate cells (e.g. `4..10`).
+    /// Grid density of macro tectonic plates (`2..4` produces grand arcuate mountain ranges, not honeycomb!).
     pub plates: u32,
-    /// Mountain belt uplift amplitude along plate boundaries in meters.
+    /// Convergent suture mountain belt uplift amplitude in meters.
     pub uplift_m: f32,
-    /// Asymmetric fault scarp offset amplitude in meters.
+    /// Smooth thrust-fault block elevation differential in meters.
     pub fault_m: f32,
     /// Warp amplitude applied to plate boundaries for natural arcuate orogens.
     pub boundary_warp: f32,
@@ -172,27 +170,37 @@ pub struct TectonicConfig {
 impl Default for TectonicConfig {
     fn default() -> Self {
         Self {
-            plates: 5,
-            uplift_m: 900.0,
-            fault_m: 320.0,
-            boundary_warp: 0.16,
+            plates: 2,
+            uplift_m: 950.0,
+            fault_m: 260.0,
+            boundary_warp: 0.28,
             seed: 101,
         }
     }
 }
 
-/// Voronoi tectonic plate collision uplift & fault scarps (`F2 - F1` orogenic ridges + plate elevation steps).
+/// Organic tectonic plate collision uplift & fault scarps:
+/// Uses low-count strongly warped plates modulated by fractal suture intensity so mountain chains
+/// form realistic sweeping alpine arcs instead of artificial closed honeycomb polygons.
 pub fn apply_tectonic_voronoi(hf: &mut HeightField, cfg: TectonicConfig) {
     let w = hf.width;
     let h = hf.height;
-    let n_cells = cfg.plates.max(2) as i32;
+    let n_cells = cfg.plates.clamp(2, 6) as i32;
     let tileable = hf.scale.tileable;
     let warp_p = FractalParams {
-        freq: 2.0,
-        octaves: 3,
-        lacunarity: 2.0,
-        gain: 0.5,
+        freq: 1.8,
+        octaves: 4,
+        lacunarity: 2.05,
+        gain: 0.52,
         seed: cfg.seed.wrapping_add(313),
+        tileable,
+    };
+    let mod_p = FractalParams {
+        freq: 1.5,
+        octaves: 4,
+        lacunarity: 2.1,
+        gain: 0.5,
+        seed: cfg.seed.wrapping_add(881),
         tileable,
     };
 
@@ -208,7 +216,8 @@ pub fn apply_tectonic_voronoi(hf: &mut HeightField, cfg: TectonicConfig) {
 
             let mut d1 = f32::INFINITY;
             let mut d2 = f32::INFINITY;
-            let mut best_plate_h = 0.0f32;
+            let mut p1_h = 0.5f32;
+            let mut p2_h = 0.5f32;
 
             for oy in -1..=1 {
                 for ox in -1..=1 {
@@ -220,45 +229,45 @@ pub fn apply_tectonic_voronoi(hf: &mut HeightField, cfg: TectonicConfig) {
                         (cx, cy)
                     };
                     let (jx, jy) = hash2f(hx, hy, cfg.seed);
-                    let sx = cx as f32 + 0.15 + 0.70 * jx;
-                    let sy = cy as f32 + 0.15 + 0.70 * jy;
+                    let sx = cx as f32 + 0.12 + 0.76 * jx;
+                    let sy = cy as f32 + 0.12 + 0.76 * jy;
                     let dx = sx - px;
                     let dy = sy - py;
                     let dist = (dx * dx + dy * dy).sqrt();
+                    let (ph, _) = hash2f(hx, hy, cfg.seed.wrapping_add(7919));
                     if dist < d1 {
                         d2 = d1;
+                        p2_h = p1_h;
                         d1 = dist;
-                        let (ph, _) = hash2f(hx, hy, cfg.seed.wrapping_add(7919));
-                        best_plate_h = ph;
+                        p1_h = ph;
                     } else if dist < d2 {
                         d2 = dist;
+                        p2_h = ph;
                     }
                 }
             }
 
-            // Sharp convergent orogen along plate sutures (small F2 - F1)
+            // Smooth cross-boundary blend eliminates razor-step cell edges; only colliding sutures uplift strongly
             let edge_dist = (d2 - d1).max(0.0);
-            let ridge = (1.0 - (edge_dist * 2.1).clamp(0.0, 1.0)).powf(1.85);
-            // Smooth tectonic plate shelf difference (thrust fault step)
-            let fault = (best_plate_h - 0.5) * cfg.fault_m;
-            *cell += ridge * cfg.uplift_m + fault;
+            let collision_strength = ((p1_h - p2_h).abs() * 1.4 + 0.35).clamp(0.25, 1.0);
+            let belt_mod = (fbm(u, v, mod_p) * 0.5 + 0.5).clamp(0.15, 1.0);
+            // Broad exponential alpine range profile (peaks at suture, tapers organically into foothills)
+            let range_uplift = (-edge_dist * 3.1).exp() * collision_strength * belt_mod;
+            let smooth_plate = p1_h + (p2_h - p1_h) * (0.5 * (-edge_dist * 6.0).exp());
+            let fault = (smooth_plate - 0.5) * cfg.fault_m;
+            *cell += range_uplift * cfg.uplift_m + fault;
         }
     });
 }
 
-/// Sedimentary rock strata & terrace configuration (ideal for Grand Canyon / Badlands / Highland ledges).
+/// Sedimentary rock strata & terrace configuration (Grand Canyon / Badlands / Highland ledges).
 #[derive(Debug, Clone, Copy)]
 pub struct StrataConfig {
-    /// Approximate number of major stratigraphic rock beds across the elevation range.
     pub bands: f32,
-    /// Terrace flattening strength in `[0.0, 1.0]` (`0.6` = pronounced sandstone ledges & cliff faces).
     pub terrace_strength: f32,
-    /// 3D bedding plane tilt along X and Y in meters across the domain.
     pub tilt_x_m: f32,
     pub tilt_y_m: f32,
-    /// Geological fold warp amplitude in meters.
     pub fold_amp_m: f32,
-    /// Contrast of the rock `hardness` map generated from strata bands (`0..1`).
     pub hardness_contrast: f32,
     pub seed: u32,
 }
@@ -268,18 +277,17 @@ impl Default for StrataConfig {
         Self {
             bands: 14.0,
             terrace_strength: 0.52,
-            tilt_x_m: 120.0,
-            tilt_y_m: -75.0,
-            fold_amp_m: 95.0,
-            hardness_contrast: 0.75,
+            tilt_x_m: 110.0,
+            tilt_y_m: -65.0,
+            fold_amp_m: 75.0,
+            hardness_contrast: 0.80,
             seed: 503,
         }
     }
 }
 
 /// Applies non-uniform tilted/folded sedimentary rock strata to bedrock and writes alternating
-/// hard sandstone / soft shale resistance bands into `hf.hardness` so subsequent hydraulic erosion
-/// naturally undercuts soft layers and leaves dramatic stepped cliffs.
+/// hard caprock sandstone / soft shale bands into `hf.hardness`.
 pub fn apply_strata_terrace(hf: &mut HeightField, cfg: StrataConfig) {
     let w = hf.width;
     let h = hf.height;
@@ -288,7 +296,7 @@ pub fn apply_strata_terrace(hf: &mut HeightField, cfg: StrataConfig) {
     let band_h = span / cfg.bands.max(1.0);
     let tileable = hf.scale.tileable;
     let fold_p = FractalParams {
-        freq: 1.6,
+        freq: 1.5,
         octaves: 3,
         lacunarity: 2.0,
         gain: 0.5,
@@ -297,7 +305,6 @@ pub fn apply_strata_terrace(hf: &mut HeightField, cfg: StrataConfig) {
     };
 
     let mut new_hard = vec![0.5f32; w * h];
-    // Compute both terraced bedrock and rock hardness in synchronized row pass
     let src_bed = hf.bedrock.clone();
     par_for_each_row_mut(&mut hf.bedrock, w, |y, row| {
         let v = y as f32 / (h - 1).max(1) as f32;
@@ -306,20 +313,19 @@ pub fn apply_strata_terrace(hf: &mut HeightField, cfg: StrataConfig) {
             let fold = fbm(u, v, fold_p) * cfg.fold_amp_m;
             let tilt = (u - 0.5) * cfg.tilt_x_m + (v - 0.5) * cfg.tilt_y_m;
             let z_strat = (src_bed[y * w + x] + fold + tilt) / band_h;
-            // Non-uniform layer thickness via gentle phase modulation
-            let phase = z_strat + 0.18 * (z_strat * 1.73).sin() + 0.09 * (z_strat * 3.17).cos();
+            let phase = z_strat + 0.16 * (z_strat * 1.73).sin() + 0.08 * (z_strat * 3.17).cos();
             let base = phase.floor();
             let frac = phase - base;
-            // Smooth cliff-ledge profile: steep riser near 0..0.28, flatter bench 0.28..1.0
-            let stepped = if frac < 0.28 {
-                let t = frac / 0.28;
-                t * t * (3.0 - 2.0 * t) * 0.78
+            // Steep cliff wall (0..0.30) + broad flat sandstone bench (0.30..1.0)
+            let stepped = if frac < 0.30 {
+                let t = frac / 0.30;
+                t * t * (3.0 - 2.0 * t) * 0.76
             } else {
-                let t = (frac - 0.28) / 0.72;
-                0.78 + 0.22 * t
+                let t = (frac - 0.30) / 0.70;
+                0.76 + 0.24 * t
             };
             let terraced_phase = base + stepped;
-            let delta = (terraced_phase - phase) * band_h * cfg.terrace_strength.clamp(0.0, 0.95);
+            let delta = (terraced_phase - phase) * band_h * cfg.terrace_strength.clamp(0.0, 0.92);
             *cell = src_bed[y * w + x] + delta;
         }
     });
@@ -331,7 +337,6 @@ pub fn apply_strata_terrace(hf: &mut HeightField, cfg: StrataConfig) {
             let fold = fbm(u, v, fold_p) * cfg.fold_amp_m;
             let tilt = (u - 0.5) * cfg.tilt_x_m + (v - 0.5) * cfg.tilt_y_m;
             let z_strat = (hf.bedrock[y * w + x] + fold + tilt) / band_h;
-            // Alternating hard caprock sandstone and soft erodible shale beds
             let wave = 0.5
                 + 0.34 * (z_strat * std::f32::consts::TAU).sin()
                 + 0.16 * (z_strat * std::f32::consts::TAU * 2.3 + 0.9).cos();
@@ -345,18 +350,12 @@ pub fn apply_strata_terrace(hf: &mut HeightField, cfg: StrataConfig) {
 /// Volcanic island / caldera configuration.
 #[derive(Debug, Clone, Copy)]
 pub struct VolcanoConfig {
-    /// Center in normalized UV `(0..1, 0..1)`.
     pub cx: f32,
     pub cy: f32,
-    /// Outer cone radius in UV space (e.g. `0.36`).
     pub radius: f32,
-    /// Summit rim height in meters above base.
     pub height_m: f32,
-    /// Caldera crater radius as fraction of cone radius (e.g. `0.24`).
     pub crater_ratio: f32,
-    /// Caldera collapse depth as fraction of summit height (e.g. `0.42`).
     pub crater_depth: f32,
-    /// Radial lava ridge / flank gully amplitude.
     pub flank_ridges: f32,
     pub seed: u32,
 }
@@ -365,29 +364,37 @@ impl Default for VolcanoConfig {
     fn default() -> Self {
         Self {
             cx: 0.48,
-            cy: 0.50,
-            radius: 0.36,
-            height_m: 1650.0,
-            crater_ratio: 0.24,
-            crater_depth: 0.44,
-            flank_ridges: 0.22,
+            cy: 0.48,
+            radius: 0.34,
+            height_m: 1320.0,
+            crater_ratio: 0.23,
+            crater_depth: 0.42,
+            flank_ridges: 0.20,
             seed: 709,
         }
     }
 }
 
-/// Carves/adds a realistic stratovolcano with concave flanks, jagged caldera collapse rim,
-/// eccentric vent breach, and radial lava ribs.
+/// Adds a natural stratovolcano with organic concave volcanic apron, asymmetric caldera rim,
+/// natural non-periodic ridged lava shoulders (zero umbrella-spoke artifacts!), and crater lake basin.
 pub fn apply_volcano_caldera(hf: &mut HeightField, cfg: VolcanoConfig) {
     let w = hf.width;
     let h = hf.height;
     let tileable = hf.scale.tileable;
-    let rim_p = FractalParams {
-        freq: 3.5,
+    let shape_p = FractalParams {
+        freq: 2.2,
         octaves: 4,
-        lacunarity: 2.1,
+        lacunarity: 2.05,
         gain: 0.5,
         seed: cfg.seed,
+        tileable,
+    };
+    let ridge_p = FractalParams {
+        freq: 4.2,
+        octaves: 6,
+        lacunarity: 2.12,
+        gain: 0.52,
+        seed: cfg.seed.wrapping_add(521),
         tileable,
     };
 
@@ -395,39 +402,32 @@ pub fn apply_volcano_caldera(hf: &mut HeightField, cfg: VolcanoConfig) {
         let v = y as f32 / (h - 1).max(1) as f32;
         for (x, cell) in row.iter_mut().enumerate() {
             let u = x as f32 / (w - 1).max(1) as f32;
-            let dx = u - cfg.cx;
-            let dy = v - cfg.cy;
-            let angle = dy.atan2(dx);
-            let radial_mod = 1.0
-                + 0.14 * (angle * 3.0 + 0.5).sin()
-                + 0.08 * (angle * 7.0 - 1.2).cos()
-                + 0.09 * fbm(u, v, rim_p);
-            let r = (dx * dx + dy * dy).sqrt() / (cfg.radius.max(0.05) * radial_mod.max(0.5));
+            let (wu, wv) = domain_warp_offset(u, v, shape_p, 0.045);
+            let dx = (u + wu) - cfg.cx;
+            let dy = (v + wv) - cfg.cy;
+            let raw_r = (dx * dx + dy * dy).sqrt();
+            let r = raw_r / cfg.radius.max(0.05);
 
-            // Realistic concave stratovolcano profile (hyperbolic + Gaussian shoulder)
-            let cone = (1.0 / (1.0 + (r * 1.85).powf(2.15)))
-                * (1.0 - smoothstep(0.95, 1.55, r));
+            // Realistic graceful concave stratovolcano profile (broad gentle rainforest skirt -> steeper upper cone)
+            let cone = (1.0 / (1.0 + (r * 1.95).powf(2.05)))
+                * (1.0 - smoothstep(0.92, 1.55, r));
 
-            // Jagged radial lava ribs & flank chutes
-            let rib_signal = ((angle * 11.0 + fbm(u * 2.0, v * 2.0, rim_p) * 2.2).sin().abs())
-                .powf(1.6)
-                * smoothstep(cfg.crater_ratio * 0.85, cfg.crater_ratio * 1.4, r)
-                * (1.0 - smoothstep(0.65, 1.25, r));
+            // Organic fractal lava buttresses & parasitic ridge spurs (NO periodic sin(angle*11) spokes!)
+            let lava_ridge = ridged_multifractal(u, v, ridge_p, 2.0)
+                * smoothstep(cfg.crater_ratio * 0.9, cfg.crater_ratio * 1.5, r)
+                * (1.0 - smoothstep(0.55, 1.25, r));
 
-            // Caldera collapse pit with steep inner wall & flat volcanic lake floor
-            let crater_r = cfg.crater_ratio.clamp(0.08, 0.55);
-            let in_crater = 1.0 - smoothstep(crater_r * 0.52, crater_r * 1.04, r);
-            // Breach notch on one flank (classic volcanic lagoon entrance)
-            let breach_ang = (angle - 0.75).sin().abs();
-            let breach = (1.0 - smoothstep(0.0, 0.32, breach_ang))
-                * smoothstep(crater_r * 0.5, crater_r * 1.05, r)
-                * (1.0 - smoothstep(crater_r * 1.1, crater_r * 2.1, r))
-                * 0.28;
+            // Slightly irregular rim crest around caldera
+            let rim_noise = 1.0 + 0.14 * fbm(u * 2.5, v * 2.5, shape_p);
+            let crater_r = cfg.crater_ratio.clamp(0.08, 0.50) * rim_noise;
+            let in_crater = 1.0 - smoothstep(crater_r * 0.45, crater_r * 1.02, r);
+            // Subtle rim shoulder uplift just outside caldera lip
+            let rim_lip = (-(r - crater_r * 1.06).powi(2) / (0.055 * 0.055)).exp() * 0.08;
 
-            let profile = (cone * (1.0 + cfg.flank_ridges * rib_signal)
-                - in_crater * cfg.crater_depth
-                - breach)
-                .max(-0.25);
+            let profile = (cone * (1.0 + cfg.flank_ridges * lava_ridge)
+                + rim_lip
+                - in_crater * cfg.crater_depth)
+                .max(0.0);
 
             *cell += profile * cfg.height_m;
         }
@@ -437,17 +437,11 @@ pub fn apply_volcano_caldera(hf: &mut HeightField, cfg: VolcanoConfig) {
 /// Parameters for a sinuous meandering river canyon (Grand Canyon / Horseshoe Bend archetype).
 #[derive(Debug, Clone, Copy)]
 pub struct CanyonMeanderConfig {
-    /// Canyon carve depth in meters.
     pub depth_m: f32,
-    /// River channel bottom half-width in normalized UV units.
     pub floor_width: f32,
-    /// Upper canyon rim half-width in normalized UV units.
     pub rim_width: f32,
-    /// Sinusoidal meander amplitude in UV space.
     pub meander_amp: f32,
-    /// Number of S-bends across the map.
     pub meander_freq: f32,
-    /// Tributary side-canyon intensity in `[0, 1]`.
     pub tributaries: f32,
     pub seed: u32,
 }
@@ -455,31 +449,33 @@ pub struct CanyonMeanderConfig {
 impl Default for CanyonMeanderConfig {
     fn default() -> Self {
         Self {
-            depth_m: 1180.0,
+            depth_m: 860.0,
             floor_width: 0.022,
             rim_width: 0.165,
             meander_amp: 0.21,
-            meander_freq: 1.55,
+            meander_freq: 1.45,
             tributaries: 0.65,
             seed: 907,
         }
     }
 }
 
-/// Carves a dramatic meandering river gorge with terraced canyon walls and branching side canyons.
+/// Carves a grand Horseshoe-bend meandering river gorge with strictly monotonic downstream riverbed slope
+/// (so the Colorado-style river flows cleanly through the canyon without ponding into artificial lakes!)
+/// and branching desert side canyons & isolated mesas/buttes.
 pub fn apply_canyon_meander(hf: &mut HeightField, cfg: CanyonMeanderConfig) {
     let w = hf.width;
     let h = hf.height;
     let noise_p = FractalParams {
-        freq: 3.2,
+        freq: 3.0,
         octaves: 5,
-        lacunarity: 2.15,
-        gain: 0.52,
+        lacunarity: 2.12,
+        gain: 0.50,
         seed: cfg.seed,
         tileable: hf.scale.tileable,
     };
     let trib_p = FractalParams {
-        freq: 4.5,
+        freq: 4.2,
         octaves: 5,
         lacunarity: 2.1,
         gain: 0.52,
@@ -487,19 +483,17 @@ pub fn apply_canyon_meander(hf: &mut HeightField, cfg: CanyonMeanderConfig) {
         tileable: hf.scale.tileable,
     };
 
-    // Sample a smooth meandering centerline running diagonally across the map for iconic aerial framing
-    let samples = 160usize;
+    // Sample dramatic S-curve meandering canyon entering at north-west and exiting south-east
+    let samples = 200usize;
     let mut curve = Vec::with_capacity(samples);
     for i in 0..samples {
         let t = i as f32 / (samples - 1) as f32;
-        // Diagonal trend from (0.15, 0.0) to (0.85, 1.0) plus strong S-meanders (Horseshoe bend)
-        let base_x = 0.22 + 0.56 * t;
+        let base_x = 0.26 + 0.48 * t;
         let base_y = t;
-        let phase = t * std::f32::consts::TAU * cfg.meander_freq + 0.55;
-        let sway = cfg.meander_amp * phase.sin() + 0.35 * cfg.meander_amp * (phase * 1.9 - 0.8).cos();
-        // Perpendicular to diagonal
-        let cx = base_x + sway * 0.88;
-        let cy = base_y - sway * 0.32;
+        let phase = t * std::f32::consts::TAU * cfg.meander_freq + 0.45;
+        let sway = cfg.meander_amp * phase.sin() + 0.30 * cfg.meander_amp * (phase * 1.85 - 0.7).cos();
+        let cx = base_x + sway * 0.86;
+        let cy = base_y - sway * 0.26;
         curve.push((cx, cy, t));
     }
 
@@ -507,9 +501,8 @@ pub fn apply_canyon_meander(hf: &mut HeightField, cfg: CanyonMeanderConfig) {
         let v = y as f32 / (h - 1).max(1) as f32;
         for (x, cell) in row.iter_mut().enumerate() {
             let u = x as f32 / (w - 1).max(1) as f32;
-            let wall_jitter = fbm(u, v, noise_p) * 0.042;
+            let wall_jitter = fbm(u, v, noise_p) * 0.036;
 
-            // Distance to main canyon spline
             let mut min_d = f32::INFINITY;
             let mut best_t = 0.0f32;
             for &(cx, cy, t) in &curve {
@@ -523,26 +516,30 @@ pub fn apply_canyon_meander(hf: &mut HeightField, cfg: CanyonMeanderConfig) {
             }
 
             let d_eff = (min_d + wall_jitter).max(0.0);
-            // Inner river gorge (steep) + outer grand amphitheater (stepped wide rim)
-            let inner = 1.0 - smoothstep(cfg.floor_width, cfg.floor_width * 2.8, d_eff);
-            let outer = 1.0 - smoothstep(cfg.floor_width * 1.4, cfg.rim_width, d_eff);
-            let wall_profile = (0.48 * inner + 0.52 * outer.powf(1.35)).clamp(0.0, 1.0);
+            let inner = 1.0 - smoothstep(cfg.floor_width, cfg.floor_width * 2.5, d_eff);
+            let mid_bench = 1.0 - smoothstep(cfg.floor_width * 2.0, cfg.rim_width * 0.65, d_eff);
+            let outer = 1.0 - smoothstep(cfg.rim_width * 0.55, cfg.rim_width, d_eff);
+            // Classic Grand Canyon stepped amphitheater: inner gorge + Tonto Platform bench + outer redwall cliff
+            let wall_profile = (0.42 * inner + 0.34 * mid_bench + 0.24 * outer).clamp(0.0, 1.0);
 
-            // Dendritic tributary side canyons branching off the main gorge
-            let trib_ridge = 1.0 - ridged_multifractal(u, v, trib_p, 2.2);
-            let trib_zone = smoothstep(cfg.floor_width * 1.5, cfg.rim_width * 0.9, min_d)
-                * (1.0 - smoothstep(cfg.rim_width * 0.8, cfg.rim_width * 2.4, min_d));
-            let trib_cut = (1.0 - smoothstep(0.18, 0.52, trib_ridge)) * trib_zone * cfg.tributaries * 0.58;
+            // Dendritic side canyons & mesa alcoves
+            let trib_sig = 1.0 - ridged_multifractal(u, v, trib_p, 2.2);
+            let trib_zone = smoothstep(cfg.floor_width * 1.4, cfg.rim_width * 0.85, min_d)
+                * (1.0 - smoothstep(cfg.rim_width * 0.9, cfg.rim_width * 2.6, min_d));
+            let trib_cut = (1.0 - smoothstep(0.20, 0.52, trib_sig)) * trib_zone * cfg.tributaries * 0.56;
 
-            // Gentle downstream river grade along best_t so water flows naturally from t=0 to t=1
-            let river_slope = (1.0 - best_t) * 140.0 * inner;
-            let carve = wall_profile.max(trib_cut) * cfg.depth_m - river_slope;
-            *cell -= carve.max(0.0);
+            let base_plateau = *cell;
+            // Strictly monotonic graded river floor descending from 680m (t=0) down to 440m (t=1)
+            let river_floor_m = 680.0 - 240.0 * best_t;
+            let target_carved = base_plateau - wall_profile.max(trib_cut) * cfg.depth_m;
+            // Smoothly blend river channel floor to exact graded profile so the main river never stalls
+            *cell = target_carved * (1.0 - inner * 0.88) + river_floor_m * (inner * 0.88);
         }
     });
 }
 
-/// Carves a sweeping glacial U-shaped trough and flanking cirque basins (Alpine glacier / Fjord valley).
+/// Carves a sweeping open-ended glacial U-shaped valley and flanking alpine massif framing
+/// (guarantees valley drains freely to map boundary while nurturing high-altitude glacial cirque tarns).
 pub fn apply_glacial_valley(
     hf: &mut HeightField,
     depth_m: f32,
@@ -553,7 +550,7 @@ pub fn apply_glacial_valley(
     let w = hf.width;
     let h = hf.height;
     let p = FractalParams {
-        freq: 2.5,
+        freq: 2.2,
         octaves: 4,
         lacunarity: 2.0,
         gain: 0.5,
@@ -565,26 +562,41 @@ pub fn apply_glacial_valley(
         let v = y as f32 / (h - 1).max(1) as f32;
         for (x, cell) in row.iter_mut().enumerate() {
             let u = x as f32 / (w - 1).max(1) as f32;
-            let center_x = 0.5 + bend * ((v * std::f32::consts::PI * 1.35 - 0.3).sin())
-                + fbm(u, v, p) * 0.045;
+            // Sweeping primary glacial valley running from upper-right massif down toward foreground-left
+            let center_x = 0.48
+                + bend * ((v * std::f32::consts::PI * 1.15 - 0.4).sin())
+                + (0.5 - v) * 0.14
+                + fbm(u, v, p) * 0.038;
             let dist = (u - center_x).abs();
-            // Classic parabolic U-shaped glacial trough (flat floor + steep glacially scoured walls)
-            let norm_d = (dist / valley_width.max(0.03)).clamp(0.0, 2.0);
+            let norm_d = (dist / valley_width.max(0.04)).clamp(0.0, 2.0);
             let u_shape = if norm_d < 1.0 {
-                1.0 - norm_d.powf(2.6)
+                (1.0 - norm_d.powf(2.4)).max(0.0)
             } else {
                 0.0
             };
-            // Valley deepens smoothly downstream toward v=1 (valley mouth / fjord)
-            let longitudinal = 0.45 + 0.55 * smoothstep(0.08, 0.92, v);
-            let cut = u_shape * longitudinal * depth_m;
-            *cell -= cut;
+
+            // Tributary hanging glacier valley joining from the east
+            let trib_y = 0.46 + 0.12 * (u * 5.0).sin() + fbm(u + 0.3, v, p) * 0.025;
+            let trib_d = ((v - trib_y).abs() / (valley_width * 0.62)).clamp(0.0, 2.0);
+            let trib_u = if trib_d < 1.0 && u > center_x {
+                (1.0 - trib_d.powf(2.2)) * smoothstep(center_x, center_x + 0.15, u) * 0.55
+            } else {
+                0.0
+            };
+
+            // Valley floor descends cleanly toward foreground (v -> 1.0) while rising to dramatic alpine headwall peaks at v ~ 0.18
+            let headwall_boost = (1.0 - smoothstep(0.05, 0.52, v)) * 0.42;
+            let valley_grade = 0.35 + 0.65 * smoothstep(0.14, 0.92, v);
+            let cut = (u_shape * valley_grade).max(trib_u) * depth_m;
+            // Frame flanking peaks taller on either side of the main glacial valley
+            let ridge_framing = smoothstep(valley_width * 0.65, valley_width * 1.45, dist) * 0.25;
+            *cell = (*cell) * (1.0 + headwall_boost + ridge_framing) - cut;
         }
     });
 }
 
-/// Shapes an archipelago / volcanic island landmass with shallow turquoise coral lagoon shelf
-/// and deep surrounding oceanic abyssal slope.
+/// Shapes a scenic tropical volcanic archipelago with wide turquoise coral lagoon shelf,
+/// outer crescent barrier atoll & sandy islet, and deep cobalt ocean.
 pub fn apply_island_archipelago(
     hf: &mut HeightField,
     sea_floor_m: f32,
@@ -595,7 +607,7 @@ pub fn apply_island_archipelago(
     let w = hf.width;
     let h = hf.height;
     let coast_p = FractalParams {
-        freq: 3.0,
+        freq: 2.8,
         octaves: 5,
         lacunarity: 2.1,
         gain: 0.52,
@@ -603,46 +615,47 @@ pub fn apply_island_archipelago(
         tileable: hf.scale.tileable,
     };
 
-    // Main volcanic island + crescent outer atoll barrier reef + satellite islet
     par_for_each_row_mut(&mut hf.bedrock, w, |y, row| {
         let v = y as f32 / (h - 1).max(1) as f32;
         for (x, cell) in row.iter_mut().enumerate() {
             let u = x as f32 / (w - 1).max(1) as f32;
-            let warp = fbm(u, v, coast_p) * 0.09;
+            let warp = fbm(u, v, coast_p) * 0.068;
 
-            // Primary island distance
-            let dx1 = u - 0.47;
-            let dy1 = v - 0.49;
+            // Main volcanic island
+            let dx1 = u - 0.45;
+            let dy1 = v - 0.48;
             let d1 = (dx1 * dx1 + dy1 * dy1).sqrt() + warp;
 
-            // Secondary volcanic islet
+            // Scenic satellite volcanic islet across the turquoise channel
             let dx2 = u - 0.77;
-            let dy2 = v - 0.30;
-            let d2 = (dx2 * dx2 + dy2 * dy2).sqrt() * 1.75 + warp * 0.7;
+            let dy2 = v - 0.31;
+            let d2 = (dx2 * dx2 + dy2 * dy2).sqrt() * 2.1 + warp * 0.65;
 
-            // Curved coral barrier / lagoon reef rim on the south-east side
+            // Low sandy coral barrier motu / atoll enclosing a wide crystal-clear turquoise lagoon!
             let ang = dy1.atan2(dx1);
-            let atoll_arc = smoothstep(-0.3, 0.35, (ang - 0.75).cos());
-            let reef_ring = (-(d1 - (coast_radius * 1.18)).powi(2) / (0.042 * 0.042)).exp()
-                * atoll_arc
-                * 0.55;
+            let atoll_arc = smoothstep(0.15, 0.72, (ang - 0.68).cos())
+                * (1.0 - smoothstep(0.88, 0.99, (ang - 0.68).cos()).mul_add(0.45, 0.0));
+            let reef_r = coast_radius * 1.38;
+            let reef_strip = (-(d1 - reef_r).powi(2) / (0.028 * 0.028)).exp() * atoll_arc;
 
-            let d = d1.min(d2);
-            let land_mask = (1.0 - smoothstep(coast_radius * 0.55, coast_radius * 1.02, d) + reef_ring)
+            let d_land = d1.min(d2);
+            let land_mask = (1.0 - smoothstep(coast_radius * 0.55, coast_radius * 0.98, d_land))
                 .clamp(0.0, 1.0);
-            let lagoon_shelf = 1.0 - smoothstep(coast_radius * 0.95, coast_radius * 1.48, d);
+            // Wide shallow coral lagoon shelf extending out to the barrier reef
+            let lagoon_shelf = 1.0 - smoothstep(coast_radius * 0.92, coast_radius * 1.56, d_land);
 
             let current = *cell;
-            let land_elev = current * land_mask;
-            // Blend into shallow coral lagoon shelf then drop to deep ocean floor
+            let land_elev = current * land_mask + reef_strip * 26.0;
             let ocean_base = sea_floor_m + (shelf_depth_m - sea_floor_m) * lagoon_shelf;
-            *cell = ocean_base * (1.0 - land_mask) + land_elev;
+            let combined_mask = (land_mask + reef_strip * 0.85).clamp(0.0, 1.0);
+            *cell = ocean_base * (1.0 - combined_mask) + land_elev;
         }
     });
 }
 
-/// Applies Scottish Highland glaciated plateau, stepped glen escarpments (ideal for waterfalls),
-/// and peaty moorland valley basins.
+/// Shapes Scottish Highlands glaciated amphitheater:
+/// Upper peat moorland plateau -> dramatic basalt escarpment (forming real waterfalls along the main glen river)
+/// -> broad sweeping green/heather Strath valley -> mirror Highland Loch & surrounding rugged Munros.
 pub fn apply_highland_escarpment(hf: &mut HeightField, relief_m: f32, seed: u32) {
     let w = hf.width;
     let h = hf.height;
@@ -655,10 +668,10 @@ pub fn apply_highland_escarpment(hf: &mut HeightField, relief_m: f32, seed: u32)
         tileable: hf.scale.tileable,
     };
     let crag_p = FractalParams {
-        freq: 3.4,
+        freq: 2.8,
         octaves: 6,
-        lacunarity: 2.15,
-        gain: 0.54,
+        lacunarity: 2.12,
+        gain: 0.52,
         seed: seed.wrapping_add(617),
         tileable: hf.scale.tileable,
     };
@@ -667,24 +680,36 @@ pub fn apply_highland_escarpment(hf: &mut HeightField, relief_m: f32, seed: u32)
         let v = y as f32 / (h - 1).max(1) as f32;
         for (x, cell) in row.iter_mut().enumerate() {
             let u = x as f32 / (w - 1).max(1) as f32;
-            let warp_u = u + fbm(u, v, macro_p) * 0.12;
-            let warp_v = v + fbm(u + 0.4, v + 0.2, macro_p) * 0.12;
+            let warp_u = u + fbm(u, v, macro_p) * 0.085;
+            let warp_v = v + fbm(u + 0.4, v + 0.2, macro_p) * 0.085;
 
-            // Stepped highland amphitheater dropping from upper moor (v ~ 0.15) across two basalt escarpments into a loch/wetland strath (v ~ 0.78)
-            let shelf_upper = 1.0 - smoothstep(0.32, 0.42, warp_v);
-            let shelf_mid = 1.0 - smoothstep(0.58, 0.67, warp_v);
-            let plateau = 0.16 + 0.34 * shelf_mid + 0.36 * shelf_upper;
+            // Main river glen meandering from northern highland plateau (v ~ 0.1) across two basalt waterfall shelves into a scenic Loch (v ~ 0.68)
+            let glen_x = 0.50 + 0.10 * (warp_v * 5.0 - 0.6).sin();
+            let glen_dist = (warp_u - glen_x).abs();
 
-            // Flanking rugged highland Munros / ridges framing the wet strath
-            let valley_center = 0.5 + 0.14 * (warp_v * 4.2).sin();
-            let valley_dist = (warp_u - valley_center).abs();
-            let side_peaks = smoothstep(0.07, 0.34, valley_dist)
-                * ridged_multifractal(u, v, crag_p, 2.0)
-                * 0.68;
+            // Upper highland shelf -> steep waterfall drop around v=0.38 -> middle bench -> drop around v=0.56 -> lower wet strath
+            let upper_step = 1.0 - smoothstep(0.35, 0.40, warp_v);
+            let mid_step = 1.0 - smoothstep(0.55, 0.60, warp_v);
+            let base_tier = 0.10 + 0.16 * mid_step + 0.22 * upper_step;
 
-            // Craggy basalt outcrops & glacial hummocks
-            let hummocks = swiss_turbulence(u, v, crag_p, 0.18) * 0.22;
-            *cell = (plateau + side_peaks + hummocks) * relief_m;
+            // Deepened river glen funneling upper plateau runoff right across the escarpment cliffs!
+            let glen_carve = (1.0 - smoothstep(0.015, 0.11, glen_dist)) * 0.11;
+
+            // Scenic Highland Loch basin nestled in the lower strath (v ~ 0.66..0.82)
+            let lx = (u - 0.50) / 0.18;
+            let ly = (v - 0.72) / 0.11;
+            let loch_r = (lx * lx + ly * ly).sqrt() + fbm(u * 2.5, v * 2.5, macro_p) * 0.22;
+            let loch_basin = (1.0 - smoothstep(0.45, 1.05, loch_r)) * 0.10;
+
+            // Majestic flanking Highland Munros rising smoothly on west & east sides of the strath
+            let flank_peaks = smoothstep(0.10, 0.40, glen_dist)
+                * (0.45 * ridged_multifractal(u, v, crag_p, 1.95)
+                    + 0.30 * swiss_turbulence(u, v, crag_p, 0.18))
+                * (1.0 - 0.35 * smoothstep(0.75, 1.0, v));
+
+            let moor_undulation = (fbm(u, v, crag_p) * 0.5 + 0.5) * 0.09;
+            let h_norm = (base_tier + flank_peaks + moor_undulation - glen_carve - loch_basin).max(0.02);
+            *cell = h_norm * relief_m;
         }
     });
 }
@@ -727,9 +752,9 @@ mod tests {
                 }
                 2 => {
                     apply_volcano_caldera(&mut hf, VolcanoConfig::default());
-                    apply_island_archipelago(&mut hf, -220.0, -14.0, 0.38, 17);
+                    apply_island_archipelago(&mut hf, -180.0, -10.0, 0.35, 17);
                 }
-                _ => apply_highland_escarpment(&mut hf, 1200.0, 33),
+                _ => apply_highland_escarpment(&mut hf, 1150.0, 33),
             }
             assert_eq!(hf.count_non_finite(), 0);
             let (lo, hi) = hf.elevation_range();

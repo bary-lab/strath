@@ -82,3 +82,10 @@
 - **双档 `release-lite` 单文件体量实测**：
   - `lite`（纯 CPU 零 GPU）：**540 KB (`553,152 bytes`)**（硬门槛 `<= 1.2 MB`）
   - `full`（完整 `wgpu` Metal GPU Compute）：**1.96 MB (`2,055,712 bytes`)**（硬门槛 `<= 4.0 MB`）
+
+## `v1.1.0` — 第 1 轮审片物理重构：水文根治与真实地球地质纵横比
+- 基于 `v1.0.0` 四大片肉眼审片与四联诊断图发现的根因进行外科手术级重构：
+  - **水文根治 ([`src/hydrology.rs`](./src/hydrology.rs))**：改用连通盆地 BFS 整体湖泊判定（彻底消除“空心甜甜圈湖”并保证绝对水平镜面水位）；按网格面积缩放汇流阈值，严格限定瀑布仅发生在主干大河跃过陡峭断崖处（彻底根除满山坡白色斑马条假瀑布）。
+  - **地质构造重构 ([`src/tectonics.rs`](./src/tectonics.rs))**：重塑 `apply_tectonic_voronoi`（消除规则多边形蜂窝墙，改为强烈扭曲的宏伟弧形造山山脉）；重塑 `apply_volcano_caldera`（彻底移除 `sin(angle*11)` 橘子瓣伪影，改为自然分形岩浆脊+后续百万雨滴物理冲沟）；重塑 `apply_canyon_meander`（单调下坡河床+Tonto Platform 大峡谷三级台地）；重塑 `apply_island_archipelago` 与 `apply_highland_escarpment`（开阔珊瑚礁湖环礁与苏格兰瀑布谷地+Loch 湖泊）。
+  - **真实地球纵横比 ([`src/dsl.rs`](./src/dsl.rs))**：世界尺度升级为 7.8–9.6 km，消除过度垂直夸张，同步提升雨滴侵蚀密度以刻画清晰树枝冲沟。
+- **验证**：26/26 单元测试通过（新增平镜面无空心湖测试）、`clippy -D warnings` 零警告。
