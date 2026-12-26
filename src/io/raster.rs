@@ -12,10 +12,10 @@ use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
-/// Writes a 16-bit little-endian RAW `.r16` heightmap (Unreal Engine / Unity native import).
-pub fn write_r16(path: &Path, hf: &HeightField) -> io::Result<()> {
+/// Writes a 16-bit little-endian RAW `.r16` heightmap using an explicit global elevation range
+/// `[lo, hi]` (essential for seamless multi-tile UE5 World Partition / Unity streaming imports).
+pub fn write_r16_with_range(path: &Path, hf: &HeightField, lo: f32, hi: f32) -> io::Result<()> {
     let heights = hf.combined_heights();
-    let (lo, hi) = hf.elevation_range();
     let span = (hi - lo).max(1e-6);
     let mut f = BufWriter::new(File::create(path)?);
     let mut buf = Vec::with_capacity(heights.len() * 2);
@@ -27,11 +27,27 @@ pub fn write_r16(path: &Path, hf: &HeightField) -> io::Result<()> {
     f.write_all(&buf)
 }
 
+/// Writes a 16-bit little-endian RAW `.r16` heightmap (Unreal Engine / Unity native import).
+pub fn write_r16(path: &Path, hf: &HeightField) -> io::Result<()> {
+    let (lo, hi) = hf.elevation_range();
+    write_r16_with_range(path, hf, lo, hi)
+}
+
+/// Writes a 16-bit lossless grayscale heightmap PNG using an explicit global elevation range.
+pub fn write_heightmap_png_with_range(
+    path: &Path,
+    hf: &HeightField,
+    lo: f32,
+    hi: f32,
+) -> io::Result<()> {
+    let heights = hf.combined_heights();
+    write_heightmap_png16(path, hf.width, hf.height, &heights, lo, hi)
+}
+
 /// Writes a 16-bit lossless grayscale heightmap PNG.
 pub fn write_heightmap_png(path: &Path, hf: &HeightField) -> io::Result<()> {
-    let heights = hf.combined_heights();
     let (lo, hi) = hf.elevation_range();
-    write_heightmap_png16(path, hf.width, hf.height, &heights, lo, hi)
+    write_heightmap_png_with_range(path, hf, lo, hi)
 }
 
 /// Encodes a spec-compliant single-channel (`Y` = FLOAT) uncompressed OpenEXR 2.0 file

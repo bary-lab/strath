@@ -13,3 +13,4 @@ pub mod noise;
 pub mod parallel;
 pub mod render;
 pub mod tectonics;
+pub mod tiling;

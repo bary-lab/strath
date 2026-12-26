@@ -188,3 +188,11 @@
 - 将金字塔空域跳跃全面接入主射线 (`march_primary_ray`)、软阴影射线 (`soft_shadow`) 与水面真倒影射线 (`trace_water_reflection`)，大幅加速 1600×900 4× RGSS SSAA 渲染。
 - 新增精确一致性单元测试 `pyramid_raymarch_matches_brute_force_with_zero_missed_ridges`，验证金字塔加速与朴素步进在陡峭阿尔卑斯山脊上命中率与命中距离误差 `< 0.5%`、零漏穿破洞。
 - **验证**：37/37 单元测试与集成测试全绿、`clippy --all-targets -- -D warnings` 零警告。
+
+## `v2.6.0` — 超大开放世界无缝分块系统（`src/tiling.rs` + `strath tile` 对接 UE5 World Partition）
+- 新增 [`src/tiling.rs`](./src/tiling.rs) 与 [`src/io/raster.rs`](./src/io/raster.rs) 统一全局量程 16-bit 导出器（`write_r16_with_range` / `write_heightmap_png_with_range`）：
+  - 支持将任意高分辨率地形无缝切分为 `M × N` 瓦片（严格共享 1 像素边界行/列，例如 `2049×2049` 切 4×4 精准产出 16 块 UE5 标准 `513×513` Landscape 瓦片）。
+  - 所有瓦片共享全局统一高程量程 `[global_min_h, global_max_h]`，确保相邻瓦片 `.r16` / `.png` 边界像素逐字节相等（`0.000 m` 台阶误差）。
+  - 每块瓦片自动导出水密 RTIN LOD `.glb` 网格、8 通道 Biome Splatmap，并产出含官方 UE5 Landscape `ue5_landscape_z_scale` 与世界坐标偏移的 `manifest.json`。
+- 在 [`src/main.rs`](./src/main.rs) 新增 `strath tile` 子命令。
+- **验证**：38/38 单元测试与集成测试全绿（含 `.r16` 逐字节边界 0 误差与水密性/JSON 清单验证）、`clippy --all-targets -- -D warnings` 零警告。

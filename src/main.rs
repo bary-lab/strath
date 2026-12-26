@@ -17,6 +17,7 @@ use strath::mcp::McpServer;
 use strath::noise::FractalParams;
 use strath::render::{AerialConfig, render_aerial, render_diagnostic, render_satellite};
 use strath::tectonics::{BlendMode, apply_ridged};
+use strath::tiling::{TileExportConfig, export_tiles};
 
 fn print_usage() {
     println!(
@@ -27,6 +28,8 @@ fn print_usage() {
             "  strath presets [--show <alpine|canyon|volcanic|highland>]\n",
             "  strath build [--preset <name> | --dsl <file>] [--res <N>] [--seed <S>] [--cpu]\n",
             "               [--autofix] [--out <dir>] [--render] [--render-size <WxH>] [--aa <1|2>] [--export-all] [--lod-error <m>]\n",
+            "  strath tile  [--preset <name> | --dsl <file>] [--res <N>] [--seed <S>] [--cpu]\n",
+            "               [--grid <GxG>] [--out <dir>] [--lod-error <m>] [--no-glb]\n",
             "  strath eval  [--preset <name> | --dsl <file>] [--res <N>] [--seed <S>] [--cpu] [--autofix]\n",
             "  strath bench [--sizes 1024,2048,4096] [--iters 200] [--droplets 250000] [--cpu-compare]\n",
             "  strath mcp\n"
@@ -239,6 +242,78 @@ fn cmd_build(args: &[String]) {
     );
 }
 
+fn cmd_tile(args: &[String]) {
+    let res = flag_val(args, "--res")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(1025);
+    let out_dir = flag_val(args, "--out").unwrap_or("tiles");
+    let use_cpu = has_flag(args, "--cpu");
+    let no_glb = has_flag(args, "--no-glb");
+    let lod_err = flag_val(args, "--lod-error")
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(4.5);
+    let (gx, gy) = flag_val(args, "--grid")
+        .and_then(|s| {
+            if let Some((a, b)) = s.split_once('x') {
+                Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))
+            } else {
+                let n = s.parse::<usize>().ok()?;
+                Some((n, n))
+            }
+        })
+        .unwrap_or((4, 4));
+
+    let dsl_src = load_dsl(args, res).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    });
+    let pipe = parse_dsl(&dsl_src).unwrap_or_else(|e| {
+        eprintln!("DSL parse error: {e}");
+        std::process::exit(1);
+    });
+    let pref = if use_cpu {
+        ComputeBackend::Cpu
+    } else {
+        ComputeBackend::Auto
+    };
+    let pkg = execute_pipeline(&pipe, pref, Some(res)).unwrap_or_else(|e| {
+        eprintln!("pipeline execution error: {e}");
+        std::process::exit(1);
+    });
+
+    let t_exp = Instant::now();
+    let cfg = TileExportConfig {
+        grid_x: gx,
+        grid_y: gy,
+        lod_error_m: lod_err,
+        export_r16: true,
+        export_png: true,
+        export_glb: !no_glb,
+        export_splat: true,
+    };
+    let manifest = export_tiles(Path::new(out_dir), &pkg.field, Some(&pkg.biomes), cfg)
+        .unwrap_or_else(|e| {
+            eprintln!("tile export error: {e}");
+            std::process::exit(1);
+        });
+    let exp_ms = t_exp.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "[strath] tiled {}x{} into {}x{} ({} tiles, {}x{}px/tile, 1px shared seam) | ue5_z_scale={:.2}% | tris={} | sim={:.1}ms export={:.1}ms -> {}/manifest.json",
+        manifest.source_width,
+        manifest.source_height,
+        manifest.grid_x,
+        manifest.grid_y,
+        manifest.tiles.len(),
+        manifest.tiles[0].width,
+        manifest.tiles[0].height,
+        manifest.ue5_landscape_z_scale,
+        manifest.total_lod_triangles,
+        pkg.total_ms,
+        exp_ms,
+        out_dir
+    );
+}
+
 fn cmd_eval(args: &[String]) {
     let res = flag_val(args, "--res")
         .and_then(|s| s.parse::<usize>().ok())
@@ -399,6 +474,7 @@ fn main() {
         "info" => cmd_info(),
         "presets" => cmd_presets(&args[2..]),
         "build" => cmd_build(&args[2..]),
+        "tile" => cmd_tile(&args[2..]),
         "eval" => cmd_eval(&args[2..]),
         "bench" => cmd_bench(&args[2..]),
         "mcp" => {
