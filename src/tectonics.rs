@@ -577,7 +577,8 @@ pub fn apply_river_or_loch_basin(hf: &mut HeightField, cfg: LochConfig) {
     } else {
         hf.elevation(center_x, center_y)
     };
-    let target_surf = avg_rim + cfg.water_level_bias_m;
+    let sea_floor_guard = hf.scale.sea_level_m + 12.0;
+    let target_surf = (avg_rim + cfg.water_level_bias_m).max(sea_floor_guard + cfg.max_depth_m + 8.0);
 
     for y in 0..h {
         let v = y as f32 / (h - 1).max(1) as f32;
@@ -586,23 +587,23 @@ pub fn apply_river_or_loch_basin(hf: &mut HeightField, cfg: LochConfig) {
             let dx = (u - cfg.cx) / cfg.rx.max(0.02);
             let dy = (v - cfg.cy) / cfg.ry.max(0.02);
             let r = (dx * dx + dy * dy).sqrt() + fbm(u * 2.0, v * 2.0, p) * 0.22;
-            if r < 1.55 {
+            if r < 1.65 {
                 let i = y * w + x;
                 let cur = hf.elevation_idx(i);
                 if r < 1.05 {
-                    let basin_t = 1.0 - smoothstep(0.08, 1.02, r);
-                    let bed_target = target_surf - basin_t * cfg.max_depth_m;
-                    let w_blend = smoothstep(1.05, 0.72, r);
+                    let basin_t = 1.0 - smoothstep(0.05, 1.02, r);
+                    let bed_target = (target_surf - basin_t * cfg.max_depth_m).max(sea_floor_guard);
+                    let w_blend = 1.0 - smoothstep(0.62, 1.05, r);
                     let new_h = cur * (1.0 - w_blend) + bed_target.min(cur) * w_blend;
                     let delta = new_h - cur;
                     hf.bedrock[i] += delta;
                     hf.sediment[i] = hf.sediment[i].min(1.5);
                 } else {
-                    // Subtle moraine embankment along shore ensures basin holds water cleanly
-                    let rim_t = 1.0 - smoothstep(1.05, 1.55, r);
-                    let min_rim = target_surf + 4.5 * rim_t;
+                    // Gentle natural moraine embankment around shoreline holds mirror lake cleanly
+                    let rim_t = 1.0 - smoothstep(1.05, 1.65, r);
+                    let min_rim = target_surf + 6.0 * rim_t;
                     if cur < min_rim {
-                        hf.bedrock[i] += (min_rim - cur) * rim_t;
+                        hf.bedrock[i] += (min_rim - cur) * rim_t * 0.85;
                     }
                 }
             }

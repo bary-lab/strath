@@ -121,3 +121,8 @@
 - **苏格兰高地连贯大 Loch 与丝绒湿地 ([`src/tectonics.rs`](./src/tectonics.rs))**：`loch` 算子增加环湖天然冰碛堤蓄水保障，抑制低谷噪点小坑；河道出口加入平滑展宽（[`src/hydrology.rs`](./src/hydrology.rs)）消除 1px 锯齿折线。
 - **无缝拼接验证 ([`src/dsl.rs`](./src/dsl.rs))**：新增 `tileable_pipeline_with_gpu_erosion_stitches_seamlessly` 端到端测试（GPU 浅水+雨滴+热力+autofix 后边界误差 `< 1e-3 m`）。
 - **验证**：27/27 单元测试通过、`clippy -D warnings` 零警告，渲染 `showcase/v4`。
+
+## `v1.6.0` — 修复 Highland 湖盆平滑边界、解锁火山破火山口宝石湖与 4K GPU 批提交优化
+- **精确缺陷修复 ([`src/tectonics.rs`](./src/tectonics.rs) & [`src/dsl.rs`](./src/dsl.rs))**：修复 `v1.5.0` 审片发现的 `apply_river_or_loch_basin` 中 `smoothstep` 边缘参数倒置导致的悬崖大坑 bug，增加海平面下界保护并将 `loch` 置于热力平滑之前，确保湖岸丝滑自然；将 `volcanic` 的 `max_lake` 放宽至 `420m` 以蓄满主破火山口蓝宝石湖。
+- **GPU Compute 批吞吐优化 ([`src/gpu.rs`](./src/gpu.rs))**：将浅水与热力 WGSL CommandEncoder 单批提交提升至 64 步、GPU 粒子雨滴波次提升至 65,536 颗，显著降低 2K/4K CPU-GPU 同步开销。
+- **验证**：27/27 测试通过、`clippy -D warnings` 零警告，复核 `highland` 与 `volcanic` 航拍图。

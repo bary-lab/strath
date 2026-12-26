@@ -1094,8 +1094,8 @@ fn droplet_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         let gx = (hf.width as u32).div_ceil(16);
         let gy = (hf.height as u32).div_ceil(16);
-        // Batch up to 32 iterations per CommandEncoder submission to eliminate CPU-GPU sync overhead
-        let batch = 32u32;
+        // Batch up to 64 iterations per CommandEncoder submission for peak 2K/4K GPU throughput
+        let batch = 64u32;
         let mut done = 0u32;
         while done < cfg.iterations {
             let chunk = (cfg.iterations - done).min(batch);
@@ -1199,7 +1199,7 @@ fn droplet_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         let gx = (hf.width as u32).div_ceil(16);
         let gy = (hf.height as u32).div_ceil(16);
-        let batch = 32u32;
+        let batch = 64u32;
         let mut done = 0u32;
         while done < cfg.iterations {
             let chunk = (cfg.iterations - done).min(batch);
@@ -1267,8 +1267,8 @@ fn droplet_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         let gx_res = (hf.width as u32).div_ceil(16);
         let gy_res = (hf.height as u32).div_ceil(16);
-        // Dispatch droplets in wave batches (e.g. 32,768 at a time) so later waves flow into newly carved gullies
-        let wave_size = 32_768u32;
+        // Larger 65,536-droplet waves maximize GPU occupancy at 2K/4K resolutions while keeping sequential gully feedback
+        let wave_size = 65_536u32;
         let mut launched = 0u32;
 
         while launched < cfg.droplets {
