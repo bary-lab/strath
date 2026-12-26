@@ -6,5 +6,9 @@
 *.glb
 *.obj
 *.usda
+*.csv
+*.geojson
 .DS_Store
-!showcase/**
+!showcase/**/*.png
+!showcase/**/*.strath
+!showcase/**/*.json

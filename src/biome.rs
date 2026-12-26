@@ -1,6 +1,7 @@
-//! Ecological Biome classification (8 normalized splatmap channels driven by elevation,
-//! slope, curvature, solar aspect/insolation, TWI wetness, sediment, wear, and rock hardness)
-//! plus Bridson O(N) Poisson-disk vegetation & boulder scatter point clouds.
+//! Ecological Biome classification (v1.2.0):
+//! Crisp snow-vs-granite alpine contrast, vivid Scottish heather & moss glens,
+//! lush emerald tropical volcano slopes, and stratified red-rock canyon benches,
+//! plus Bridson O(N) Poisson-disk vegetation scatter.
 
 use crate::field::HeightField;
 use crate::noise::{FractalParams, Rng, fbm};
@@ -10,13 +11,9 @@ use std::f32::consts::TAU;
 /// Distinct geological & ecological preset themes matching iconic world regions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BiomeTheme {
-    /// Snow-capped Alpine peaks, granite arêtes, glacial valleys, conifer timberline & meadows.
     Alpine,
-    /// Grand Canyon stratified red/ochre sandstone cliffs, desert mesas & riparian canyon river.
     Canyon,
-    /// Volcanic archipelago with black basalt, lush emerald tropical slopes, coral beaches & turquoise lagoons.
     Volcanic,
-    /// Scottish Highlands wet peat moors, mossy glens, heather crags, dark lochs & misty waterfalls.
     Highland,
 }
 
@@ -45,13 +42,9 @@ impl BiomeTheme {
 #[derive(Debug, Clone, Copy)]
 pub struct BiomeConfig {
     pub theme: BiomeTheme,
-    /// Snowline elevation as normalized height fraction `[0, 1]` above sea level (e.g. `0.58`).
     pub snowline: f32,
-    /// Timberline elevation as normalized height fraction `[0, 1]` above sea level (e.g. `0.42`).
     pub timberline: f32,
-    /// Global moisture multiplier `[0.2, 2.0]`.
     pub moisture: f32,
-    /// Sun azimuth in degrees (affects sunny vs shaded snow persistence & vegetation).
     pub sun_azimuth_deg: f32,
     pub seed: u32,
 }
@@ -61,34 +54,34 @@ impl BiomeConfig {
         match theme {
             BiomeTheme::Alpine => Self {
                 theme,
-                snowline: 0.50,
-                timberline: 0.42,
-                moisture: 1.05,
-                sun_azimuth_deg: 135.0,
+                snowline: 0.56,
+                timberline: 0.44,
+                moisture: 1.15,
+                sun_azimuth_deg: 122.0,
                 seed: 101,
             },
             BiomeTheme::Canyon => Self {
                 theme,
-                snowline: 1.35, // arid desert — no snow
-                timberline: 0.25,
+                snowline: 1.40,
+                timberline: 0.22,
                 moisture: 0.32,
-                sun_azimuth_deg: 210.0,
+                sun_azimuth_deg: 228.0,
                 seed: 202,
             },
             BiomeTheme::Volcanic => Self {
                 theme,
-                snowline: 1.30, // tropical volcanic — lush jungle & bare ash/basalt summit
-                timberline: 0.62,
-                moisture: 1.35,
-                sun_azimuth_deg: 120.0,
+                snowline: 1.35,
+                timberline: 0.66,
+                moisture: 1.45,
+                sun_azimuth_deg: 132.0,
                 seed: 303,
             },
             BiomeTheme::Highland => Self {
                 theme,
-                snowline: 0.96, // occasional snow patches only on highest munros
-                timberline: 0.36,
-                moisture: 1.65,
-                sun_azimuth_deg: 145.0,
+                snowline: 0.96,
+                timberline: 0.38,
+                moisture: 1.70,
+                sun_azimuth_deg: 118.0,
                 seed: 404,
             },
         }
@@ -115,7 +108,6 @@ pub struct BiomeMap {
 }
 
 impl BiomeMap {
-    /// Encodes channels `0..4` into an 8-bit RGBA splatmap (`R=snow, G=cliff, B=meadow, A=forest`).
     pub fn splat0_rgba8(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.weights.len() * 4);
         for w in &self.weights {
@@ -127,7 +119,6 @@ impl BiomeMap {
         out
     }
 
-    /// Encodes channels `4..8` into an 8-bit RGBA splatmap (`R=sand/scree, G=wetland, B=strata/ash, A=water`).
     pub fn splat1_rgba8(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.weights.len() * 4);
         for w in &self.weights {
@@ -171,7 +162,6 @@ pub fn compute_biomes(hf: &HeightField, cfg: BiomeConfig) -> BiomeMap {
         tileable: hf.scale.tileable,
     };
 
-    // Pass 1: curvature and wetness
     par_for_each_row_mut(&mut curvature, w, |y, row| {
         for (x, c_out) in row.iter_mut().enumerate() {
             let (xm, ym) = hf.coord(x as isize - 1, y as isize);
@@ -184,7 +174,6 @@ pub fn compute_biomes(hf: &HeightField, cfg: BiomeConfig) -> BiomeMap {
                     + heights[yp * w + xp]
                     + heights[ym2 * w + x2]
                     + heights[yp2 * w + x3]);
-            // Positive = convex ridge crest; negative = concave gully/basin
             *c_out = ((hc - avg) / cell_m).clamp(-1.5, 1.5);
         }
     });
@@ -209,7 +198,8 @@ pub fn compute_biomes(hf: &HeightField, cfg: BiomeConfig) -> BiomeMap {
     let wet_ref = &wetness;
     let curv_ref = &curvature;
     let h_ref = &heights;
-    let river_thresh = ((n as f32 / (512.0 * 512.0)).sqrt().max(0.35) * 140.0).max(20.0);
+    let area_scale = (n as f32 / (512.0 * 512.0)).max(0.06);
+    let river_thresh = (340.0 * area_scale).max(20.0);
 
     par_for_each_row_mut(&mut weights, w, |y, row| {
         let v = y as f32 / (h - 1).max(1) as f32;
@@ -221,105 +211,129 @@ pub fn compute_biomes(hf: &HeightField, cfg: BiomeConfig) -> BiomeMap {
             let nrm = hf.normal_at(x, y);
             let slope_deg = nrm[1].clamp(0.0, 1.0).acos().to_degrees();
             let insolation = (nrm[0] * sun_dx + nrm[2] * sun_dz).clamp(-1.0, 1.0);
-            let jitter = fbm(u, v, noise_p) * 0.085;
+            let jitter = fbm(u, v, noise_p) * 0.075;
             let wet = wet_ref[i];
             let curv = curv_ref[i];
             let sed = hf.sediment[i];
             let wear = hf.wear[i];
             let hard = hf.hardness[i];
-            let is_lake = hf.lake[i] > 0.4;
+            let is_lake = hf.lake[i] > 0.35;
             let is_sea = elev < sea;
             let river_w = ((hf.flow[i] / river_thresh) - 0.55).clamp(0.0, 1.0);
 
             let mut ch = [0.0f32; 8];
 
-            // 7: Water (ocean, lakes, active river channels)
+            // 7: Water (ocean, lakes, major river channels)
             if is_sea || is_lake {
                 ch[7] = 1.0;
             } else {
-                ch[7] = (river_w * (1.0 - smoothstep(26.0, 42.0, slope_deg))).clamp(0.0, 0.92);
+                ch[7] = (river_w * (1.0 - smoothstep(22.0, 36.0, slope_deg))).clamp(0.0, 0.92);
             }
 
             let dry = (1.0 - ch[7]).max(0.0);
             if dry > 1e-4 {
-                // 0: Snow & glacier ice — accumulates above snowline on gentle/concave/shaded slopes
-                let snow_elev = norm_h + jitter * 0.9 - insolation * 0.045 - curv * 0.08;
-                let snow_slope_hold = 1.0 - smoothstep(34.0, 56.0, slope_deg);
-                let glacial_bonus = (hf.glacial[i] * 0.12).min(0.45);
-                let snow_w = (smoothstep(cfg.snowline - 0.10, cfg.snowline + 0.14, snow_elev)
+                // 0: Snow & glacial ice — dramatically sheds off steep granite cliffs (`>33..45°`) so dark peaks poke through!
+                let snow_elev = norm_h + jitter * 0.85 - insolation * 0.05 - curv * 0.14;
+                let snow_slope_hold = 1.0 - smoothstep(28.0, 44.0, slope_deg);
+                let glacial_bonus = (hf.glacial[i] * 0.08).min(0.35) * snow_slope_hold;
+                let snow_w = (smoothstep(cfg.snowline - 0.08, cfg.snowline + 0.14, snow_elev)
                     * snow_slope_hold
-                    + glacial_bonus * smoothstep(cfg.snowline - 0.20, cfg.snowline, snow_elev))
+                    + glacial_bonus * smoothstep(cfg.snowline - 0.16, cfg.snowline, snow_elev))
                 .clamp(0.0, 1.0);
 
-                // 1: Exposed cliff rock — steep faces, convex ridges, heavily eroded gullies
-                let cliff_slope = smoothstep(26.0, 44.0, slope_deg + jitter * 40.0);
-                let wear_expose = (wear / (wear + 12.0)).clamp(0.0, 0.75) * smoothstep(14.0, 34.0, slope_deg);
-                let cliff_w = (cliff_slope + wear_expose * 0.55 + (curv * 0.6).clamp(0.0, 0.35))
+                // 1: Exposed cliff rock — crisp granite/basalt faces on steep slopes & heavily scoured gullies
+                let cliff_min = match cfg.theme {
+                    BiomeTheme::Highland => 32.0,
+                    BiomeTheme::Volcanic => 33.0,
+                    _ => 27.0,
+                };
+                let cliff_slope = smoothstep(cliff_min, cliff_min + 15.0, slope_deg + jitter * 28.0);
+                let wear_expose = (wear / (wear + 16.0)).clamp(0.0, 0.65)
+                    * smoothstep(18.0, 36.0, slope_deg);
+                let cliff_w = (cliff_slope * 1.15 + wear_expose * 0.50 + (curv * 0.5).clamp(0.0, 0.30))
                     .clamp(0.0, 1.0);
 
-                // 6: Stratified sandstone ledges / volcanic ash & basalt caprock
+                // 6: Stratified sandstone / volcanic summit cinder / basalt ledges
                 let strata_w = match cfg.theme {
                     BiomeTheme::Canyon => {
-                        (0.45 + 0.55 * hard) * (1.0 - smoothstep(42.0, 62.0, slope_deg) * 0.35)
+                        let bench = 0.55 + 0.45 * hard;
+                        (bench * smoothstep(12.0, 36.0, slope_deg) + 0.42 * hard).clamp(0.0, 1.0)
                     }
                     BiomeTheme::Volcanic => {
-                        smoothstep(0.48, 0.78, norm_h + jitter) * (0.45 + 0.55 * (1.0 - wet))
+                        (smoothstep(0.56, 0.82, norm_h + jitter) * (0.75 + 0.25 * (1.0 - wet)))
+                            .clamp(0.0, 1.0)
                     }
-                    BiomeTheme::Highland => smoothstep(22.0, 38.0, slope_deg) * hard * 0.55,
-                    BiomeTheme::Alpine => smoothstep(32.0, 50.0, slope_deg) * hard * 0.35,
+                    BiomeTheme::Highland => smoothstep(28.0, 44.0, slope_deg) * hard * 0.48,
+                    BiomeTheme::Alpine => smoothstep(32.0, 48.0, slope_deg) * hard * 0.32,
                 };
 
-                // 4: Talus scree / alluvial sand / coastal beach
-                let beach_band = if elev >= sea && elev < sea + 26.0 {
-                    (1.0 - (elev - sea) / 26.0) * (1.0 - smoothstep(12.0, 26.0, slope_deg))
+                // 4: Talus scree / alluvial sand / tropical coral white-sand beach
+                let beach_band = if elev >= sea && elev < sea + 24.0 {
+                    (1.0 - (elev - sea) / 24.0).powf(1.3)
+                        * (1.0 - smoothstep(14.0, 28.0, slope_deg))
                 } else {
                     0.0
                 };
-                let scree_w = (sed / (sed + 6.5)).clamp(0.0, 1.0)
-                    * smoothstep(12.0, 32.0, slope_deg)
-                    * (1.0 - smoothstep(38.0, 52.0, slope_deg));
-                let sand_w = (beach_band * 1.15 + scree_w * 0.85 + river_w * 0.35).clamp(0.0, 1.0);
+                let scree_w = (sed / (sed + 7.0)).clamp(0.0, 1.0)
+                    * smoothstep(15.0, 30.0, slope_deg)
+                    * (1.0 - smoothstep(37.0, 49.0, slope_deg));
+                let sand_w = match cfg.theme {
+                    BiomeTheme::Volcanic => (beach_band * 2.2 + scree_w * 0.3).clamp(0.0, 1.0),
+                    BiomeTheme::Canyon => (scree_w * 0.75 + river_w * 0.28).clamp(0.0, 0.85),
+                    _ => (beach_band * 0.9 + scree_w * 0.75 + river_w * 0.25).clamp(0.0, 0.9),
+                };
 
                 // 5: Wetland / Peat moss / Riparian green
-                let riparian = smoothstep(0.45, 0.88, wet)
-                    * (1.0 - smoothstep(16.0, 30.0, slope_deg))
-                    * (1.0 - smoothstep(cfg.timberline + 0.08, cfg.snowline, norm_h));
+                let riparian = smoothstep(0.40, 0.84, wet)
+                    * (1.0 - smoothstep(18.0, 32.0, slope_deg))
+                    * (1.0 - smoothstep(cfg.timberline + 0.14, cfg.snowline, norm_h));
                 let wetland_w = match cfg.theme {
-                    BiomeTheme::Highland => (riparian * 1.45).clamp(0.0, 1.0),
-                    BiomeTheme::Canyon => (riparian * 0.95 * smoothstep(0.0, 0.25, 1.0 - norm_h)).clamp(0.0, 0.85),
-                    _ => (riparian * 0.75).clamp(0.0, 0.9),
-                };
-
-                // 3: Forest (conifer in Alpine/Highland, dense tropical jungle in Volcanic)
-                let forest_slope = 1.0 - smoothstep(22.0, 36.0, slope_deg);
-                let forest_elev = (1.0 - smoothstep(cfg.timberline - 0.08, cfg.timberline + 0.08, norm_h + jitter))
-                    * smoothstep(0.01, 0.07, norm_h);
-                let forest_w = match cfg.theme {
-                    BiomeTheme::Canyon => 0.04 * forest_slope * wet,
-                    BiomeTheme::Volcanic => {
-                        (forest_slope * forest_elev * (0.65 + 0.5 * wet) * (1.0 - beach_band)).clamp(0.0, 1.0)
+                    BiomeTheme::Highland => (riparian * 1.55 * (1.0 - norm_h * 0.45)).clamp(0.0, 1.0),
+                    BiomeTheme::Canyon => {
+                        (smoothstep(0.35, 0.85, river_w + wet * 0.45) * (1.0 - smoothstep(0.0, 0.22, norm_h)))
+                            .clamp(0.0, 0.95)
                     }
-                    BiomeTheme::Highland => (forest_slope * forest_elev * 0.55 * (1.0 - wetland_w * 0.5)).clamp(0.0, 0.75),
-                    BiomeTheme::Alpine => (forest_slope * forest_elev * (0.60 + 0.45 * wet)).clamp(0.0, 1.0),
+                    _ => (riparian * 0.70).clamp(0.0, 0.85),
                 };
 
-                // 2: Alpine meadow / heather moor / canyon plateau scrub
-                let meadow_w = ((1.0 - cliff_w * 0.85)
-                    * (1.0 - snow_w * 0.9)
-                    * (1.0 - forest_w * 0.65)
-                    * (1.0 - sand_w * 0.6))
-                    .clamp(0.05, 1.0);
+                // 3: Forest (rich conifer belt in Alpine, dense emerald jungle in Volcanic)
+                let forest_slope = 1.0 - smoothstep(24.0, 38.0, slope_deg);
+                let forest_elev =
+                    1.0 - smoothstep(cfg.timberline - 0.09, cfg.timberline + 0.09, norm_h + jitter);
+                let forest_w = match cfg.theme {
+                    BiomeTheme::Canyon => 0.02 * forest_slope * wet,
+                    BiomeTheme::Volcanic => {
+                        let above_beach = smoothstep(sea + 8.0, sea + 32.0, elev);
+                        (forest_slope * forest_elev * above_beach * 1.55).clamp(0.0, 1.0)
+                    }
+                    BiomeTheme::Highland => {
+                        (forest_slope * forest_elev * 0.65 * (1.0 - wetland_w * 0.45)).clamp(0.0, 0.8)
+                    }
+                    BiomeTheme::Alpine => {
+                        (forest_slope * forest_elev * (0.95 + 0.35 * wet)).clamp(0.0, 1.0)
+                    }
+                };
+
+                // 2: Alpine meadow / Scottish purple-gold heather moor / canyon desert scrub
+                let meadow_base = (1.0 - cliff_w * 0.9)
+                    * (1.0 - snow_w * 0.95)
+                    * (1.0 - forest_w * 0.72)
+                    * (1.0 - sand_w * 0.75);
+                let meadow_w = match cfg.theme {
+                    BiomeTheme::Highland => (meadow_base * 1.35).clamp(0.08, 1.0),
+                    BiomeTheme::Canyon => (meadow_base * (1.0 - strata_w * 0.55) * 0.85).clamp(0.04, 0.85),
+                    _ => meadow_base.clamp(0.03, 1.0),
+                };
 
                 ch[0] = snow_w * dry;
-                ch[1] = cliff_w * dry * (1.0 - snow_w * 0.7);
-                ch[2] = meadow_w * dry * (1.0 - snow_w * 0.8);
-                ch[3] = forest_w * dry * (1.0 - snow_w * 0.9) * (1.0 - cliff_w * 0.75);
-                ch[4] = sand_w * dry * (1.0 - snow_w * 0.6);
-                ch[5] = wetland_w * dry * (1.0 - snow_w * 0.85);
-                ch[6] = strata_w * dry * (1.0 - snow_w * 0.75);
+                ch[1] = cliff_w * dry * (1.0 - snow_w * 0.55);
+                ch[2] = meadow_w * dry * (1.0 - snow_w * 0.9);
+                ch[3] = forest_w * dry * (1.0 - snow_w * 0.95) * (1.0 - cliff_w * 0.8);
+                ch[4] = sand_w * dry * (1.0 - snow_w * 0.7);
+                ch[5] = wetland_w * dry * (1.0 - snow_w * 0.9) * (1.0 - cliff_w * 0.75);
+                ch[6] = strata_w * dry * (1.0 - snow_w * 0.8);
             }
 
-            // Strictly normalize weights to sum to 1.0
             let sum: f32 = ch.iter().sum();
             if sum > 1e-6 {
                 for v in &mut ch {
@@ -356,11 +370,8 @@ pub struct ScatterInstance {
 /// Configuration for Bridson Poisson-disk vegetation & boulder scattering.
 #[derive(Debug, Clone, Copy)]
 pub struct ScatterConfig {
-    /// Minimum spacing between instances in meters (e.g. `14.0..35.0`).
     pub min_distance_m: f32,
-    /// Maximum number of instances to emit.
     pub max_instances: usize,
-    /// Maximum slope angle (degrees) for vegetation placement.
     pub max_slope_deg: f32,
     pub seed: u64,
 }
@@ -421,7 +432,6 @@ pub fn scatter_vegetation(
         true
     };
 
-    // Seed several initial candidates to ensure full coverage across separated valleys/islands
     for _ in 0..24 {
         let sx = rng.range_f32(0.0, world_m);
         let sy = rng.range_f32(0.0, world_m);
@@ -462,7 +472,6 @@ pub fn scatter_vegetation(
         }
     }
 
-    // Filter Poisson points by habitat biome suitability, slope & water avoidance
     for p in points {
         if out.len() >= cfg.max_instances {
             break;
@@ -482,23 +491,23 @@ pub fn scatter_vegetation(
         if bw[7] > 0.25 || bw[0] > 0.55 {
             continue;
         }
-        let (prob, species) = if bw[3] > 0.28 {
+        let (prob, species) = if bw[3] > 0.24 {
             let sp = match biomes.theme {
                 BiomeTheme::Volcanic => "tropical_palm_canopy",
                 _ => "alpine_conifer",
             };
             ((bw[3] * 1.15).min(0.95), sp)
-        } else if bw[5] > 0.25 {
-            (bw[5] * 0.75, "riparian_reed_shrub")
-        } else if bw[2] > 0.30 {
+        } else if bw[5] > 0.24 {
+            (bw[5] * 0.78, "riparian_reed_shrub")
+        } else if bw[2] > 0.26 {
             let sp = match biomes.theme {
                 BiomeTheme::Canyon => "desert_sagebrush",
                 BiomeTheme::Highland => "heather_gorse",
                 _ => "alpine_shrub",
             };
-            (bw[2] * 0.45, sp)
-        } else if bw[4] > 0.30 && slope_deg < 28.0 {
-            (bw[4] * 0.28, "talus_boulder")
+            (bw[2] * 0.48, sp)
+        } else if bw[4] > 0.28 && slope_deg < 28.0 {
+            (bw[4] * 0.30, "talus_boulder")
         } else {
             continue;
         };

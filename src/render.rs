@@ -1,14 +1,13 @@
-//! Built-in cinematic 3D aerial raymarching preview renderer, orthographic satellite renderer,
-//! and 4-quadrant hydrology/erosion/slope diagnostic renderer.
-//! Features:
-//! - Analytical soft terrain self-shadowing & horizon AO
-//! - Beer-Lambert depth-attenuated water & Schlick Fresnel sky/mountain reflections
-//! - Rayleigh + Mie physical sky, valley height mist, procedural high clouds & ACES filmic tone mapping
-//! - Theme-aware geological micro-shading (alpine snow/granite, canyon red-rock strata, volcanic lagoon, highland heather & waterfalls)
+//! Built-in National-Geographic-grade 3D aerial raymarching preview renderer (v1.2.0):
+//! - Continuous bilinear normal/biome/AO/erosion-wear sampling (zero blocky nearest-neighbor facets)
+//! - Golden-hour warm key sunlight vs deep cool-blue sky shadow contrast (zero gray washout!)
+//! - Deep cobalt Rayleigh + Mie physical sky with crisp cirrus clouds & restrained aerial perspective
+//! - Triplanar-style multi-octave micro-rock normal perturbation & strata banding
+//! - Beer-Lambert turquoise-to-indigo water absorption, Schlick Fresnel reflections & silky waterfall mist
 
 use crate::biome::{BiomeMap, BiomeTheme};
 use crate::field::HeightField;
-use crate::noise::{FractalParams, fbm};
+use crate::noise::{FractalParams, fbm, gradient_noise_2d_deriv};
 use crate::parallel::par_for_each_row_mut;
 
 /// Camera and atmosphere configuration for 3D aerial rendering.
@@ -16,23 +15,25 @@ use crate::parallel::par_for_each_row_mut;
 pub struct AerialConfig {
     pub width: usize,
     pub height: usize,
-    /// Camera position in normalized terrain space `(u, height_frac_above_max, v)` where `u,v` can be outside `[0,1]`.
+    /// Camera position in normalized terrain UV (may lie outside `[0,1]` for sweeping panoramic framing).
     pub cam_uv: [f32; 2],
-    /// Camera altitude in meters above `sea_level` (if `<= 0`, auto-placed above local terrain).
+    /// Camera altitude in meters above `sea_level` (if `<= 0`, auto-placed using theme elevation ratio).
     pub cam_alt_m: f32,
+    /// Auto-camera altitude multiplier relative to total relief when `cam_alt_m <= 0`.
+    pub cam_relief_ratio: f32,
     /// Look-at target in normalized UV `[0,1]`.
     pub look_uv: [f32; 2],
     /// Look-at altitude bias in meters relative to terrain at `look_uv`.
     pub look_alt_bias_m: f32,
-    /// Vertical field of view in degrees (e.g. `36..48` for cinematic telephoto aerial look).
+    /// Vertical field of view in degrees.
     pub fov_deg: f32,
-    /// Sun elevation angle above horizon in degrees (e.g. `18..32` golden hour).
+    /// Sun elevation angle above horizon in degrees (golden hour `16..26`).
     pub sun_elev_deg: f32,
     /// Sun azimuth angle in degrees.
     pub sun_azimuth_deg: f32,
-    /// Atmospheric aerial perspective haze density (`0.4..1.5`).
+    /// Atmospheric aerial perspective haze density (`0.2..0.8` — kept crisp & clear).
     pub haze_density: f32,
-    /// Valley mist density (`0.0..1.2`).
+    /// Low valley mist intensity (`0.0..0.4`).
     pub valley_mist: f32,
     /// Exposure multiplier before ACES filmic tone mapping.
     pub exposure: f32,
@@ -44,58 +45,66 @@ impl AerialConfig {
             BiomeTheme::Alpine => Self {
                 width,
                 height,
-                cam_uv: [0.10, 0.92],
+                // Low-flying helicopter inside the sweeping green conifer & glacial valley looking up at sunlit knife-edge snow peaks
+                cam_uv: [0.46, 1.06],
                 cam_alt_m: 0.0,
-                look_uv: [0.54, 0.44],
-                look_alt_bias_m: 220.0,
-                fov_deg: 40.0,
-                sun_elev_deg: 21.0,
-                sun_azimuth_deg: 118.0,
-                haze_density: 0.85,
-                valley_mist: 0.55,
-                exposure: 1.12,
+                cam_relief_ratio: 0.68,
+                look_uv: [0.50, 0.34],
+                look_alt_bias_m: 260.0,
+                fov_deg: 38.0,
+                sun_elev_deg: 19.0,
+                sun_azimuth_deg: 112.0,
+                haze_density: 0.36,
+                valley_mist: 0.22,
+                exposure: 1.08,
             },
             BiomeTheme::Canyon => Self {
                 width,
                 height,
-                cam_uv: [0.08, 0.90],
+                // Elevated rim overlook gazing down across dramatic stepped red-rock walls & the winding emerald river meander
+                cam_uv: [0.10, 0.98],
                 cam_alt_m: 0.0,
-                look_uv: [0.52, 0.46],
-                look_alt_bias_m: -40.0,
-                fov_deg: 42.0,
-                sun_elev_deg: 22.0,
-                sun_azimuth_deg: 232.0,
-                haze_density: 0.72,
-                valley_mist: 0.25,
-                exposure: 1.15,
+                cam_relief_ratio: 0.92,
+                look_uv: [0.54, 0.44],
+                look_alt_bias_m: -140.0,
+                fov_deg: 40.0,
+                sun_elev_deg: 20.0,
+                sun_azimuth_deg: 224.0,
+                haze_density: 0.30,
+                valley_mist: 0.08,
+                exposure: 1.06,
             },
             BiomeTheme::Volcanic => Self {
                 width,
                 height,
-                cam_uv: [0.92, 0.88],
+                // Sweeping oblique aerial framing the entire archipelago, turquoise coral barrier reef, sandy motu & emerald caldera volcano
+                cam_uv: [1.02, 1.02],
                 cam_alt_m: 0.0,
-                look_uv: [0.47, 0.49],
-                look_alt_bias_m: 120.0,
-                fov_deg: 42.0,
-                sun_elev_deg: 28.0,
-                sun_azimuth_deg: 132.0,
-                haze_density: 0.68,
-                valley_mist: 0.30,
-                exposure: 1.14,
+                cam_relief_ratio: 1.28,
+                look_uv: [0.49, 0.48],
+                look_alt_bias_m: -120.0,
+                fov_deg: 38.0,
+                sun_elev_deg: 27.0,
+                sun_azimuth_deg: 138.0,
+                haze_density: 0.28,
+                valley_mist: 0.10,
+                exposure: 1.06,
             },
             BiomeTheme::Highland => Self {
                 width,
                 height,
-                cam_uv: [0.52, 0.95],
+                // Panoramic sweep over the mirror Loch & mossy green wetlands toward stepped heather escarpments, cascading waterfalls & Munros
+                cam_uv: [0.52, 1.05],
                 cam_alt_m: 0.0,
-                look_uv: [0.50, 0.42],
-                look_alt_bias_m: 80.0,
-                fov_deg: 42.0,
-                sun_elev_deg: 19.0,
-                sun_azimuth_deg: 112.0,
-                haze_density: 1.05,
-                valley_mist: 0.82,
-                exposure: 1.15,
+                cam_relief_ratio: 0.80,
+                look_uv: [0.50, 0.44],
+                look_alt_bias_m: -20.0,
+                fov_deg: 40.0,
+                sun_elev_deg: 17.0,
+                sun_azimuth_deg: 108.0,
+                haze_density: 0.42,
+                valley_mist: 0.26,
+                exposure: 1.08,
             },
         }
     }
@@ -166,87 +175,103 @@ fn sun_direction(elev_deg: f32, az_deg: f32) -> Vec3 {
     Vec3(el.cos() * az.cos(), el.sin(), el.cos() * az.sin()).norm()
 }
 
-/// Physical Rayleigh + Mie sky radiance with warm horizon, subtle high cirrus clouds, and sun disk.
+/// Crisp physical Rayleigh + Mie sky radiance with rich deep-blue upper sky, warm golden horizon band,
+/// and subtle high-altitude cirrus clouds (never washed-out milky white!).
 fn sky_radiance(dir: Vec3, sun: Vec3, theme: BiomeTheme) -> Vec3 {
     let y = dir.1.clamp(0.0, 1.0);
-    let (zenith, horizon, sun_tint) = match theme {
+    let (zenith, mid_sky, horizon, sun_tint) = match theme {
         BiomeTheme::Alpine => (
-            Vec3(0.09, 0.24, 0.56),
-            Vec3(0.56, 0.72, 0.88),
-            Vec3(1.0, 0.88, 0.70),
+            Vec3(0.032, 0.115, 0.36),
+            Vec3(0.11, 0.27, 0.56),
+            Vec3(0.48, 0.62, 0.78),
+            Vec3(1.0, 0.80, 0.55),
         ),
         BiomeTheme::Canyon => (
-            Vec3(0.11, 0.28, 0.58),
-            Vec3(0.82, 0.66, 0.52),
-            Vec3(1.0, 0.78, 0.52),
+            Vec3(0.038, 0.145, 0.42),
+            Vec3(0.15, 0.34, 0.62),
+            Vec3(0.76, 0.56, 0.38),
+            Vec3(1.0, 0.72, 0.42),
         ),
         BiomeTheme::Volcanic => (
-            Vec3(0.08, 0.30, 0.64),
-            Vec3(0.58, 0.80, 0.90),
-            Vec3(1.0, 0.92, 0.78),
+            Vec3(0.028, 0.155, 0.46),
+            Vec3(0.12, 0.38, 0.68),
+            Vec3(0.48, 0.72, 0.84),
+            Vec3(1.0, 0.88, 0.68),
         ),
         BiomeTheme::Highland => (
-            Vec3(0.14, 0.24, 0.42),
-            Vec3(0.62, 0.70, 0.78),
-            Vec3(1.0, 0.84, 0.66),
+            Vec3(0.055, 0.125, 0.27),
+            Vec3(0.16, 0.26, 0.42),
+            Vec3(0.50, 0.56, 0.62),
+            Vec3(1.0, 0.76, 0.50),
         ),
     };
 
-    let horiz_blend = (1.0 - y).powf(2.6);
-    let mut col = zenith.lerp(horizon, horiz_blend);
+    // Sharp realistic horizon decay so blue sky is richly visible even at shallow aerial camera pitch
+    let low_band = (1.0 - y).powf(6.5);
+    let mid_band = (1.0 - y).powf(2.0);
+    let mut col = zenith.lerp(mid_sky, mid_band).lerp(horizon, low_band);
 
-    // Mie forward scattering solar aureole & sun disk
+    // Mie forward scattering solar glow & sun disk
     let cos_theta = dir.dot(sun).clamp(-1.0, 1.0);
-    let mie_wide = ((cos_theta * 0.5 + 0.5).max(0.0)).powf(6.0) * 0.38;
-    let mie_tight = cos_theta.max(0.0).powf(64.0) * 0.95;
-    let sun_disk = smoothstep(0.9988, 0.9997, cos_theta) * 5.0;
+    let mie_wide = ((cos_theta * 0.5 + 0.5).max(0.0)).powf(8.0) * 0.24 * (0.4 + 0.6 * low_band);
+    let mie_tight = cos_theta.max(0.0).powf(96.0) * 0.85;
+    let sun_disk = smoothstep(0.9990, 0.9998, cos_theta) * 5.5;
     col = col.add(sun_tint.mul(mie_wide + mie_tight + sun_disk));
 
-    // Procedural high-altitude wispy clouds
-    if y > 0.03 {
+    // Procedural sculpted sunlit high clouds
+    if y > 0.025 {
         let cp = FractalParams {
-            freq: 2.2,
-            octaves: 4,
+            freq: 2.6,
+            octaves: 5,
             lacunarity: 2.15,
             gain: 0.52,
             seed: 777,
             tileable: false,
         };
-        let cu = dir.0 / (y + 0.14) * 0.35;
-        let cv = dir.2 / (y + 0.14) * 0.35;
+        let cu = dir.0 / (y + 0.12) * 0.30;
+        let cv = dir.2 / (y + 0.12) * 0.30;
         let cloud_n = fbm(cu, cv, cp) * 0.5 + 0.5;
         let cloud_cov = match theme {
-            BiomeTheme::Highland => smoothstep(0.46, 0.76, cloud_n) * 0.55,
-            BiomeTheme::Canyon => smoothstep(0.62, 0.85, cloud_n) * 0.28,
-            _ => smoothstep(0.55, 0.82, cloud_n) * 0.42,
+            BiomeTheme::Highland => smoothstep(0.47, 0.74, cloud_n) * 0.62,
+            BiomeTheme::Canyon => smoothstep(0.64, 0.86, cloud_n) * 0.26,
+            _ => smoothstep(0.56, 0.82, cloud_n) * 0.42,
         };
-        let fade = smoothstep(0.03, 0.22, y);
-        let cloud_col = Vec3(0.86, 0.89, 0.94)
-            .lerp(sun_tint.mul(1.15), cos_theta.max(0.0).powf(3.0) * 0.65);
+        let fade = smoothstep(0.025, 0.16, y);
+        let cloud_shadow = Vec3(0.32, 0.38, 0.48);
+        let cloud_lit = Vec3(0.85, 0.86, 0.88).lerp(sun_tint.mul(1.05), 0.35 + 0.45 * cos_theta.max(0.0));
+        let cloud_col = cloud_shadow.lerp(cloud_lit, smoothstep(0.45, 0.78, cloud_n));
         col = col.lerp(cloud_col, cloud_cov * fade);
     }
     col
 }
 
-/// ACES Filmic tone mapping (Narkowicz 2015 fit) + sRGB gamma.
+/// ACES Filmic tone mapping + subtle photographic vibrance & sRGB transfer.
 #[inline]
 fn aces_to_srgb(c: Vec3, exposure: f32) -> [u8; 3] {
-    let map = |x: f32| -> u8 {
+    let tone = |x: f32| -> f32 {
         let v = (x * exposure).max(0.0);
-        let mapped = (v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14);
-        let clamped = mapped.clamp(0.0, 1.0);
-        // sRGB transfer
-        let srgb = if clamped <= 0.003_130_8 {
-            clamped * 12.92
-        } else {
-            1.055 * clamped.powf(1.0 / 2.4) - 0.055
-        };
-        (srgb.clamp(0.0, 1.0) * 255.0).round() as u8
+        ((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14)).clamp(0.0, 1.0)
     };
-    [map(c.0), map(c.1), map(c.2)]
+    let mut r = tone(c.0);
+    let mut g = tone(c.1);
+    let mut b = tone(c.2);
+    // Gentle 8% contrast/saturation polish for crisp National Geographic dynamic range
+    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    r = (lum + (r - lum) * 1.09).clamp(0.0, 1.0);
+    g = (lum + (g - lum) * 1.09).clamp(0.0, 1.0);
+    b = (lum + (b - lum) * 1.09).clamp(0.0, 1.0);
+
+    let to_srgb = |u: f32| -> u8 {
+        let s = if u <= 0.003_130_8 {
+            u * 12.92
+        } else {
+            1.055 * u.powf(1.0 / 2.4) - 0.055
+        };
+        (s.clamp(0.0, 1.0) * 255.0).round() as u8
+    };
+    [to_srgb(r), to_srgb(g), to_srgb(b)]
 }
 
-/// Precomputed terrain surface caches for fast high-resolution raymarching & shading.
 struct RenderScene<'a> {
     hf: &'a HeightField,
     biomes: &'a BiomeMap,
@@ -257,6 +282,7 @@ struct RenderScene<'a> {
     max_h: f32,
     min_h: f32,
     river_thresh: f32,
+    max_wear: f32,
 }
 
 impl<'a> RenderScene<'a> {
@@ -269,6 +295,7 @@ impl<'a> RenderScene<'a> {
         let mut water_surf = vec![0.0f32; n];
         let mut min_h = f32::INFINITY;
         let mut max_h = f32::NEG_INFINITY;
+        let mut max_wear = 1.0f32;
         for i in 0..n {
             let z = heights[i];
             let ws = z.max(sea).max(z + hf.lake[i]);
@@ -278,6 +305,9 @@ impl<'a> RenderScene<'a> {
             }
             if ws > max_h {
                 max_h = ws;
+            }
+            if hf.wear[i] > max_wear {
+                max_wear = hf.wear[i];
             }
         }
 
@@ -292,7 +322,7 @@ impl<'a> RenderScene<'a> {
             }
         });
 
-        // Multi-scale horizon-based ambient occlusion (8 compass rays, 3 radii)
+        // Multi-scale 8-compass horizon AO (carves rich shadow depth inside eroded gullies & canyons)
         let h_ref = &heights;
         par_for_each_row_mut(&mut ao, w, |y, row| {
             let dirs: [(isize, isize); 8] = [
@@ -304,7 +334,7 @@ impl<'a> RenderScene<'a> {
                 let mut occ = 0.0f32;
                 for &(dx, dy) in &dirs {
                     let mut max_ang = 0.0f32;
-                    for &step in &[2isize, 6, 14] {
+                    for &step in &[2isize, 5, 12, 24] {
                         let nx = (x as isize + dx * step).clamp(0, (w - 1) as isize) as usize;
                         let ny = (y as isize + dy * step).clamp(0, (h - 1) as isize) as usize;
                         let dist = ((dx * dx + dy * dy) as f32).sqrt() * (step as f32) * cell_m;
@@ -319,11 +349,12 @@ impl<'a> RenderScene<'a> {
                     }
                     occ += max_ang;
                 }
-                *ao_out = (1.0 - (occ / 8.0) * 0.95).clamp(0.22, 1.0);
+                *ao_out = (1.0 - (occ / 8.0) * 1.15).clamp(0.16, 1.0);
             }
         });
 
-        let river_thresh = ((n as f32 / (512.0 * 512.0)).sqrt().max(0.35) * 145.0).max(20.0);
+        let area_scale = (n as f32 / (512.0 * 512.0)).max(0.06);
+        let river_thresh = (340.0 * area_scale).max(20.0);
         Self {
             hf,
             biomes,
@@ -334,11 +365,12 @@ impl<'a> RenderScene<'a> {
             max_h,
             min_h,
             river_thresh,
+            max_wear,
         }
     }
 
     #[inline]
-    fn sample_surface(&self, wx: f32, wz: f32) -> (f32, f32) {
+    fn bilinear_indices(&self, wx: f32, wz: f32) -> (usize, usize, usize, usize, f32, f32) {
         let world = self.hf.scale.world_size_m;
         let fx = (wx / world + 0.5) * (self.hf.width - 1) as f32;
         let fz = (wz / world + 0.5) * (self.hf.height - 1) as f32;
@@ -351,21 +383,24 @@ impl<'a> RenderScene<'a> {
         let tx = cx - x0 as f32;
         let tz = cz - z0 as f32;
         let w = self.hf.width;
+        (z0 * w + x0, z0 * w + x1, z1 * w + x0, z1 * w + x1, tx, tz)
+    }
 
-        let i00 = z0 * w + x0;
-        let i10 = z0 * w + x1;
-        let i01 = z1 * w + x0;
-        let i11 = z1 * w + x1;
+    #[inline]
+    fn bilerp(buf: &[f32], i00: usize, i10: usize, i01: usize, i11: usize, tx: f32, tz: f32) -> f32 {
+        buf[i00] * (1.0 - tx) * (1.0 - tz)
+            + buf[i10] * tx * (1.0 - tz)
+            + buf[i01] * (1.0 - tx) * tz
+            + buf[i11] * tx * tz
+    }
 
-        let h_solid = self.heights[i00] * (1.0 - tx) * (1.0 - tz)
-            + self.heights[i10] * tx * (1.0 - tz)
-            + self.heights[i01] * (1.0 - tx) * tz
-            + self.heights[i11] * tx * tz;
-        let h_water = self.water_surf[i00] * (1.0 - tx) * (1.0 - tz)
-            + self.water_surf[i10] * tx * (1.0 - tz)
-            + self.water_surf[i01] * (1.0 - tx) * tz
-            + self.water_surf[i11] * tx * tz;
-        (h_solid, h_water)
+    #[inline]
+    fn sample_surface(&self, wx: f32, wz: f32) -> (f32, f32) {
+        let (i00, i10, i01, i11, tx, tz) = self.bilinear_indices(wx, wz);
+        (
+            Self::bilerp(&self.heights, i00, i10, i01, i11, tx, tz),
+            Self::bilerp(&self.water_surf, i00, i10, i01, i11, tx, tz),
+        )
     }
 
     #[inline]
@@ -374,11 +409,11 @@ impl<'a> RenderScene<'a> {
         wx >= -half && wx <= half && wz >= -half && wz <= half
     }
 
-    /// Analytical soft shadow factor in `[0.06, 1.0]` cast by surrounding ridges toward `sun`.
+    /// Analytical soft shadow factor in `[0.04, 1.0]`.
     fn soft_shadow(&self, origin: Vec3, sun: Vec3) -> f32 {
         let cell = self.hf.cell_size_m();
-        let max_dist = self.hf.scale.world_size_m * 0.95;
-        let mut t = cell * 1.4;
+        let max_dist = self.hf.scale.world_size_m * 1.1;
+        let mut t = cell * 1.2;
         let mut res = 1.0f32;
         while t < max_dist {
             let p = origin.add(sun.mul(t));
@@ -387,179 +422,239 @@ impl<'a> RenderScene<'a> {
             }
             let (h_solid, _) = self.sample_surface(p.0, p.2);
             let clearance = p.1 - h_solid;
-            if clearance < -0.25 {
-                return 0.05;
+            if clearance < -0.2 {
+                return 0.04;
             }
-            res = res.min((9.0 * clearance / t).clamp(0.05, 1.0));
-            let dt = (clearance * 0.45).clamp(cell * 0.75, cell * 8.0 + t * 0.04);
+            res = res.min((10.0 * clearance / t).clamp(0.04, 1.0));
+            let dt = (clearance * 0.42).clamp(cell * 0.65, cell * 7.0 + t * 0.035);
             t += dt;
         }
         res
     }
 
-    /// Evaluates physically inspired PBR surface & water shading at world point `hit`.
+    /// Evaluates rich geological PBR shading with continuous bilinear interpolation & analytical micro-normals.
     fn shade_hit(&self, hit: Vec3, ray_dir: Vec3, sun: Vec3, theme: BiomeTheme) -> Vec3 {
         let world = self.hf.scale.world_size_m;
         let u = (hit.0 / world + 0.5).clamp(0.0, 0.9999);
         let v = (hit.2 / world + 0.5).clamp(0.0, 0.9999);
-        let gx = (u * (self.hf.width - 1) as f32).round() as usize;
-        let gy = (v * (self.hf.height - 1) as f32).round() as usize;
-        let idx = gy * self.hf.width + gx;
+        let (i00, i10, i01, i11, tx, tz) = self.bilinear_indices(hit.0, hit.2);
+        let w00 = (1.0 - tx) * (1.0 - tz);
+        let w10 = tx * (1.0 - tz);
+        let w01 = (1.0 - tx) * tz;
+        let w11 = tx * tz;
 
-        let (h_solid, h_water) = self.sample_surface(hit.0, hit.2);
+        let h_solid = Self::bilerp(&self.heights, i00, i10, i01, i11, tx, tz);
+        let h_water = Self::bilerp(&self.water_surf, i00, i10, i01, i11, tx, tz);
         let water_depth = (h_water - h_solid).max(0.0);
         let sea = self.hf.scale.sea_level_m;
-        let bw = self.biomes.weights[idx];
-        let base_nrm = self.normals[idx];
-        let ao = self.ao[idx];
-        let wf = self.hf.waterfall[idx];
-        let flow_ratio = (self.hf.flow[idx] / self.river_thresh).clamp(0.0, 4.0);
 
-        // Micro-texture procedural detail for geological realism (eliminates plastic look)
-        let micro_p = FractalParams {
-            freq: 26.0,
-            octaves: 3,
-            lacunarity: 2.2,
-            gain: 0.52,
-            seed: 991,
-            tileable: false,
-        };
-        let micro = fbm(u, v, micro_p);
-        let strata_band = ((h_solid * 0.055 + micro * 1.6).sin() * 0.5 + 0.5)
-            * 0.65
-            + ((h_solid * 0.145 + micro * 0.9).cos() * 0.5 + 0.5) * 0.35;
+        // Smooth bilinear interpolation of normal, AO, biomes, wear, deposition, flow & waterfall
+        let base_nrm = self.normals[i00]
+            .mul(w00)
+            .add(self.normals[i10].mul(w10))
+            .add(self.normals[i01].mul(w01))
+            .add(self.normals[i11].mul(w11))
+            .norm();
+        let ao = Self::bilerp(&self.ao, i00, i10, i01, i11, tx, tz);
+        let wear = Self::bilerp(&self.hf.wear, i00, i10, i01, i11, tx, tz);
+        let dep = Self::bilerp(&self.hf.deposition, i00, i10, i01, i11, tx, tz);
+        let flow = Self::bilerp(&self.hf.flow, i00, i10, i01, i11, tx, tz);
+        let wf = Self::bilerp(&self.hf.waterfall, i00, i10, i01, i11, tx, tz);
+        let hard = Self::bilerp(&self.hf.hardness, i00, i10, i01, i11, tx, tz);
 
-        // Theme-tailored geological palettes in linear RGB
+        let mut bw = [0.0f32; 8];
+        for k in 0..8 {
+            bw[k] = self.biomes.weights[i00][k] * w00
+                + self.biomes.weights[i10][k] * w10
+                + self.biomes.weights[i01][k] * w01
+                + self.biomes.weights[i11][k] * w11;
+        }
+
+        let flow_ratio = (flow / self.river_thresh).clamp(0.0, 5.0);
+        let wear_norm = (wear / (self.max_wear * 0.25 + 1.0)).clamp(0.0, 1.0);
+        let dep_norm = (dep / (dep + 8.0)).clamp(0.0, 1.0);
+
+        // Multi-scale analytical micro-rock detail + vertical strata variation
+        let (m1, mdx1, mdy1) = gradient_noise_2d_deriv(u * 42.0, v * 42.0, 991, 0);
+        let (m2, mdx2, mdy2) = gradient_noise_2d_deriv(u * 125.0, v * 125.0, 1483, 0);
+        let micro = m1 * 0.65 + m2 * 0.35;
+        let strata_phase = h_solid * 0.048 + m1 * 1.35 + (u - 0.5) * 3.8 - (v - 0.5) * 2.4;
+        let strata_band = ((strata_phase.sin() * 0.5 + 0.5) * 0.58
+            + ((strata_phase * 2.45 + 0.7).cos() * 0.5 + 0.5) * 0.28
+            + ((strata_phase * 5.3 - 0.4).sin() * 0.5 + 0.5) * 0.14)
+            .clamp(0.0, 1.0);
+
+        // Rich, earthy, physically grounded linear-RGB geological palettes
         let (c_snow, c_cliff, c_meadow, c_forest, c_sand, c_wet, c_strata) = match theme {
             BiomeTheme::Alpine => (
-                Vec3(0.84, 0.89, 0.96),                                            // crisp alpine snow
-                Vec3(0.19, 0.21, 0.24).mul(0.82 + 0.36 * strata_band),             // cold granite arêtes
-                Vec3(0.20, 0.30, 0.13).mul(0.88 + 0.24 * micro),                   // alpine meadow
-                Vec3(0.06, 0.13, 0.07).mul(0.85 + 0.30 * micro),                   // dark spruce/pine forest
-                Vec3(0.32, 0.31, 0.29).mul(0.90 + 0.20 * micro),                   // granite scree / glacial moraine
-                Vec3(0.13, 0.24, 0.12),                                            // wet alpine riparian
-                Vec3(0.24, 0.26, 0.30).mul(0.85 + 0.30 * strata_band),             // metamorphic rock bands
+                Vec3(0.84, 0.89, 0.96),                                             // pure alpine snow
+                Vec3(0.11, 0.125, 0.15).mul(0.75 + 0.45 * strata_band),             // deep slate-blue granite crags
+                Vec3(0.13, 0.24, 0.075).mul(0.82 + 0.34 * micro),                   // lush emerald alpine meadow
+                Vec3(0.028, 0.082, 0.036).mul(0.78 + 0.42 * micro),                 // deep spruce/fir forest canopy
+                Vec3(0.24, 0.23, 0.22).mul(0.85 + 0.30 * micro),                    // granite talus scree & moraine
+                Vec3(0.08, 0.18, 0.065),                                            // alpine valley wetland
+                Vec3(0.16, 0.175, 0.20).mul(0.80 + 0.38 * strata_band),             // gneiss rock ribs
             ),
             BiomeTheme::Canyon => {
-                // Colorado Plateau red-rock stratigraphic palette (Navajo / Redwall / Supai / Kaibab)
-                let band_red = Vec3(0.46, 0.15, 0.08);
-                let band_ochre = Vec3(0.62, 0.31, 0.14);
-                let band_buff = Vec3(0.66, 0.49, 0.31);
-                let rock_strat = if strata_band < 0.45 {
-                    band_red.lerp(band_ochre, strata_band / 0.45)
+                // Iconic Grand Canyon multi-formation red-rock strata (Redwall crimson -> Supai terracotta -> Coconino buff)
+                let deep_crimson = Vec3(0.36, 0.085, 0.045);
+                let terracotta = Vec3(0.56, 0.19, 0.075);
+                let warm_ochre = Vec3(0.68, 0.36, 0.15);
+                let cream_lime = Vec3(0.72, 0.56, 0.36);
+                let rock_strat = if strata_band < 0.34 {
+                    deep_crimson.lerp(terracotta, strata_band / 0.34)
+                } else if strata_band < 0.72 {
+                    terracotta.lerp(warm_ochre, (strata_band - 0.34) / 0.38)
                 } else {
-                    band_ochre.lerp(band_buff, (strata_band - 0.45) / 0.55)
+                    warm_ochre.lerp(cream_lime, (strata_band - 0.72) / 0.28)
                 };
                 (
-                    Vec3(0.82, 0.78, 0.72),
-                    rock_strat.mul(0.86),
-                    Vec3(0.42, 0.29, 0.17).mul(0.9 + 0.2 * micro),                 // desert mesa scrub
-                    Vec3(0.14, 0.21, 0.09),                                        // sparse piñon juniper
-                    Vec3(0.56, 0.34, 0.19).mul(0.92 + 0.18 * micro),               // red canyon talus & sandbars
-                    Vec3(0.14, 0.28, 0.11),                                        // riparian oasis along river
-                    rock_strat.mul(1.06),                                          // sunlit stratified ledges
+                    Vec3(0.80, 0.75, 0.68),
+                    rock_strat.mul(0.78 + 0.22 * hard),
+                    Vec3(0.32, 0.22, 0.11).lerp(Vec3(0.18, 0.21, 0.09), (micro * 0.5 + 0.5) * 0.45), // plateau sage & juniper scrub
+                    Vec3(0.08, 0.14, 0.055),
+                    Vec3(0.48, 0.24, 0.11).mul(0.88 + 0.24 * micro),               // red sandstone talus aprons
+                    Vec3(0.08, 0.24, 0.075),                                       // bright riparian willow oasis
+                    rock_strat.mul(1.04),                                          // sunlit caprock ledges
                 )
             }
             BiomeTheme::Volcanic => (
-                Vec3(0.86, 0.90, 0.94),
-                Vec3(0.08, 0.08, 0.09).mul(0.75 + 0.45 * strata_band),             // dark volcanic basalt
-                Vec3(0.14, 0.32, 0.10).mul(0.86 + 0.28 * micro),                   // lush tropical ridge grass
-                Vec3(0.05, 0.19, 0.06).mul(0.82 + 0.35 * micro),                   // deep emerald rainforest
-                Vec3(0.74, 0.68, 0.54).mul(0.94 + 0.12 * micro),                   // warm coral sand beach
-                Vec3(0.10, 0.26, 0.10),                                            // humid coastal jungle
-                Vec3(0.12, 0.11, 0.11).mul(0.80 + 0.40 * micro),                   // volcanic cinder & ash cone
+                Vec3(0.84, 0.88, 0.92),
+                Vec3(0.055, 0.058, 0.065).mul(0.75 + 0.45 * strata_band),          // volcanic black basalt cliffs
+                Vec3(0.095, 0.26, 0.055).mul(0.82 + 0.34 * micro),                 // vivid tropical mountain fern/grass
+                Vec3(0.025, 0.145, 0.032).mul(0.76 + 0.44 * micro),                // deep emerald rainforest
+                Vec3(0.78, 0.70, 0.52).mul(0.92 + 0.14 * micro),                   // warm golden coral sand beach
+                Vec3(0.055, 0.20, 0.050),                                          // coastal palms & lush ravine
+                Vec3(0.095, 0.088, 0.085).mul(0.78 + 0.42 * micro),                // volcanic ash & caldera cinder
             ),
-            BiomeTheme::Highland => (
-                Vec3(0.84, 0.88, 0.94),
-                Vec3(0.14, 0.15, 0.16).mul(0.82 + 0.36 * strata_band),             // wet dark Highland basalt/schist
-                Vec3(0.24, 0.22, 0.12).lerp(Vec3(0.22, 0.14, 0.17), (micro * 0.5 + 0.5) * 0.55), // heather & golden bracken
-                Vec3(0.07, 0.14, 0.08),                                            // Caledonian pine
-                Vec3(0.22, 0.20, 0.17),                                            // river shingle & gravel
-                Vec3(0.12, 0.24, 0.09).mul(0.85 + 0.30 * micro),                   // vibrant mossy peat bog
-                Vec3(0.17, 0.17, 0.18).mul(0.85 + 0.30 * strata_band),             // terraced crag rock
-            ),
+            BiomeTheme::Highland => {
+                // Authentic Scottish Highlands Glencoe / Skye palette: deep mossy emerald, russet bracken, purple heather, dark wet schist
+                let heather_purple = Vec3(0.20, 0.11, 0.15);
+                let russet_bracken = Vec3(0.28, 0.19, 0.075);
+                let moor_olive = Vec3(0.13, 0.20, 0.068);
+                let t_m = (micro * 0.5 + 0.5).clamp(0.0, 1.0);
+                let highland_moor = if t_m < 0.48 {
+                    moor_olive.lerp(russet_bracken, t_m / 0.48)
+                } else {
+                    russet_bracken.lerp(heather_purple, (t_m - 0.48) / 0.52)
+                };
+                (
+                    Vec3(0.85, 0.89, 0.95),
+                    Vec3(0.09, 0.098, 0.11).mul(0.76 + 0.42 * strata_band),        // wet dark basalt/schist cliffs
+                    highland_moor,
+                    Vec3(0.035, 0.095, 0.042),                                     // Caledonian pinewood
+                    Vec3(0.18, 0.16, 0.13),                                        // wet highland shingle
+                    Vec3(0.075, 0.22, 0.055).mul(0.84 + 0.32 * micro),             // vibrant emerald peat moss bog
+                    Vec3(0.12, 0.125, 0.135).mul(0.80 + 0.38 * strata_band),       // terraced wet crags
+                )
+            }
         };
 
-        // Perturb terrain normal subtly with micro-relief for tactile rock sharpness
+        // Tactile rock normal bump (stronger on exposed rock/cliffs, smoother on snow & sand)
+        let rock_rough = (bw[1] + bw[6] + bw[4] * 0.5).clamp(0.15, 1.0);
+        let bump_s = 0.065 * rock_rough;
         let nrm = Vec3(
-            base_nrm.0 + micro * 0.075,
+            base_nrm.0 - (mdx1 * 0.55 + mdx2 * 0.45) * bump_s,
             base_nrm.1,
-            base_nrm.2 - micro * 0.075,
+            base_nrm.2 - (mdy1 * 0.55 + mdy2 * 0.45) * bump_s,
         )
         .norm();
 
-        let shadow = self.soft_shadow(hit.add(Vec3(0.0, 1.5, 0.0)), sun);
+        let shadow = self.soft_shadow(hit.add(Vec3(0.0, 1.8, 0.0)), sun);
 
-        // Lighting colors (warm golden sunlight + cool sky fill + subtle ground bounce)
-        let sun_col = match theme {
-            BiomeTheme::Canyon => Vec3(1.55, 1.18, 0.82),
-            BiomeTheme::Highland => Vec3(1.28, 1.16, 0.98),
-            BiomeTheme::Volcanic => Vec3(1.45, 1.34, 1.14),
-            BiomeTheme::Alpine => Vec3(1.42, 1.28, 1.08),
-        };
-        let sky_fill = match theme {
-            BiomeTheme::Alpine => Vec3(0.26, 0.42, 0.72),
-            BiomeTheme::Canyon => Vec3(0.32, 0.42, 0.62),
-            BiomeTheme::Volcanic => Vec3(0.26, 0.48, 0.74),
-            BiomeTheme::Highland => Vec3(0.28, 0.36, 0.52),
-        };
-        let bounce_col = match theme {
-            BiomeTheme::Canyon => Vec3(0.24, 0.11, 0.05),
-            _ => Vec3(0.08, 0.10, 0.09),
+        // Golden-hour high-contrast lighting: warm crisp direct sunlight vs cool deep sky fill
+        let (sun_col, sky_fill, bounce_col) = match theme {
+            BiomeTheme::Alpine => (
+                Vec3(2.15, 1.82, 1.42),
+                Vec3(0.18, 0.34, 0.68),
+                Vec3(0.07, 0.09, 0.12),
+            ),
+            BiomeTheme::Canyon => (
+                Vec3(2.25, 1.62, 1.02),
+                Vec3(0.20, 0.31, 0.56),
+                Vec3(0.28, 0.11, 0.045),
+            ),
+            BiomeTheme::Volcanic => (
+                Vec3(2.10, 1.92, 1.56),
+                Vec3(0.18, 0.40, 0.68),
+                Vec3(0.06, 0.10, 0.08),
+            ),
+            BiomeTheme::Highland => (
+                Vec3(1.95, 1.64, 1.24),
+                Vec3(0.20, 0.30, 0.48),
+                Vec3(0.07, 0.09, 0.06),
+            ),
         };
 
-        // Check if we hit open ocean or a filled mountain lake
-        if water_depth > 0.12 {
-            // Subtle wind-rippled water normal
-            let rip_p = FractalParams {
-                freq: 48.0,
-                octaves: 2,
-                lacunarity: 2.3,
-                gain: 0.5,
-                seed: 551,
-                tileable: false,
-            };
-            let rx = fbm(u * 1.4, v * 1.4, rip_p) * 0.032;
-            let rz = fbm(u * 1.4 + 0.5, v * 1.4 + 0.3, rip_p) * 0.032;
-            let wn = Vec3(rx, 1.0, rz).norm();
+        // --- Water shading (Ocean, Turquoise Coral Lagoon, Alpine Tarn, Scottish Loch) ---
+        if water_depth > 0.10 {
+            let (r1, rdx1, rdy1) = gradient_noise_2d_deriv(u * 95.0, v * 95.0, 551, 0);
+            let (_, rdx2, rdy2) = gradient_noise_2d_deriv(u * 230.0, v * 230.0, 811, 0);
+            let wn = Vec3(
+                (rdx1 * 0.6 + rdx2 * 0.4) * 0.018,
+                1.0,
+                (rdy1 * 0.6 + rdy2 * 0.4) * 0.018,
+            )
+            .norm();
 
             let view = ray_dir.mul(-1.0).norm();
             let ndotv = wn.dot(view).clamp(0.0, 1.0);
-            let fresnel = 0.03 + 0.97 * (1.0 - ndotv).powf(5.0);
+            let fresnel = 0.025 + 0.975 * (1.0 - ndotv).powf(5.0);
 
-            // Reflected sky radiance (darkened slightly in shadowed valleys/lochs)
             let refl_dir = ray_dir.sub(wn.mul(2.0 * ray_dir.dot(wn))).norm();
-            let refl_sky = sky_radiance(Vec3(refl_dir.0, refl_dir.1.abs(), refl_dir.2), sun, theme)
-                .mul(0.55 + 0.45 * shadow);
+            let refl_sky = sky_radiance(Vec3(refl_dir.0, refl_dir.1.abs().max(0.05), refl_dir.2), sun, theme)
+                .mul(0.50 + 0.50 * shadow);
 
-            // Beer-Lambert water depth color: shallow turquoise/emerald -> deep indigo/loch blue
-            let (shallow_col, deep_col, absorb_scale) = match theme {
-                BiomeTheme::Volcanic => (Vec3(0.06, 0.62, 0.58), Vec3(0.012, 0.075, 0.22), 0.065),
-                BiomeTheme::Alpine => (Vec3(0.07, 0.42, 0.48), Vec3(0.015, 0.09, 0.20), 0.08),
-                BiomeTheme::Canyon => (Vec3(0.09, 0.38, 0.34), Vec3(0.02, 0.11, 0.13), 0.09),
-                BiomeTheme::Highland => (Vec3(0.06, 0.16, 0.14), Vec3(0.015, 0.04, 0.07), 0.12),
+            // Beer-Lambert spectral depth attenuation: crystal turquoise shallow reefs -> deep sapphire ocean
+            let (shallow_col, mid_col, deep_col, absorb_scale) = match theme {
+                BiomeTheme::Volcanic => (
+                    Vec3(0.06, 0.78, 0.72), // luminous shallow coral turquoise
+                    Vec3(0.02, 0.42, 0.56), // lagoon teal
+                    Vec3(0.008, 0.048, 0.17), // deep cobalt Pacific
+                    0.055,
+                ),
+                BiomeTheme::Alpine => (
+                    Vec3(0.05, 0.48, 0.54), // glacial rock-flour turquoise
+                    Vec3(0.02, 0.22, 0.36),
+                    Vec3(0.008, 0.055, 0.16),
+                    0.075,
+                ),
+                BiomeTheme::Canyon => (
+                    Vec3(0.06, 0.42, 0.35), // emerald Colorado river
+                    Vec3(0.025, 0.20, 0.20),
+                    Vec3(0.01, 0.07, 0.09),
+                    0.09,
+                ),
+                BiomeTheme::Highland => (
+                    Vec3(0.045, 0.14, 0.13), // peaty Scottish loch
+                    Vec3(0.018, 0.065, 0.09),
+                    Vec3(0.007, 0.025, 0.055),
+                    0.10,
+                ),
             };
             let depth_t = 1.0 - (-water_depth * absorb_scale).exp();
-            let water_body = shallow_col
-                .lerp(deep_col, depth_t)
-                .mul(0.42 + 0.78 * shadow * sun.1.max(0.2));
+            let body_base = if depth_t < 0.45 {
+                shallow_col.lerp(mid_col, depth_t / 0.45)
+            } else {
+                mid_col.lerp(deep_col, (depth_t - 0.45) / 0.55)
+            };
+            let water_body = body_base.mul(0.32 + 0.95 * shadow * sun.1.max(0.25));
 
-            // Shoreline foam on surf zone / shallow lake edge
-            let shore_foam = (1.0 - smoothstep(0.12, 2.4, water_depth))
-                * smoothstep(-0.2, 0.55, micro)
-                * if theme == BiomeTheme::Volcanic { 0.52 } else { 0.22 };
+            // Subtle crisp white surf line right at coral shore / rocky beach edge
+            let shore_foam = (1.0 - smoothstep(0.10, 2.2, water_depth))
+                * smoothstep(-0.15, 0.55, r1)
+                * if theme == BiomeTheme::Volcanic { 0.65 } else { 0.22 };
 
-            // Sun specular glint
             let half_v = sun.add(view).norm();
-            let spec = wn.dot(half_v).max(0.0).powf(180.0) * shadow * 2.4;
+            let spec = wn.dot(half_v).max(0.0).powf(240.0) * shadow * 3.2;
 
-            let mut col = water_body.lerp(refl_sky, fresnel * 0.85);
+            let mut col = water_body.lerp(refl_sky, fresnel * 0.82);
             col = col.add(sun_col.mul(spec));
-            col = col.lerp(Vec3(0.88, 0.92, 0.95).mul(0.6 + 0.5 * shadow), shore_foam);
+            col = col.lerp(Vec3(0.90, 0.94, 0.96).mul(0.55 + 0.55 * shadow), shore_foam);
             return col;
         }
 
-        // Blend dry biome albedo
+        // --- Dry terrain PBR shading ---
         let mut albedo = c_snow
             .mul(bw[0])
             .add(c_cliff.mul(bw[1]))
@@ -569,60 +664,64 @@ impl<'a> RenderScene<'a> {
             .add(c_wet.mul(bw[5]))
             .add(c_strata.mul(bw[6]));
 
-        // Normalize dry weight if partial river weight exists
         let dry_sum = (1.0 - bw[7]).max(0.05);
         albedo = albedo.mul(1.0 / dry_sum);
 
-        // Darken wet rock/sand just above shorelines & riverbanks (wetness darkening)
-        let near_shore = if h_solid >= sea && h_solid < sea + 8.0 {
-            1.0 - (h_solid - sea) / 8.0
+        // Erosion wear darkens carved gully channels for crisp micro-relief readability; deposition subtly lightens alluvial fans
+        albedo = albedo.mul(1.0 - wear_norm * 0.22 * (1.0 - bw[0]));
+        albedo = albedo.lerp(c_sand, dep_norm * 0.16 * (1.0 - bw[0]));
+
+        // Wetness darkening near shoreline & riverbanks
+        let near_shore = if h_solid >= sea && h_solid < sea + 6.0 {
+            1.0 - (h_solid - sea) / 6.0
         } else {
             0.0
         };
-        let wetness_dark = (near_shore * 0.35 + (flow_ratio * 0.25).min(0.35)).clamp(0.0, 0.45);
-        albedo = albedo.mul(1.0 - wetness_dark);
+        let wet_dark = (near_shore * 0.34 + (flow_ratio * 0.18).min(0.28)).clamp(0.0, 0.42);
+        albedo = albedo.mul(1.0 - wet_dark);
 
-        // Diffuse + hemisphere sky + bounce lighting
         let ndotl = nrm.dot(sun).max(0.0);
-        let sky_hemi = (nrm.1 * 0.5 + 0.5).clamp(0.15, 1.0);
+        let sky_hemi = (nrm.1 * 0.5 + 0.5).clamp(0.12, 1.0);
+        let ao_shaped = ao.powf(1.35);
+
         let direct = sun_col.mul(ndotl * shadow);
         let ambient = sky_fill
-            .mul(sky_hemi * ao * 0.58)
-            .add(bounce_col.mul((1.0 - sky_hemi) * ao * 0.45));
+            .mul(sky_hemi * ao_shaped * 0.36)
+            .add(bounce_col.mul((1.0 - sky_hemi) * ao_shaped * 0.40));
 
         let mut lit = albedo.mul_v(direct.add(ambient));
 
-        // Subtle crisp snow sparkle / icy sheen on sunlit snow
+        // Crisp glacial snow sheen & subtle rim highlight
         let view = ray_dir.mul(-1.0).norm();
         let half_v = sun.add(view).norm();
-        if bw[0] > 0.2 {
-            let snow_spec = nrm.dot(half_v).max(0.0).powf(28.0) * bw[0] * shadow * 0.28;
+        if bw[0] > 0.18 {
+            let snow_spec = nrm.dot(half_v).max(0.0).powf(36.0) * bw[0] * shadow * 0.34;
             lit = lit.add(sun_col.mul(snow_spec));
         }
 
-        // Flowing river ribbon specular & teal water tint along carved channels
+        // Flowing river ribbon with emerald/glacier tint & glossy sky reflection
         if bw[7] > 0.08 && h_solid >= sea {
-            let river_t = smoothstep(0.08, 0.65, bw[7]);
+            let river_t = smoothstep(0.08, 0.60, bw[7]);
             let r_col = match theme {
-                BiomeTheme::Canyon => Vec3(0.07, 0.34, 0.31),
-                BiomeTheme::Alpine => Vec3(0.09, 0.42, 0.52),
-                BiomeTheme::Highland => Vec3(0.07, 0.16, 0.18),
-                BiomeTheme::Volcanic => Vec3(0.06, 0.38, 0.40),
+                BiomeTheme::Canyon => Vec3(0.05, 0.34, 0.29),
+                BiomeTheme::Alpine => Vec3(0.06, 0.38, 0.48),
+                BiomeTheme::Highland => Vec3(0.04, 0.13, 0.15),
+                BiomeTheme::Volcanic => Vec3(0.04, 0.34, 0.38),
             };
-            let r_spec = nrm.dot(half_v).max(0.0).powf(96.0) * shadow * 1.4;
-            let refl_sky = sky_radiance(Vec3(ray_dir.0, 0.35, ray_dir.2).norm(), sun, theme);
+            let r_spec = nrm.dot(half_v).max(0.0).powf(110.0) * shadow * 1.6;
+            let refl_sky = sky_radiance(Vec3(ray_dir.0, 0.30, ray_dir.2).norm(), sun, theme);
             let river_lit = r_col
-                .mul(0.45 + 0.75 * shadow)
-                .lerp(refl_sky, 0.38)
+                .mul(0.38 + 0.85 * shadow)
+                .lerp(refl_sky, 0.36)
                 .add(sun_col.mul(r_spec));
             lit = lit.lerp(river_lit, river_t);
         }
 
-        // White frothy cascading waterfall foam & mist glow!
-        if wf > 0.15 {
-            let foam = smoothstep(0.15, 1.25, wf + micro * 0.35);
-            let foam_col = Vec3(0.92, 0.96, 1.0).mul(0.58 + 0.62 * shadow);
-            lit = lit.lerp(foam_col, (foam * 0.92).clamp(0.0, 0.95));
+        // Silky translucent cascading waterfall streaks (only on genuine high-flow escarpment waterfalls!)
+        if wf > 0.25 {
+            let streak = smoothstep(0.25, 1.4, wf) * (0.55 + 0.45 * (m2 * 0.5 + 0.5));
+            let foam_col = Vec3(0.84, 0.91, 0.97).mul(0.45 + 0.72 * shadow);
+            lit = lit.lerp(foam_col, (streak * 0.82).clamp(0.0, 0.85));
         }
 
         lit
@@ -643,7 +742,8 @@ pub fn render_aerial(hf: &HeightField, biomes: &BiomeMap, cfg: AerialConfig) -> 
     let cam_y = if cfg.cam_alt_m > 0.0 {
         cfg.cam_alt_m.max(cam_water + 120.0)
     } else {
-        (cam_ground.max(cam_water) + relief * 0.58).max(scene.max_h * 0.88)
+        let base_elev = scene.min_h.max(sea) + relief * cfg.cam_relief_ratio;
+        base_elev.max(cam_ground.max(cam_water) + 220.0)
     };
     let cam_pos = Vec3(cam_x, cam_y, cam_z);
 
@@ -660,7 +760,7 @@ pub fn render_aerial(hf: &HeightField, biomes: &BiomeMap, cfg: AerialConfig) -> 
     let aspect = cfg.width as f32 / cfg.height.max(1) as f32;
     let tan_half_fov = (cfg.fov_deg.clamp(18.0, 90.0) * 0.5).to_radians().tan();
     let cell = hf.cell_size_m().max(0.5);
-    let max_t = world * 2.25;
+    let max_t = world * 2.6;
     let half_w = world * 0.5;
     let theme = biomes.theme;
 
@@ -676,7 +776,6 @@ pub fn render_aerial(hf: &HeightField, biomes: &BiomeMap, cfg: AerialConfig) -> 
                 .add(up.mul(ndc_y * tan_half_fov))
                 .norm();
 
-            // Ray-AABB entry into terrain bounding box `[-half_w, half_w] × [-1000, max_h+20] × [-half_w, half_w]`
             let mut t_min = 0.0f32;
             let mut t_max = max_t;
             let mut hit_box = true;
@@ -709,20 +808,28 @@ pub fn render_aerial(hf: &HeightField, biomes: &BiomeMap, cfg: AerialConfig) -> 
 
             let mut radiance = sky_radiance(ray_dir, sun, theme);
 
+            // For oceanic volcanic worlds, extend infinite ocean plane smoothly to horizon beyond map AABB
+            let mut hit_ocean_bg = false;
+            if theme == BiomeTheme::Volcanic && ray_dir.1 < -1e-4 {
+                let t_sea = (sea - cam_pos.1) / ray_dir.1;
+                if t_sea > 0.0 && (!hit_box || t_sea < t_max * 10.0) {
+                    hit_ocean_bg = true;
+                }
+            }
+
+            let mut hit_t = -1.0f32;
             if hit_box {
                 let mut t = t_min.max(cell * 0.5);
                 let mut prev_t = t;
-                let mut hit_t = -1.0f32;
 
                 while t <= t_max {
                     let p = cam_pos.add(ray_dir.mul(t));
                     let (hs, hw) = scene_ref.sample_surface(p.0, p.2);
                     let surf = hs.max(hw);
                     if p.1 <= surf {
-                        // Binary search refinement (6 iterations -> sub-pixel crisp silhouette)
                         let mut lo = prev_t;
                         let mut hi = t;
-                        for _ in 0..6 {
+                        for _ in 0..7 {
                             let mid = 0.5 * (lo + hi);
                             let mp = cam_pos.add(ray_dir.mul(mid));
                             let (mhs, mhw) = scene_ref.sample_surface(mp.0, mp.2);
@@ -737,29 +844,46 @@ pub fn render_aerial(hf: &HeightField, biomes: &BiomeMap, cfg: AerialConfig) -> 
                     }
                     prev_t = t;
                     let clearance = p.1 - surf;
-                    let step = (clearance * 0.36).clamp(cell * 0.45, cell * 3.5 + t * 0.012);
+                    let step = (clearance * 0.34).clamp(cell * 0.42, cell * 3.0 + t * 0.010);
                     t += step;
                 }
+            }
 
-                if hit_t > 0.0 {
-                    let hit_p = cam_pos.add(ray_dir.mul(hit_t));
-                    let mut col = scene_ref.shade_hit(hit_p, ray_dir, sun, theme);
+            if hit_t > 0.0 {
+                let hit_p = cam_pos.add(ray_dir.mul(hit_t));
+                let mut col = scene_ref.shade_hit(hit_p, ray_dir, sun, theme);
 
-                    // Atmospheric aerial perspective + low-altitude valley mist
-                    let dist_norm = hit_t / world;
-                    let aerial = (1.0 - (-dist_norm * 0.72 * cfg.haze_density).exp()).clamp(0.0, 0.88);
-                    let alt_norm = ((hit_p.1 - sea) / relief).clamp(0.0, 1.0);
-                    let valley_fog = (1.0 - smoothstep(0.0, 0.42, alt_norm))
-                        * (1.0 - (-dist_norm * 1.45 * cfg.valley_mist).exp())
-                        * cfg.valley_mist
-                        * 0.52;
+                // Restrained, crystal-clear atmospheric aerial perspective + delicate valley mist
+                let dist_norm = (hit_t / world).max(0.0);
+                let aerial = (1.0 - (-dist_norm * 0.34 * cfg.haze_density).exp()).clamp(0.0, 0.58);
+                let alt_norm = ((hit_p.1 - sea) / relief).clamp(0.0, 1.0);
+                let valley_fog = (1.0 - smoothstep(0.02, 0.38, alt_norm))
+                    * (1.0 - (-dist_norm * 0.95 * cfg.valley_mist).exp())
+                    * cfg.valley_mist
+                    * 0.36;
 
-                    let haze_col = sky_radiance(Vec3(ray_dir.0, 0.06, ray_dir.2).norm(), sun, theme);
-                    let mist_col = haze_col.lerp(Vec3(0.82, 0.88, 0.94), 0.35);
-                    col = col.lerp(mist_col, valley_fog.clamp(0.0, 0.65));
-                    col = col.lerp(haze_col, aerial);
-                    radiance = col;
-                }
+                let haze_col = match theme {
+                    BiomeTheme::Canyon => Vec3(0.56, 0.46, 0.39),
+                    BiomeTheme::Highland => Vec3(0.32, 0.40, 0.50),
+                    BiomeTheme::Volcanic => Vec3(0.28, 0.50, 0.68),
+                    BiomeTheme::Alpine => Vec3(0.28, 0.42, 0.64),
+                };
+                let mist_col = haze_col.lerp(Vec3(0.68, 0.74, 0.82), 0.38);
+                col = col.lerp(mist_col, valley_fog.clamp(0.0, 0.38));
+                col = col.lerp(haze_col, aerial);
+                radiance = col;
+            } else if hit_ocean_bg {
+                // Infinite deep cobalt Pacific Ocean beyond island map edge (eliminates floating-tile cutoffs!)
+                let t_sea = ((sea - cam_pos.1) / ray_dir.1).min(world * 12.0);
+                let dist_norm = t_sea / world;
+                let view = ray_dir.mul(-1.0).norm();
+                let fresnel = 0.025 + 0.975 * (1.0 - view.1.clamp(0.0, 1.0)).powf(5.0);
+                let refl_sky = sky_radiance(Vec3(ray_dir.0, (-ray_dir.1).max(0.05), ray_dir.2).norm(), sun, theme);
+                let deep_sea = Vec3(0.008, 0.048, 0.17).mul(0.85);
+                let ocean_col = deep_sea.lerp(refl_sky, fresnel * 0.82);
+                let aerial = (1.0 - (-dist_norm * 0.24).exp()).clamp(0.0, 0.94);
+                let hor_col = sky_radiance(Vec3(ray_dir.0, 0.02, ray_dir.2).norm(), sun, theme);
+                radiance = ocean_col.lerp(hor_col, aerial);
             }
 
             let pix = aces_to_srgb(radiance, cfg.exposure);
@@ -799,7 +923,7 @@ pub fn render_satellite(
             let (hs, hw) = scene_ref.sample_surface(wx, wz);
             let hit = Vec3(wx, hs.max(hw), wz);
             let lit = scene_ref.shade_hit(hit, ray_down, sun, theme);
-            let pix = aces_to_srgb(lit, 1.12);
+            let pix = aces_to_srgb(lit, 1.06);
             row[px * 3] = pix[0];
             row[px * 3 + 1] = pix[1];
             row[px * 3 + 2] = pix[2];
@@ -808,11 +932,7 @@ pub fn render_satellite(
     rgb
 }
 
-/// Renders a 2×2 diagnostic quad-view (`width × height` RGB8):
-/// - Top-Left: Hypsometric elevation + topographic contour lines
-/// - Top-Right: Erosion wear (red) vs Deposition (blue) bipolar map
-/// - Bottom-Left: Hydrology (log flow rivers cyan/white + lakes royal blue + waterfalls bright yellow)
-/// - Bottom-Right: Slope & Open-World Walkability (green <25°, yellow 25-38°, magenta >38° cliff)
+/// Renders a 2×2 diagnostic quad-view (`width × height` RGB8).
 pub fn render_diagnostic(hf: &HeightField, out_w: usize, out_h: usize) -> Vec<u8> {
     let qw = (out_w / 2).max(1);
     let qh = (out_h / 2).max(1);
@@ -832,12 +952,13 @@ pub fn render_diagnostic(hf: &HeightField, out_w: usize, out_h: usize) -> Vec<u8
     let sample_idx = |px: usize, py: usize| -> (usize, usize, usize) {
         let gx = ((px as f32 / qw as f32) * (hf.width - 1) as f32).round() as usize;
         let gy = ((py as f32 / qh as f32) * (hf.height - 1) as f32).round() as usize;
-        (gx.min(hf.width - 1), gy.min(hf.height - 1), gy.min(hf.height - 1) * hf.width + gx.min(hf.width - 1))
+        let cx = gx.min(hf.width - 1);
+        let cy = gy.min(hf.height - 1);
+        (cx, cy, cy * hf.width + cx)
     };
 
     for py in 0..h {
         for px in 0..w {
-            // Crisp 2px dark divider cross between quadrants
             if px == qw || py == qh {
                 let o = (py * w + px) * 3;
                 rgb[o] = 28;
@@ -854,7 +975,6 @@ pub fn render_diagnostic(hf: &HeightField, out_w: usize, out_h: usize) -> Vec<u8
             let hillshade = (n[0] * 0.55 + n[1] * 0.72 + n[2] * 0.42).clamp(0.25, 1.15);
 
             let col: [f32; 3] = match quad {
-                // TL: Hypsometric + contours
                 0 => {
                     if z <= sea {
                         [0.08, 0.24, 0.48]
@@ -879,10 +999,9 @@ pub fn render_diagnostic(hf: &HeightField, out_w: usize, out_h: usize) -> Vec<u8
                         ]
                     }
                 }
-                // TR: Erosion wear (red/orange) vs Deposition (cyan/blue)
                 1 => {
-                    let w_norm = (hf.wear[idx] / (max_wear * 0.35 + 1e-4)).clamp(0.0, 1.0);
-                    let d_norm = (hf.deposition[idx] / (max_dep * 0.35 + 1e-4)).clamp(0.0, 1.0);
+                    let w_norm = (hf.wear[idx] / (max_wear * 0.30 + 1e-4)).clamp(0.0, 1.0);
+                    let d_norm = (hf.deposition[idx] / (max_dep * 0.30 + 1e-4)).clamp(0.0, 1.0);
                     let base = 0.20 * hillshade;
                     [
                         (base + w_norm * 0.85).clamp(0.0, 1.0),
@@ -890,17 +1009,16 @@ pub fn render_diagnostic(hf: &HeightField, out_w: usize, out_h: usize) -> Vec<u8
                         (base + d_norm * 0.90).clamp(0.0, 1.0),
                     ]
                 }
-                // BL: Hydrology flow network + lakes + waterfalls
                 2 => {
                     if z <= sea {
                         [0.04, 0.12, 0.28]
-                    } else if hf.waterfall[idx] > 0.15 {
-                        [1.0, 0.92, 0.15] // bright yellow waterfall marker
-                    } else if hf.lake[idx] > 0.4 {
-                        [0.08, 0.42, 0.92] // alpine / valley lake
+                    } else if hf.waterfall[idx] > 0.25 {
+                        [1.0, 0.92, 0.15]
+                    } else if hf.lake[idx] > 0.35 {
+                        [0.08, 0.42, 0.92]
                     } else {
                         let f_norm = (hf.flow[idx].ln_1p() / flow_log_max).clamp(0.0, 1.0);
-                        let river = smoothstep(0.32, 0.88, f_norm);
+                        let river = smoothstep(0.38, 0.88, f_norm);
                         let bg = 0.14 * hillshade;
                         [
                             (bg + river * 0.55).clamp(0.0, 1.0),
@@ -909,18 +1027,17 @@ pub fn render_diagnostic(hf: &HeightField, out_w: usize, out_h: usize) -> Vec<u8
                         ]
                     }
                 }
-                // BR: Slope & Walkability map
                 _ => {
-                    if z <= sea || hf.lake[idx] > 0.4 {
+                    if z <= sea || hf.lake[idx] > 0.35 {
                         [0.10, 0.22, 0.44]
                     } else {
                         let slope_deg = n[1].clamp(0.0, 1.0).acos().to_degrees();
                         let base = if slope_deg < 25.0 {
-                            [0.18, 0.72, 0.30] // walkable green
+                            [0.18, 0.72, 0.30]
                         } else if slope_deg < 38.0 {
-                            [0.92, 0.76, 0.16] // steep amber
+                            [0.92, 0.76, 0.16]
                         } else {
-                            [0.88, 0.18, 0.46] // cliff magenta
+                            [0.88, 0.18, 0.46]
                         };
                         [base[0] * hillshade, base[1] * hillshade, base[2] * hillshade]
                     }
