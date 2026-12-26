@@ -62,3 +62,10 @@
 - 新增 [`src/io/raster.rs`](./src/io/raster.rs)：纯 Rust 零重依赖导出 **16-bit PNG**、**16-bit RAW `.r16`**（UE5/Unity 标准）、**32-bit Float OpenEXR 2.0 `.exr`**（绝对米制浮点无量化损失）、切线空间法线图 PNG、8 通道 Biome Splatmap RGBA PNG、泊松盘植被 `.csv` 与河道矢量 `.geojson`。
 - 新增 [`src/io/mesh.rs`](./src/io/mesh.rs)：基于 Evans (1997) / Martini 的自底向上误差传播 **RTIN 自适应 LOD 网格简化器**，内置拓扑水密验证器（内部边严格共享 2 次、零 T-junction 裂缝、零退化三角形），直出二进制 **glTF 2.0 `.glb`**、Wavefront **`.obj`** 与 OpenUSD **`.usda`**。
 - **验证**：21/21 单元测试通过（LOD0/LOD1/LOD2 全部拓扑水密校验通过、EXR/R16/GLB/OBJ/USDA 格式头与载荷校验通过）、`clippy -D warnings` 零警告。
+
+## `v0.8.0` — 内置电影级 3D 航拍光线步进渲染器、卫星俯视图与四联诊断图
+- 新增 [`src/render.rs`](./src/render.rs)：
+  - **3D 航拍透视光线步进渲染器**：6 次二分亚像素表面求精、解析地形软阴影射线、8 方向多尺度视界 AO、Beer-Lambert 水深吸收 + Schlick Fresnel 反射 + 太阳高光、Rayleigh/Mie 物理天空与高空云层、低海拔谷底薄雾 + 远山空气透视 + ACES Filmic 色调映射。
+  - **主题地质微着色**：分别针对 `Alpine`、`Canyon`、`Volcanic`、`Highland` 定制真实矿岩色带、湿润岸线压暗、河道反光与瀑布白沫。
+  - **卫星正射俯视图 (`render_satellite`)** 与 **2×2 四象限诊断图 (`render_diagnostic`)**（海拔等高线 / 侵蚀沉积双极 / 河网湖泊瀑布 / 坡度可通行性）。
+- **验证**：22/22 单元测试通过、`clippy -D warnings` 零警告。

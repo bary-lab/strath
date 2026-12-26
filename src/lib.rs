@@ -8,4 +8,5 @@ pub mod hydrology;
 pub mod io;
 pub mod noise;
 pub mod parallel;
+pub mod render;
 pub mod tectonics;
