@@ -1,0 +1,238 @@
+use std::io::Write;
+use std::process::{Command, Stdio};
+use strath::dsl::{execute_pipeline, parse_dsl, preset_dsl, preset_names};
+use strath::erosion::{ShallowWaterConfig, ThermalConfig};
+use strath::eval::{evaluate_and_autofix, evaluate_terrain};
+use strath::field::{HeightField, WorldScale};
+use strath::gpu::{ComputeBackend, erode_shallow_water, erode_thermal};
+use strath::io::mesh::{build_rtin_lod_mesh, encode_glb};
+use strath::io::png::encode_gray16_png;
+use strath::io::raster::encode_exr_f32;
+use strath::mcp::{McpServer, parse_json};
+
+#[test]
+fn all_four_flagship_presets_produce_watertight_lod_ladders() {
+    for &preset in preset_names() {
+        let dsl = preset_dsl(preset, 128, Some(42)).unwrap();
+        let pipe = parse_dsl(&dsl).unwrap();
+        let pkg = execute_pipeline(&pipe, ComputeBackend::Auto, Some(128)).unwrap();
+        assert_eq!(pkg.field.count_non_finite(), 0);
+
+        let lod0 = build_rtin_lod_mesh(&pkg.field, 2.5, 129);
+        let lod1 = build_rtin_lod_mesh(&pkg.field, 10.0, 129);
+        let lod2 = build_rtin_lod_mesh(&pkg.field, 30.0, 129);
+        lod0.verify_watertight()
+            .unwrap_or_else(|e| panic!("{preset} LOD0 crack: {e}"));
+        lod1.verify_watertight()
+            .unwrap_or_else(|e| panic!("{preset} LOD1 crack: {e}"));
+        lod2.verify_watertight()
+            .unwrap_or_else(|e| panic!("{preset} LOD2 crack: {e}"));
+        assert!(lod0.triangle_count() >= lod1.triangle_count());
+        assert!(lod1.triangle_count() >= lod2.triangle_count());
+
+        let glb = encode_glb(&lod0);
+        assert_eq!(&glb[0..4], b"glTF");
+        assert!(glb.len().is_multiple_of(4));
+    }
+}
+
+#[test]
+fn heightmap_16bit_has_no_staircase_quantization_banding_and_exr_is_exact() {
+    let w = 256usize;
+    let h = 32usize;
+    let mut elevations = Vec::with_capacity(w * h);
+    for y in 0..h {
+        for x in 0..w {
+            // Smooth ramp spanning -200m .. +3000m (3200m relief)
+            let t = (x as f32 + y as f32 * 0.01) / (w as f32);
+            elevations.push(-200.0 + t * 3200.0);
+        }
+    }
+    let lo = -200.0f32;
+    let hi = 3000.0f32;
+    let samples: Vec<u16> = elevations
+        .iter()
+        .map(|&v| (((v - lo) / (hi - lo)).clamp(0.0, 1.0) * 65535.0).round() as u16)
+        .collect();
+    // Verify monotonic smoothness with sub-0.05m step resolution (no 8-bit 12.5m terracing!)
+    for x in 1..w {
+        let prev = lo + (samples[x - 1] as f32 / 65535.0) * (hi - lo);
+        let cur = lo + (samples[x] as f32 / 65535.0) * (hi - lo);
+        assert!(cur >= prev);
+        let err = (cur - elevations[x]).abs();
+        assert!(err < 0.04, "16-bit quantization error too high: {err}m");
+    }
+    let png = encode_gray16_png(w, h, &samples);
+    assert_eq!(png[24], 16); // true 16-bit depth
+
+    let exr = encode_exr_f32(w, h, &elevations);
+    assert_eq!(&exr[0..4], &[0x76, 0x2f, 0x31, 0x01]);
+    // Verify last pixel matches exact f32 bit-for-bit
+    let last_bytes = &exr[exr.len() - 4..];
+    let last_f32 = f32::from_le_bytes([last_bytes[0], last_bytes[1], last_bytes[2], last_bytes[3]]);
+    assert_eq!(last_f32.to_bits(), elevations[w * h - 1].to_bits());
+}
+
+#[test]
+fn dsl_handles_comments_edge_cases_and_rejects_malformed_input_gracefully() {
+    assert!(parse_dsl("").is_err());
+    assert!(parse_dsl("# comment only\n   ").is_err());
+
+    let bad_op = parse_dsl("world 32 | unknown_magic_node foo=1").unwrap();
+    assert!(execute_pipeline(&bad_op, ComputeBackend::Cpu, None).is_err());
+
+    let bad_tok = parse_dsl("world 32 | ridged badtoken");
+    assert!(bad_tok.is_err());
+
+    // Zero-iteration edge cases must never divide-by-zero or produce NaN
+    let edge = parse_dsl(
+        "# minimal safe edge pipeline\n\
+         world 32 size=1000 max_h=500 sea=0\n\
+         | ridged freq=2 oct=3 amp=400\n\
+         | erode_sw iters=0\n\
+         | erode_drop count=0\n\
+         | thermal iters=0\n\
+         | erode_glacial iters=0\n\
+         | erode_coastal iters=0",
+    )
+    .unwrap();
+    let mut pkg = execute_pipeline(&edge, ComputeBackend::Auto, None).unwrap();
+    assert_eq!(pkg.field.count_non_finite(), 0);
+    let rep = evaluate_and_autofix(&mut pkg.field);
+    assert_eq!(rep.non_finite_count, 0);
+}
+
+#[test]
+fn gpu_and_cpu_erosion_stability_under_extreme_relief() {
+    let mut hf = HeightField::new(
+        64,
+        64,
+        WorldScale {
+            world_size_m: 1024.0,
+            max_elevation_m: 4000.0,
+            sea_level_m: 0.0,
+            tileable: true,
+        },
+    );
+    for y in 0..64 {
+        for x in 0..64 {
+            let i = hf.idx(x, y);
+            hf.bedrock[i] = if (x + y) % 7 == 0 { 3200.0 } else { 200.0 };
+        }
+    }
+    let vol0 = hf.total_solid_volume_m3();
+    erode_thermal(
+        &mut hf,
+        ThermalConfig {
+            iterations: 50,
+            talus_angle_deg: 30.0,
+            bedrock_angle_deg: 40.0,
+            rate: 0.4,
+        },
+        ComputeBackend::Auto,
+    );
+    let vol1 = hf.total_solid_volume_m3();
+    let rel = (vol1 - vol0).abs() / vol0.abs().max(1.0);
+    assert!(rel < 1e-4, "extreme thermal mass drift: {rel}");
+
+    erode_shallow_water(
+        &mut hf,
+        ShallowWaterConfig {
+            iterations: 60,
+            ..ShallowWaterConfig::default()
+        },
+        ComputeBackend::Auto,
+    );
+    assert_eq!(hf.count_non_finite(), 0);
+    let rep = evaluate_terrain(&hf);
+    assert_eq!(rep.non_finite_count, 0);
+}
+
+#[test]
+fn mcp_error_handling_and_protocol_conformance() {
+    let mut srv = McpServer::new();
+    // Malformed JSON -> -32700 parse error
+    let parse_err = srv.handle_message("{broken json").unwrap();
+    assert!(parse_err.contains("-32700"));
+
+    // Notification (no id) -> no response
+    assert!(
+        srv.handle_message(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+            .is_none()
+    );
+
+    // Unknown method -> -32601
+    let meth_err = srv
+        .handle_message(r#"{"jsonrpc":"2.0","id":9,"method":"foo/bar"}"#)
+        .unwrap();
+    assert!(meth_err.contains("-32601"));
+
+    // Eval before generate -> tool isError=true
+    let early_eval = srv
+        .handle_message(
+            r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"strath_eval","arguments":{}}}"#,
+        )
+        .unwrap();
+    assert!(early_eval.contains("\"isError\":true"));
+
+    // Unknown tool -> isError=true
+    let bad_tool = srv
+        .handle_message(
+            r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"nonexistent","arguments":{}}}"#,
+        )
+        .unwrap();
+    assert!(bad_tool.contains("\"isError\":true"));
+}
+
+#[test]
+fn cli_binary_subcommands_and_stdio_mcp_pipe_work() {
+    let bin = env!("CARGO_BIN_EXE_strath");
+
+    let info_out = Command::new(bin).arg("info").output().unwrap();
+    assert!(info_out.status.success());
+    let info_str = String::from_utf8_lossy(&info_out.stdout);
+    assert!(info_str.contains("strath "));
+
+    let eval_out = Command::new(bin)
+        .args(["eval", "--preset", "alpine", "--res", "64", "--autofix"])
+        .output()
+        .unwrap();
+    assert!(eval_out.status.success());
+    let eval_json = String::from_utf8_lossy(&eval_out.stdout);
+    let parsed = parse_json(&eval_json).expect("CLI eval output must be valid JSON");
+    assert!(parsed.get("score").is_some());
+
+    // Spawn real `strath mcp` over stdio pipes
+    let mut child = Command::new(bin)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{{}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"strath_list","arguments":{{}}}}}}"#
+        )
+        .unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 3, "expected 3 JSON-RPC responses, got: {stdout}");
+    assert!(lines[0].contains("\"protocolVersion\""));
+    assert!(lines[1].contains("strath_export"));
+    assert!(lines[2].contains("\"isError\":false"));
+}

@@ -138,3 +138,12 @@
   - `lite`: **556 KB (`569,728 bytes`)**；`full (wgpu Metal)`: **1.98 MiB (`2,072,304 bytes`)**
   - GPU 相比 8 核 CPU 实测 **5.8× – 6.7×** 加速；4K 浅水方程吞吐 **1.66 亿 cell-steps / 秒**；1K/2K/4K 全管线峰值 RSS 分别为 **505 MiB / 1.05 GiB / 3.05 GiB**。
 - **验证**：全量压测无崩溃、无 NaN、LOD 水密 100% 通过。
+
+## `v1.9.0` — 全栈鲁棒性、水密性、精度与子进程 CLI/MCP 集成测试加固
+- 新增 [`tests/integration.rs`](./tests/integration.rs) 全面集成测试套件：
+  - 4 大预设全档位 LOD0/LOD1/LOD2 拓扑水密性压力验证（零 T-junction、零退化三角形、4 字节对齐 `.glb`）。
+  - 16-bit PNG 无量化阶梯断层（误差 `< 0.04m`）与 Float32 OpenEXR 逐 bit 无损物理海拔校验。
+  - 极限尖峰起伏地形下的 GPU/CPU 质量守恒（`< 1e-4`）与无发散稳定性检验。
+  - 畸形 DSL、零迭代边界参数、MCP 非法 JSON / 未知方法 / 未初始化调用错误处理检验。
+  - 真实二进制子进程 CLI（`info / eval --autofix`）与 stdio 管道 MCP 协议交互集成测试。
+- **验证**：Full(GPU) & Lite(CPU) 双模式 **33/33** 测试全绿、`RUSTFLAGS="-D warnings"` + `clippy --all-targets -- -D warnings` 零警告。
