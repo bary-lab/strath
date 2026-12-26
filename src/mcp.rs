@@ -333,8 +333,8 @@ impl McpServer {
                         "{{\"engine\":\"strath {}\",\"device\":\"{} ({})\",\"gpu\":{},",
                         "\"presets\":[\"alpine\",\"canyon\",\"volcanic\",\"highland\"],",
                         "\"dsl_ops\":[\"world\",\"ridged\",\"swiss\",\"fbm\",\"warp\",\"tectonic\",\"strata\",",
-                        "\"volcano\",\"canyon\",\"glacial_valley\",\"island\",\"highland\",\"normalize\",",
-                        "\"erode_sw\",\"erode_drop\",\"thermal\",\"erode_glacial\",\"erode_coastal\",\"hydro\",\"biome\",\"scatter\"]}}"
+                        "\"volcano\",\"canyon\",\"canyon_river\",\"glacial_valley\",\"island\",\"highland\",\"loch\",\"normalize\",",
+                        "\"erode_sw\",\"erode_drop\",\"thermal\",\"erode_glacial\",\"erode_coastal\",\"erode_wind\",\"hydro\",\"biome\",\"scatter\"]}}"
                     ),
                     env!("CARGO_PKG_VERSION"),
                     escape_json_str(&dev.name),
@@ -430,6 +430,11 @@ impl McpServer {
                     .and_then(JsonVal::as_f64)
                     .map(|v| (v as usize).clamp(90, 1440))
                     .unwrap_or(540);
+                let aa = args
+                    .and_then(|a| a.get("aa"))
+                    .and_then(JsonVal::as_f64)
+                    .map(|v| (v as usize).clamp(1, 2))
+                    .unwrap_or(1);
                 let dir = Path::new(out_dir);
                 std::fs::create_dir_all(dir).map_err(|e| format!("mkdir failed: {e}"))?;
 
@@ -437,7 +442,8 @@ impl McpServer {
                 let sat_path = dir.join("satellite.png");
                 let diag_path = dir.join("diagnostic.png");
 
-                let acfg = AerialConfig::for_theme(pkg.theme, rw, rh);
+                let mut acfg = AerialConfig::for_theme(pkg.theme, rw, rh);
+                acfg.aa_samples = aa;
                 let aerial = render_aerial(&pkg.field, &pkg.biomes, acfg);
                 write_rgb8_png(&aerial_path, rw, rh, &aerial).map_err(|e| e.to_string())?;
 
@@ -552,7 +558,7 @@ const TOOLS_SCHEMA_JSON: &str = concat!(
     "{\"name\":\"strath_eval\",\"description\":\"Audit slope distribution, spikes, NaNs, tileable seams, open-world walkability & hydrology connectivity; optionally autofix defects.\",",
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"autofix\":{\"type\":\"boolean\",\"default\":false}}}},",
     "{\"name\":\"strath_render\",\"description\":\"Render cinematic 3D aerial view, satellite orthographic map, and 4-quadrant hydrology/erosion diagnostic PNGs.\",",
-    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out_dir\":{\"type\":\"string\",\"default\":\"out\"},\"width\":{\"type\":\"integer\",\"default\":960},\"height\":{\"type\":\"integer\",\"default\":540}}}},",
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out_dir\":{\"type\":\"string\",\"default\":\"out\"},\"width\":{\"type\":\"integer\",\"default\":960},\"height\":{\"type\":\"integer\",\"default\":540},\"aa\":{\"type\":\"integer\",\"default\":1}}}},",
     "{\"name\":\"strath_export\",\"description\":\"Export 16-bit PNG, RAW .r16, Float32 EXR, normals, 8-channel biome splatmaps, Poisson scatter CSV, river GeoJSON, and watertight RTIN LOD meshes (.glb/.obj/.usda).\",",
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out_dir\":{\"type\":\"string\",\"default\":\"out\"},\"lod_error_m\":{\"type\":\"number\",\"default\":5.0}}}}",
     "]"

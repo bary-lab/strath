@@ -37,6 +37,10 @@ pub struct AerialConfig {
     pub valley_mist: f32,
     /// Exposure multiplier before ACES filmic tone mapping.
     pub exposure: f32,
+    /// Supersampling factor per axis (`1` = fast 1 spp, `2` = rotated-grid 4x SSAA cinema quality).
+    pub aa_samples: usize,
+    /// Enable raymarched terrain/peak/waterfall reflections on lakes, rivers, and oceans.
+    pub water_reflections: bool,
 }
 
 impl AerialConfig {
@@ -57,6 +61,8 @@ impl AerialConfig {
                 haze_density: 0.36,
                 valley_mist: 0.22,
                 exposure: 1.08,
+                aa_samples: 1,
+                water_reflections: true,
             },
             BiomeTheme::Canyon => Self {
                 width,
@@ -73,6 +79,8 @@ impl AerialConfig {
                 haze_density: 0.30,
                 valley_mist: 0.08,
                 exposure: 1.06,
+                aa_samples: 1,
+                water_reflections: true,
             },
             BiomeTheme::Volcanic => Self {
                 width,
@@ -89,6 +97,8 @@ impl AerialConfig {
                 haze_density: 0.26,
                 valley_mist: 0.08,
                 exposure: 1.08,
+                aa_samples: 1,
+                water_reflections: true,
             },
             BiomeTheme::Highland => Self {
                 width,
@@ -105,6 +115,8 @@ impl AerialConfig {
                 haze_density: 0.42,
                 valley_mist: 0.26,
                 exposure: 1.08,
+                aa_samples: 1,
+                water_reflections: true,
             },
         }
     }
@@ -277,6 +289,7 @@ struct RenderScene<'a> {
     biomes: &'a BiomeMap,
     heights: Vec<f32>,
     water_surf: Vec<f32>,
+    wf_mist: Vec<f32>,
     normals: Vec<Vec3>,
     ao: Vec<f32>,
     max_h: f32,
@@ -353,6 +366,38 @@ impl<'a> RenderScene<'a> {
             }
         });
 
+        // Soft volumetric mist halo around active waterfalls (2 separable box-blur passes)
+        let mut wf_mist = vec![0.0f32; n];
+        let has_wf = hf.waterfall.iter().any(|&v| v > 0.2);
+        if has_wf {
+            let mut tmp = vec![0.0f32; n];
+            let r = ((w / 128).clamp(3, 10)) as isize;
+            for y in 0..h {
+                for x in 0..w {
+                    let mut sum = 0.0f32;
+                    let mut cnt = 0.0f32;
+                    for ox in -r..=r {
+                        let nx = (x as isize + ox).clamp(0, (w - 1) as isize) as usize;
+                        sum += hf.waterfall[y * w + nx].min(2.0);
+                        cnt += 1.0;
+                    }
+                    tmp[y * w + x] = sum / cnt;
+                }
+            }
+            for y in 0..h {
+                for x in 0..w {
+                    let mut sum = 0.0f32;
+                    let mut cnt = 0.0f32;
+                    for oy in -r..=r {
+                        let ny = (y as isize + oy).clamp(0, (h - 1) as isize) as usize;
+                        sum += tmp[ny * w + x];
+                        cnt += 1.0;
+                    }
+                    wf_mist[y * w + x] = (sum / cnt * 2.8).clamp(0.0, 1.0);
+                }
+            }
+        }
+
         let area_scale = (n as f32 / (512.0 * 512.0)).max(0.06);
         let river_thresh = (340.0 * area_scale).max(20.0);
         Self {
@@ -360,6 +405,7 @@ impl<'a> RenderScene<'a> {
             biomes,
             heights,
             water_surf,
+            wf_mist,
             normals,
             ao,
             max_h,
@@ -432,8 +478,77 @@ impl<'a> RenderScene<'a> {
         res
     }
 
+    /// Traces a secondary reflection ray off water surfaces to reflect real surrounding
+    /// mountains, red-rock canyon walls, snow peaks, and waterfalls into lakes & rivers!
+    fn trace_water_reflection(&self, origin: Vec3, refl_dir: Vec3, sun: Vec3, theme: BiomeTheme) -> Vec3 {
+        let sky = sky_radiance(
+            Vec3(refl_dir.0, refl_dir.1.abs().max(0.03), refl_dir.2).norm(),
+            sun,
+            theme,
+        );
+        if refl_dir.1 > 0.62 {
+            return sky;
+        }
+        let cell = self.hf.cell_size_m().max(0.5);
+        let world = self.hf.scale.world_size_m;
+        let max_t = world * 0.72;
+        let mut t = cell * 2.5;
+        let mut prev_t = t;
+        let mut steps = 0u32;
+
+        while t < max_t && steps < 48 {
+            let p = origin.add(refl_dir.mul(t));
+            if !self.in_bounds(p.0, p.2) || p.1 > self.max_h + 15.0 {
+                break;
+            }
+            let (hs, _) = self.sample_surface(p.0, p.2);
+            if p.1 <= hs {
+                let mut lo = prev_t;
+                let mut hi = t;
+                for _ in 0..4 {
+                    let mid = 0.5 * (lo + hi);
+                    let mp = origin.add(refl_dir.mul(mid));
+                    let (mhs, _) = self.sample_surface(mp.0, mp.2);
+                    if mp.1 <= mhs {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                    }
+                }
+                let hit = origin.add(refl_dir.mul(hi));
+                let mut col = self.shade_hit_inner(hit, refl_dir, sun, theme, false);
+                let fade = (1.0 - (-hi / (world * 0.55)).exp()).clamp(0.0, 0.72);
+                col = col.lerp(sky, fade);
+                return col;
+            }
+            prev_t = t;
+            let clearance = p.1 - hs;
+            t += (clearance * 0.55).clamp(cell * 1.4, cell * 8.0 + t * 0.045);
+            steps += 1;
+        }
+        sky
+    }
+
     /// Evaluates rich geological PBR shading with continuous bilinear interpolation & analytical micro-normals.
-    fn shade_hit(&self, hit: Vec3, ray_dir: Vec3, sun: Vec3, theme: BiomeTheme) -> Vec3 {
+    fn shade_hit(
+        &self,
+        hit: Vec3,
+        ray_dir: Vec3,
+        sun: Vec3,
+        theme: BiomeTheme,
+        allow_reflections: bool,
+    ) -> Vec3 {
+        self.shade_hit_inner(hit, ray_dir, sun, theme, allow_reflections)
+    }
+
+    fn shade_hit_inner(
+        &self,
+        hit: Vec3,
+        ray_dir: Vec3,
+        sun: Vec3,
+        theme: BiomeTheme,
+        allow_reflections: bool,
+    ) -> Vec3 {
         let world = self.hf.scale.world_size_m;
         let u = (hit.0 / world + 0.5).clamp(0.0, 0.9999);
         let v = (hit.2 / world + 0.5).clamp(0.0, 0.9999);
@@ -460,6 +575,7 @@ impl<'a> RenderScene<'a> {
         let dep = Self::bilerp(&self.hf.deposition, i00, i10, i01, i11, tx, tz);
         let flow = Self::bilerp(&self.hf.flow, i00, i10, i01, i11, tx, tz);
         let wf = Self::bilerp(&self.hf.waterfall, i00, i10, i01, i11, tx, tz);
+        let wf_halo = Self::bilerp(&self.wf_mist, i00, i10, i01, i11, tx, tz);
         let hard = Self::bilerp(&self.hf.hardness, i00, i10, i01, i11, tx, tz);
 
         let mut bw = [0.0f32; 8];
@@ -585,7 +701,12 @@ impl<'a> RenderScene<'a> {
         };
         let cloud_shadow = 1.0 - smoothstep(0.56, 0.80, cloud_n) * cloud_dark;
 
-        let shadow = self.soft_shadow(hit.add(Vec3(0.0, 1.8, 0.0)), sun) * cloud_shadow;
+        let shadow = if allow_reflections {
+            self.soft_shadow(hit.add(Vec3(0.0, 1.8, 0.0)), sun) * cloud_shadow
+        } else {
+            // Fast approximate shadow for secondary reflected mountain bounce
+            (0.25 + 0.75 * smoothstep(-0.05, 0.35, nrm.dot(sun))) * cloud_shadow
+        };
 
         // Golden-hour high-contrast lighting: warm crisp direct sunlight vs cool deep sky fill
         let (sun_col, sky_fill, bounce_col) = match theme {
@@ -611,24 +732,34 @@ impl<'a> RenderScene<'a> {
             ),
         };
 
-        // --- Water shading (Ocean, Turquoise Coral Lagoon, Alpine Tarn, Scottish Loch) ---
+        // --- Water shading (Ocean, Turquoise Coral Lagoon, Alpine Tarn, Scottish Loch, Canyon River) ---
         if water_depth > 0.10 {
             let (r1, rdx1, rdy1) = gradient_noise_2d_deriv(u * 95.0, v * 95.0, 551, 0);
             let (_, rdx2, rdy2) = gradient_noise_2d_deriv(u * 230.0, v * 230.0, 811, 0);
+            let ripple_amp = if theme == BiomeTheme::Highland || theme == BiomeTheme::Alpine {
+                0.011
+            } else {
+                0.016
+            };
             let wn = Vec3(
-                (rdx1 * 0.6 + rdx2 * 0.4) * 0.018,
+                (rdx1 * 0.6 + rdx2 * 0.4) * ripple_amp,
                 1.0,
-                (rdy1 * 0.6 + rdy2 * 0.4) * 0.018,
+                (rdy1 * 0.6 + rdy2 * 0.4) * ripple_amp,
             )
             .norm();
 
             let view = ray_dir.mul(-1.0).norm();
             let ndotv = wn.dot(view).clamp(0.0, 1.0);
-            let fresnel = 0.025 + 0.975 * (1.0 - ndotv).powf(5.0);
+            let fresnel = 0.045 + 0.955 * (1.0 - ndotv).powf(4.4);
 
-            let refl_dir = ray_dir.sub(wn.mul(2.0 * ray_dir.dot(wn))).norm();
-            let refl_sky = sky_radiance(Vec3(refl_dir.0, refl_dir.1.abs().max(0.05), refl_dir.2), sun, theme)
-                .mul(0.50 + 0.50 * shadow);
+            let refl_raw = ray_dir.sub(wn.mul(2.0 * ray_dir.dot(wn))).norm();
+            let refl_dir = Vec3(refl_raw.0, refl_raw.1.abs().max(0.015), refl_raw.2).norm();
+            let refl_env = if allow_reflections {
+                self.trace_water_reflection(hit.add(Vec3(0.0, 1.6, 0.0)), refl_dir, sun, theme)
+            } else {
+                sky_radiance(refl_dir, sun, theme)
+            }
+            .mul(0.58 + 0.42 * shadow);
 
             // Beer-Lambert spectral depth attenuation: crystal turquoise shallow reefs -> deep sapphire ocean
             let (shallow_col, mid_col, deep_col, absorb_scale) = match theme {
@@ -673,9 +804,13 @@ impl<'a> RenderScene<'a> {
             let half_v = sun.add(view).norm();
             let spec = wn.dot(half_v).max(0.0).powf(240.0) * shadow * 3.2;
 
-            let mut col = water_body.lerp(refl_sky, fresnel * 0.82);
+            let mut col = water_body.lerp(refl_env, fresnel * 0.88);
             col = col.add(sun_col.mul(spec));
             col = col.lerp(Vec3(0.90, 0.94, 0.96).mul(0.55 + 0.55 * shadow), shore_foam);
+            if wf_halo > 0.04 {
+                let mist_glow = Vec3(0.86, 0.92, 0.98).mul(0.55 + 0.65 * shadow);
+                col = col.lerp(mist_glow, (wf_halo * 0.42).clamp(0.0, 0.48));
+            }
             return col;
         }
 
@@ -743,11 +878,15 @@ impl<'a> RenderScene<'a> {
             lit = lit.lerp(river_lit, river_t);
         }
 
-        // Silky translucent cascading waterfall streaks (only on genuine high-flow escarpment waterfalls!)
+        // Silky translucent cascading waterfall streaks + sunlit volumetric spray mist halo!
         if wf > 0.25 {
             let streak = smoothstep(0.25, 1.4, wf) * (0.55 + 0.45 * (m2 * 0.5 + 0.5));
             let foam_col = Vec3(0.84, 0.91, 0.97).mul(0.45 + 0.72 * shadow);
-            lit = lit.lerp(foam_col, (streak * 0.82).clamp(0.0, 0.85));
+            lit = lit.lerp(foam_col, (streak * 0.84).clamp(0.0, 0.86));
+        }
+        if wf_halo > 0.04 {
+            let mist_col = Vec3(0.84, 0.90, 0.96).mul(0.48 + 0.68 * shadow);
+            lit = lit.lerp(mist_col, (wf_halo * 0.36).clamp(0.0, 0.42));
         }
 
         lit
@@ -792,133 +931,141 @@ pub fn render_aerial(hf: &HeightField, biomes: &BiomeMap, cfg: AerialConfig) -> 
 
     let mut rgb = vec![0u8; cfg.width * cfg.height * 3];
     let scene_ref = &scene;
+    let aa = cfg.aa_samples.clamp(1, 2);
+    // Rotated-grid subpixel offsets (RGSS 4x when aa==2, centered single ray when aa==1)
+    let sub_offsets: &[(f32, f32)] = if aa == 2 {
+        &[(0.125, 0.375), (0.625, 0.125), (0.375, 0.875), (0.875, 0.625)]
+    } else {
+        &[(0.5, 0.5)]
+    };
+    let inv_spp = 1.0 / sub_offsets.len() as f32;
 
     par_for_each_row_mut(&mut rgb, cfg.width * 3, |py, row| {
-        let ndc_y = 1.0 - 2.0 * ((py as f32 + 0.5) / cfg.height as f32);
         for px in 0..cfg.width {
-            let ndc_x = 2.0 * ((px as f32 + 0.5) / cfg.width as f32) - 1.0;
-            let ray_dir = forward
-                .add(right.mul(ndc_x * aspect * tan_half_fov))
-                .add(up.mul(ndc_y * tan_half_fov))
-                .norm();
+            let mut accum = Vec3(0.0, 0.0, 0.0);
+            for &(ox, oy) in sub_offsets {
+                let ndc_y = 1.0 - 2.0 * ((py as f32 + oy) / cfg.height as f32);
+                let ndc_x = 2.0 * ((px as f32 + ox) / cfg.width as f32) - 1.0;
+                let ray_dir = forward
+                    .add(right.mul(ndc_x * aspect * tan_half_fov))
+                    .add(up.mul(ndc_y * tan_half_fov))
+                    .norm();
 
-            let mut t_min = 0.0f32;
-            let mut t_max = max_t;
-            let mut hit_box = true;
+                let mut t_min = 0.0f32;
+                let mut t_max = max_t;
+                let mut hit_box = true;
 
-            for (o, d, bmin, bmax) in [
-                (cam_pos.0, ray_dir.0, -half_w, half_w),
-                (cam_pos.2, ray_dir.2, -half_w, half_w),
-                (cam_pos.1, ray_dir.1, scene_ref.min_h - 50.0, scene_ref.max_h + 25.0),
-            ] {
-                if d.abs() < 1e-7 {
-                    if o < bmin || o > bmax {
-                        hit_box = false;
-                        break;
-                    }
-                } else {
-                    let inv = 1.0 / d;
-                    let mut t0 = (bmin - o) * inv;
-                    let mut t1 = (bmax - o) * inv;
-                    if t0 > t1 {
-                        std::mem::swap(&mut t0, &mut t1);
-                    }
-                    t_min = t_min.max(t0);
-                    t_max = t_max.min(t1);
-                    if t_min > t_max {
-                        hit_box = false;
-                        break;
-                    }
-                }
-            }
-
-            let mut radiance = sky_radiance(ray_dir, sun, theme);
-
-            // For oceanic volcanic worlds, extend infinite ocean plane smoothly to horizon beyond map AABB
-            let mut hit_ocean_bg = false;
-            if theme == BiomeTheme::Volcanic && ray_dir.1 < -1e-4 {
-                let t_sea = (sea - cam_pos.1) / ray_dir.1;
-                if t_sea > 0.0 && (!hit_box || t_sea < t_max * 10.0) {
-                    hit_ocean_bg = true;
-                }
-            }
-
-            let mut hit_t = -1.0f32;
-            if hit_box {
-                let mut t = t_min.max(cell * 0.5);
-                let mut prev_t = t;
-
-                while t <= t_max {
-                    let p = cam_pos.add(ray_dir.mul(t));
-                    let (hs, hw) = scene_ref.sample_surface(p.0, p.2);
-                    let surf = hs.max(hw);
-                    if p.1 <= surf {
-                        let mut lo = prev_t;
-                        let mut hi = t;
-                        for _ in 0..7 {
-                            let mid = 0.5 * (lo + hi);
-                            let mp = cam_pos.add(ray_dir.mul(mid));
-                            let (mhs, mhw) = scene_ref.sample_surface(mp.0, mp.2);
-                            if mp.1 <= mhs.max(mhw) {
-                                hi = mid;
-                            } else {
-                                lo = mid;
-                            }
+                for (o, d, bmin, bmax) in [
+                    (cam_pos.0, ray_dir.0, -half_w, half_w),
+                    (cam_pos.2, ray_dir.2, -half_w, half_w),
+                    (cam_pos.1, ray_dir.1, scene_ref.min_h - 50.0, scene_ref.max_h + 25.0),
+                ] {
+                    if d.abs() < 1e-7 {
+                        if o < bmin || o > bmax {
+                            hit_box = false;
+                            break;
                         }
-                        hit_t = hi;
-                        break;
+                    } else {
+                        let inv = 1.0 / d;
+                        let mut t0 = (bmin - o) * inv;
+                        let mut t1 = (bmax - o) * inv;
+                        if t0 > t1 {
+                            std::mem::swap(&mut t0, &mut t1);
+                        }
+                        t_min = t_min.max(t0);
+                        t_max = t_max.min(t1);
+                        if t_min > t_max {
+                            hit_box = false;
+                            break;
+                        }
                     }
-                    prev_t = t;
-                    let clearance = p.1 - surf;
-                    let step = (clearance * 0.34).clamp(cell * 0.42, cell * 3.0 + t * 0.010);
-                    t += step;
                 }
+
+                let mut radiance = sky_radiance(ray_dir, sun, theme);
+                let mut hit_ocean_bg = false;
+                if theme == BiomeTheme::Volcanic && ray_dir.1 < -1e-4 {
+                    let t_sea = (sea - cam_pos.1) / ray_dir.1;
+                    if t_sea > 0.0 && (!hit_box || t_sea < t_max * 10.0) {
+                        hit_ocean_bg = true;
+                    }
+                }
+
+                let mut hit_t = -1.0f32;
+                if hit_box {
+                    let mut t = t_min.max(cell * 0.5);
+                    let mut prev_t = t;
+
+                    while t <= t_max {
+                        let p = cam_pos.add(ray_dir.mul(t));
+                        let (hs, hw) = scene_ref.sample_surface(p.0, p.2);
+                        let surf = hs.max(hw);
+                        if p.1 <= surf {
+                            let mut lo = prev_t;
+                            let mut hi = t;
+                            for _ in 0..7 {
+                                let mid = 0.5 * (lo + hi);
+                                let mp = cam_pos.add(ray_dir.mul(mid));
+                                let (mhs, mhw) = scene_ref.sample_surface(mp.0, mp.2);
+                                if mp.1 <= mhs.max(mhw) {
+                                    hi = mid;
+                                } else {
+                                    lo = mid;
+                                }
+                            }
+                            hit_t = hi;
+                            break;
+                        }
+                        prev_t = t;
+                        let clearance = p.1 - surf;
+                        let step = (clearance * 0.34).clamp(cell * 0.42, cell * 3.0 + t * 0.010);
+                        t += step;
+                    }
+                }
+
+                if hit_t > 0.0 {
+                    let hit_p = cam_pos.add(ray_dir.mul(hit_t));
+                    let mut col = scene_ref.shade_hit(hit_p, ray_dir, sun, theme, cfg.water_reflections);
+
+                    let dist_norm = (hit_t / world).max(0.0);
+                    let aerial = (1.0 - (-dist_norm * 0.34 * cfg.haze_density).exp()).clamp(0.0, 0.58);
+                    let alt_norm = ((hit_p.1 - sea) / relief).clamp(0.0, 1.0);
+                    let valley_fog = (1.0 - smoothstep(0.02, 0.38, alt_norm))
+                        * (1.0 - (-dist_norm * 0.95 * cfg.valley_mist).exp())
+                        * cfg.valley_mist
+                        * 0.36;
+
+                    let haze_col = match theme {
+                        BiomeTheme::Canyon => Vec3(0.56, 0.46, 0.39),
+                        BiomeTheme::Highland => Vec3(0.32, 0.40, 0.50),
+                        BiomeTheme::Volcanic => Vec3(0.28, 0.50, 0.68),
+                        BiomeTheme::Alpine => Vec3(0.28, 0.42, 0.64),
+                    };
+                    let mist_col = haze_col.lerp(Vec3(0.68, 0.74, 0.82), 0.38);
+                    col = col.lerp(mist_col, valley_fog.clamp(0.0, 0.38));
+                    col = col.lerp(haze_col, aerial);
+                    radiance = col;
+                } else if hit_ocean_bg {
+                    let t_sea = ((sea - cam_pos.1) / ray_dir.1).min(world * 12.0);
+                    let dist_norm = (t_sea / world).max(0.0);
+                    let view = ray_dir.mul(-1.0).norm();
+                    let fresnel = 0.045 + 0.955 * (1.0 - view.1.clamp(0.0, 1.0)).powf(4.4);
+                    let refl_sky = sky_radiance(Vec3(ray_dir.0, (-ray_dir.1).max(0.05), ray_dir.2).norm(), sun, theme);
+                    let deep_sea = Vec3(0.008, 0.048, 0.17).mul(0.32 + 0.95 * sun.1.max(0.25));
+                    let half_v = sun.add(view).norm();
+                    let spec = half_v.1.max(0.0).powf(240.0) * 2.2;
+                    let ocean_col = deep_sea
+                        .lerp(refl_sky, fresnel * 0.88)
+                        .add(Vec3(2.10, 1.92, 1.56).mul(spec));
+                    let aerial = (1.0 - (-dist_norm * 0.34 * cfg.haze_density).exp()).clamp(0.0, 0.94);
+                    let haze_col = Vec3(0.28, 0.50, 0.68);
+                    let hor_blend = smoothstep(2.2, 8.0, dist_norm);
+                    let far_col = haze_col.lerp(sky_radiance(Vec3(ray_dir.0, 0.03, ray_dir.2).norm(), sun, theme), hor_blend);
+                    radiance = ocean_col.lerp(far_col, aerial);
+                }
+                accum = accum.add(radiance);
             }
 
-            if hit_t > 0.0 {
-                let hit_p = cam_pos.add(ray_dir.mul(hit_t));
-                let mut col = scene_ref.shade_hit(hit_p, ray_dir, sun, theme);
-
-                // Restrained, crystal-clear atmospheric aerial perspective + delicate valley mist
-                let dist_norm = (hit_t / world).max(0.0);
-                let aerial = (1.0 - (-dist_norm * 0.34 * cfg.haze_density).exp()).clamp(0.0, 0.58);
-                let alt_norm = ((hit_p.1 - sea) / relief).clamp(0.0, 1.0);
-                let valley_fog = (1.0 - smoothstep(0.02, 0.38, alt_norm))
-                    * (1.0 - (-dist_norm * 0.95 * cfg.valley_mist).exp())
-                    * cfg.valley_mist
-                    * 0.36;
-
-                let haze_col = match theme {
-                    BiomeTheme::Canyon => Vec3(0.56, 0.46, 0.39),
-                    BiomeTheme::Highland => Vec3(0.32, 0.40, 0.50),
-                    BiomeTheme::Volcanic => Vec3(0.28, 0.50, 0.68),
-                    BiomeTheme::Alpine => Vec3(0.28, 0.42, 0.64),
-                };
-                let mist_col = haze_col.lerp(Vec3(0.68, 0.74, 0.82), 0.38);
-                col = col.lerp(mist_col, valley_fog.clamp(0.0, 0.38));
-                col = col.lerp(haze_col, aerial);
-                radiance = col;
-            } else if hit_ocean_bg {
-                // Seamless infinite deep cobalt ocean matching internal deep-water Beer-Lambert + Fresnel + haze identically!
-                let t_sea = ((sea - cam_pos.1) / ray_dir.1).min(world * 12.0);
-                let dist_norm = (t_sea / world).max(0.0);
-                let view = ray_dir.mul(-1.0).norm();
-                let fresnel = 0.025 + 0.975 * (1.0 - view.1.clamp(0.0, 1.0)).powf(5.0);
-                let refl_sky = sky_radiance(Vec3(ray_dir.0, (-ray_dir.1).max(0.05), ray_dir.2).norm(), sun, theme);
-                let deep_sea = Vec3(0.008, 0.048, 0.17).mul(0.32 + 0.95 * sun.1.max(0.25));
-                let half_v = sun.add(view).norm();
-                let spec = half_v.1.max(0.0).powf(240.0) * 2.2;
-                let ocean_col = deep_sea
-                    .lerp(refl_sky, fresnel * 0.82)
-                    .add(Vec3(2.10, 1.92, 1.56).mul(spec));
-                let aerial = (1.0 - (-dist_norm * 0.34 * cfg.haze_density).exp()).clamp(0.0, 0.94);
-                let haze_col = Vec3(0.28, 0.50, 0.68);
-                let hor_blend = smoothstep(2.2, 8.0, dist_norm);
-                let far_col = haze_col.lerp(sky_radiance(Vec3(ray_dir.0, 0.03, ray_dir.2).norm(), sun, theme), hor_blend);
-                radiance = ocean_col.lerp(far_col, aerial);
-            }
-
-            let pix = aces_to_srgb(radiance, cfg.exposure);
+            let pix = aces_to_srgb(accum.mul(inv_spp), cfg.exposure);
             row[px * 3] = pix[0];
             row[px * 3 + 1] = pix[1];
             row[px * 3 + 2] = pix[2];
@@ -954,7 +1101,7 @@ pub fn render_satellite(
             let wx = (u - 0.5) * world;
             let (hs, hw) = scene_ref.sample_surface(wx, wz);
             let hit = Vec3(wx, hs.max(hw), wz);
-            let lit = scene_ref.shade_hit(hit, ray_down, sun, theme);
+            let lit = scene_ref.shade_hit(hit, ray_down, sun, theme, false);
             let pix = aces_to_srgb(lit, 1.06);
             row[px * 3] = pix[0];
             row[px * 3 + 1] = pix[1];
@@ -1109,5 +1256,44 @@ mod tests {
 
         let diag = render_diagnostic(&hf, 128, 128);
         assert_eq!(diag.len(), 128 * 128 * 3);
+    }
+
+    #[test]
+    fn water_reflection_waterfall_mist_and_rgss_ssaa_render_cleanly() {
+        let mut hf = HeightField::new(64, 64, WorldScale::default());
+        apply_ridged(&mut hf, FractalParams::default(), 2.2, 1600.0, BlendMode::Replace);
+        // Carve a reflective lake basin and add a waterfall streak to exercise mist + reflection raymarch
+        for y in 20..44 {
+            for x in 20..44 {
+                let i = hf.idx(x, y);
+                hf.bedrock[i] = 200.0;
+                hf.lake[i] = 45.0;
+            }
+        }
+        for y in 16..22 {
+            let i = hf.idx(32, y);
+            hf.waterfall[i] = 2.0;
+        }
+        let bm = compute_biomes(&hf, BiomeConfig::for_theme(BiomeTheme::Highland));
+        let mut cfg_1x = AerialConfig::for_theme(BiomeTheme::Highland, 120, 68);
+        cfg_1x.aa_samples = 1;
+        cfg_1x.water_reflections = true;
+        let img_1x = render_aerial(&hf, &bm, cfg_1x);
+
+        let mut cfg_4x = cfg_1x;
+        cfg_4x.aa_samples = 2;
+        let img_4x = render_aerial(&hf, &bm, cfg_4x);
+        assert_eq!(img_1x.len(), img_4x.len());
+
+        let mean_diff: f32 = img_1x
+            .iter()
+            .zip(img_4x.iter())
+            .map(|(&a, &b)| (a as f32 - b as f32).abs())
+            .sum::<f32>()
+            / img_1x.len() as f32;
+        assert!(
+            mean_diff > 0.05 && mean_diff < 25.0,
+            "RGSS 4x should smoothly anti-alias without diverging: mean_diff={mean_diff}"
+        );
     }
 }

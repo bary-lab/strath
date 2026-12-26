@@ -174,3 +174,11 @@
 - 新增 [`src/tectonics.rs`](./src/tectonics.rs) `apply_canyon_river_ribbon`（DSL 算子 `canyon_river`），在大峡谷马蹄湾底部生成连贯、宽阔、单调下坡的翡翠科罗拉多大河，并在 [`src/render.rs`](./src/render.rs) 统一纳入物理水体 Beer-Lambert 折射与镜面反射水面。
 - 将风成侵蚀 `erode_wind` 融入 `alpine` 与 `canyon` 旗舰预设。
 - **验证**：35/35 单元测试与集成测试全绿、`clippy --all-targets -- -D warnings` 零警告。
+
+## `v2.4.0` — 物理水面真实地形/瀑布倒影、瀑布水雾光晕与旋转网格 4× RGSS SSAA
+- 升级 [`src/render.rs`](./src/render.rs)：
+  - **真实水面平面反射光线追踪 (`trace_water_reflection`)**：从任意湖泊/大河/礁湖水面命中点沿微波动反射向量发射最多 48 步 + 4 次二分求精的反射射线，将雪峰、红岩悬崖、针叶林与飞瀑真实倒映在镜面水体中，并与天空反射、Beer-Lambert 折射与 Schlick Fresnel 物理融合。
+  - **瀑布体积水雾光晕 (`wf_mist`)**：2-pass 可分离盒式模糊在瀑布跌落区与水潭表面生成柔和的阳光水雾散射光晕。
+  - **旋转网格 4× 超采样抗锯齿（RGSS 4× SSAA）**：支持 `--aa 2` 与 MCP `strath_render(aa=2)` 消除远山锋利雪脊与水面高光锯齿。
+- 同步在 [`src/main.rs`](./src/main.rs) 与 [`src/mcp.rs`](./src/mcp.rs) 开放 `--aa` 参数并更新完整 DSL 算子清单。
+- **验证**：36/36 单元测试与集成测试全绿、`clippy --all-targets -- -D warnings` 零警告。

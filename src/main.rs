@@ -26,7 +26,7 @@ fn print_usage() {
             "  strath info\n",
             "  strath presets [--show <alpine|canyon|volcanic|highland>]\n",
             "  strath build [--preset <name> | --dsl <file>] [--res <N>] [--seed <S>] [--cpu]\n",
-            "               [--autofix] [--out <dir>] [--render] [--render-size <WxH>] [--export-all] [--lod-error <m>]\n",
+            "               [--autofix] [--out <dir>] [--render] [--render-size <WxH>] [--aa <1|2>] [--export-all] [--lod-error <m>]\n",
             "  strath eval  [--preset <name> | --dsl <file>] [--res <N>] [--seed <S>] [--cpu] [--autofix]\n",
             "  strath bench [--sizes 1024,2048,4096] [--iters 200] [--droplets 250000] [--cpu-compare]\n",
             "  strath mcp\n"
@@ -104,6 +104,10 @@ fn cmd_build(args: &[String]) {
     let lod_err = flag_val(args, "--lod-error")
         .and_then(|s| s.parse::<f32>().ok())
         .unwrap_or(4.5);
+    let aa_samples = flag_val(args, "--aa")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(1, 2);
 
     let (rw, rh) = flag_val(args, "--render-size")
         .and_then(|s| s.split_once('x'))
@@ -191,7 +195,8 @@ fn cmd_build(args: &[String]) {
     let mut render_summary = String::new();
     if do_render {
         let t_ren = Instant::now();
-        let acfg = AerialConfig::for_theme(pkg.theme, rw, rh);
+        let mut acfg = AerialConfig::for_theme(pkg.theme, rw, rh);
+        acfg.aa_samples = aa_samples;
         let aerial = render_aerial(&pkg.field, &pkg.biomes, acfg);
         write_rgb8_png(&dir.join("aerial.png"), rw, rh, &aerial).expect("write aerial.png");
 
