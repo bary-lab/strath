@@ -4,3 +4,4 @@ pub mod field;
 pub mod io;
 pub mod noise;
 pub mod parallel;
+pub mod tectonics;

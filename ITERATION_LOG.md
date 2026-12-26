@@ -13,3 +13,16 @@
 - 实现纯 Rust 零重依赖 16-bit 灰度 / 8-bit RGB & RGBA PNG 编码器 [`src/io/png.rs`](./src/io/png.rs)。
 - **验证**：6/6 单元测试通过（含解析导数精度、16-bit 无损回环、双层岩性侵蚀、无缝边界）、`clippy -D warnings` 零警告。
 - **二进制实测**：`release-lite` (`--no-default-features`) = **329 KB (`336,384 bytes`)**（远低于 `<= 1.2 MB` 硬门槛）。
+
+## `v0.2.0` — 全套地质构造与地貌基底节点引擎
+- 新增 [`src/tectonics.rs`](./src/tectonics.rs)，实现 9 大非塑料感地质构造节点：
+  - `apply_ridged`（Musgrave 锐利阿尔卑斯刃脊）
+  - `apply_swiss`（解析导数斜率抑制 Swiss Turbulence）
+  - `apply_fbm`（多阶旋转 FBM）
+  - `apply_domain_warp`（双场域向量褶皱扭曲）
+  - `apply_tectonic_voronoi`（Voronoi 板块碰撞造山带 + 推覆断层崖）
+  - `apply_strata_terrace`（非均匀倾斜褶皱沉积岩层 + 同步生成软硬交替 `hardness` 岩性场）
+  - `apply_volcano_caldera`（双曲复式火山锥 + 塌陷破火山口 + 放射状岩浆脊与泻湖缺口）
+  - `apply_canyon_meander`（马蹄湾蜿蜒深切主峡谷 + 树枝状支峡谷）
+  - `apply_glacial_valley`、`apply_island_archipelago`、`apply_highland_escarpment`
+- **验证**：8/8 单元测试通过、`RUSTFLAGS="-D warnings"` + `clippy -D warnings` 零警告。
