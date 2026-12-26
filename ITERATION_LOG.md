@@ -155,3 +155,9 @@
   - Full(GPU) & Lite(CPU) 双模式 `cargo clippy --all-targets -- -D warnings`：零警告。
   - 双档 `release-lite` 单文件体量核验：`lite` **556 KB** (`<= 1.2 MB`)、`full (wgpu Metal)` **1.98 MiB** (`<= 4.0 MB`)。
   - 严守红线：所有产物与全部 20 个版本提交/标签严格保留在本地，无任何远程仓库配置。
+
+## `v2.1.0` — 显存驻留零往返融合 `GpuSession`（消除多阶段 CPU↔GPU 拷贝瓶颈）
+- 新增 [`src/gpu.rs`](./src/gpu.rs) `erode_fused_sequence` / `try_erode_fused_gpu`：
+  - 将连续的 `ShallowWater`、`Droplets`、`Thermal` 阶段合并至单次显存驻留会话中（单次上传 + 共享复用的 `flux_card / flux_diag` 显存缓冲 + 零中间回读 + 单次读回），大幅降低 2K/4K 峰值显存与 CPU↔GPU 传输开销。
+- 升级 [`src/dsl.rs`](./src/dsl.rs)：DSL 管线执行器自动识别并融合连续 GPU 侵蚀算子（`lite` 档与 `--cpu` 模式透明回退顺序 CPU 执行）。
+- **验证**：Full(GPU) & Lite(CPU) 双模式 34/34 测试全绿、`clippy --all-targets -- -D warnings` 零警告。

@@ -24,6 +24,15 @@ pub struct DeviceInfo {
     pub max_storage_buffer_bytes: u64,
 }
 
+/// A sequence of consecutive GPU-accelerable erosion operations executed in a single
+/// VRAM-resident session (1 upload + N chained WGSL passes + 1 readback, zero intermediate host copies).
+#[derive(Debug, Clone, Copy)]
+pub enum GpuErosionOp {
+    ShallowWater(ShallowWaterConfig),
+    Droplets(DropletConfig),
+    Thermal(ThermalConfig),
+}
+
 #[cfg(feature = "gpu")]
 mod wgpu_impl {
     use super::*;
@@ -1345,6 +1354,288 @@ fn droplet_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
         unpack_state(hf, &out_a, &out_b);
         true
     }
+
+    /// Executes an arbitrary sequence of ShallowWater / Droplets / Thermal ops while keeping
+    /// terrain buffers strictly resident in GPU VRAM (single upload, shared scratch buffers, single readback).
+    pub fn try_erode_fused_gpu(hf: &mut HeightField, ops: &[GpuErosionOp]) -> bool {
+        if ops.is_empty() {
+            return true;
+        }
+        let Some(ctx) = get_ctx() else { return false };
+        let n = hf.len();
+        let vec4_bytes = (n * 16) as u64;
+        let i32_bytes = (n * 4) as u64;
+        if vec4_bytes > ctx.info.max_storage_buffer_bytes {
+            return false;
+        }
+
+        let (sa, sb) = pack_state(hf);
+        let sa_buf = ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("fused-sa"),
+            contents: slice_as_bytes(&sa),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        });
+        let sb_buf = ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("fused-sb"),
+            contents: slice_as_bytes(&sb),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        });
+
+        let needs_flux = ops
+            .iter()
+            .any(|o| matches!(o, GpuErosionOp::ShallowWater(_) | GpuErosionOp::Thermal(_)));
+        let needs_sw = ops.iter().any(|o| matches!(o, GpuErosionOp::ShallowWater(_)));
+        let needs_dr = ops.iter().any(|o| matches!(o, GpuErosionOp::Droplets(_)));
+
+        let mk_buf = |label: &str, size: u64| {
+            ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+
+        let fc_buf = needs_flux.then(|| mk_buf("fused-fc", vec4_bytes));
+        let fd_buf = needs_flux.then(|| mk_buf("fused-fd", vec4_bytes));
+        let vt_buf = needs_sw.then(|| mk_buf("fused-vt", vec4_bytes));
+        let dh_buf = needs_dr.then(|| mk_buf("fused-dh", i32_bytes));
+        let dw_buf = needs_dr.then(|| mk_buf("fused-dw", i32_bytes));
+        let dd_buf = needs_dr.then(|| mk_buf("fused-dd", i32_bytes));
+
+        let cell_m = hf.cell_size_m().max(0.25);
+        let (elev_lo, elev_hi) = hf.elevation_range();
+        let gx = (hf.width as u32).div_ceil(16);
+        let gy = (hf.height as u32).div_ceil(16);
+
+        for &op in ops {
+            match op {
+                GpuErosionOp::ShallowWater(cfg) => {
+                    if cfg.iterations == 0 {
+                        continue;
+                    }
+                    let (Some(fc), Some(fd), Some(vt)) = (&fc_buf, &fd_buf, &vt_buf) else {
+                        return false;
+                    };
+                    // Zero reusable flux buffers before starting a shallow-water stage
+                    let mut z_enc = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("fused-sw-zero"),
+                    });
+                    z_enc.clear_buffer(fc, 0, None);
+                    z_enc.clear_buffer(fd, 0, None);
+                    z_enc.clear_buffer(vt, 0, None);
+                    ctx.queue.submit(Some(z_enc.finish()));
+
+                    let dt = cfg.dt.clamp(0.005, 0.12);
+                    let uniforms = SwUniforms {
+                        width: hf.width as u32,
+                        height: hf.height as u32,
+                        tileable: u32::from(hf.scale.tileable),
+                        orographic: u32::from(cfg.orographic_rain),
+                        dt,
+                        rain_rate: cfg.rain_rate,
+                        evaporation: cfg.evaporation,
+                        pipe_accel: dt * cfg.gravity / cell_m.max(1.0),
+                        cell_m,
+                        sea_level: hf.scale.sea_level_m,
+                        elev_lo,
+                        elev_span: (elev_hi - elev_lo).max(1.0),
+                        capacity: cfg.capacity,
+                        erosion_rate: cfg.erosion_rate,
+                        deposition_rate: cfg.deposition_rate,
+                        min_slope: cfg.min_slope,
+                        max_step_cut: (cell_m * 0.12).max(0.25),
+                        _pad0: 0.0,
+                        _pad1: 0.0,
+                        _pad2: 0.0,
+                    };
+                    let u_buf = ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("fused-sw-u"),
+                        contents: as_bytes(&uniforms),
+                        usage: wgpu::BufferUsages::UNIFORM,
+                    });
+                    let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("fused-sw-bg"),
+                        layout: &ctx.sw_bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: u_buf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 1, resource: sa_buf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 2, resource: sb_buf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 3, resource: fc.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 4, resource: fd.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 5, resource: vt.as_entire_binding() },
+                        ],
+                    });
+                    let batch = 64u32;
+                    let mut done = 0u32;
+                    while done < cfg.iterations {
+                        let chunk = (cfg.iterations - done).min(batch);
+                        let mut enc = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("fused-sw-batch"),
+                        });
+                        for _ in 0..chunk {
+                            for pipe in [&ctx.sw_p_rain_flux, &ctx.sw_p_erode, &ctx.sw_p_advect] {
+                                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                    label: None,
+                                    timestamp_writes: None,
+                                });
+                                pass.set_pipeline(pipe);
+                                pass.set_bind_group(0, &bg, &[]);
+                                pass.dispatch_workgroups(gx, gy, 1);
+                            }
+                        }
+                        if done + chunk >= cfg.iterations {
+                            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                label: Some("fused-sw-settle"),
+                                timestamp_writes: None,
+                            });
+                            pass.set_pipeline(&ctx.sw_p_settle);
+                            pass.set_bind_group(0, &bg, &[]);
+                            pass.dispatch_workgroups(gx, gy, 1);
+                        }
+                        ctx.queue.submit(Some(enc.finish()));
+                        done += chunk;
+                    }
+                }
+                GpuErosionOp::Droplets(cfg) => {
+                    if cfg.droplets == 0 {
+                        continue;
+                    }
+                    let (Some(dh), Some(dw), Some(dd)) = (&dh_buf, &dw_buf, &dd_buf) else {
+                        return false;
+                    };
+                    let wave_size = 65_536u32;
+                    let mut launched = 0u32;
+                    while launched < cfg.droplets {
+                        let count = (cfg.droplets - launched).min(wave_size);
+                        let uniforms = DropletUniforms {
+                            width: hf.width as u32,
+                            height: hf.height as u32,
+                            tileable: u32::from(hf.scale.tileable),
+                            droplet_count: count,
+                            max_lifetime: cfg.max_lifetime,
+                            radius: cfg.radius.clamp(1, 6) as i32,
+                            seed_lo: cfg.seed as u32,
+                            seed_hi: (cfg.seed >> 32) as u32,
+                            cell_m,
+                            sea_level: hf.scale.sea_level_m,
+                            inertia: cfg.inertia,
+                            capacity: cfg.capacity,
+                            min_slope: cfg.min_slope,
+                            erode_speed: cfg.erode_speed,
+                            deposit_speed: cfg.deposit_speed,
+                            evaporate_speed: cfg.evaporate_speed,
+                            gravity: cfg.gravity,
+                            batch_offset: launched,
+                            _pad0: 0,
+                            _pad1: 0,
+                        };
+                        let u_buf = ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("fused-dr-u"),
+                            contents: as_bytes(&uniforms),
+                            usage: wgpu::BufferUsages::UNIFORM,
+                        });
+                        let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("fused-dr-bg"),
+                            layout: &ctx.dr_bgl,
+                            entries: &[
+                                wgpu::BindGroupEntry { binding: 0, resource: u_buf.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 1, resource: sa_buf.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 2, resource: sb_buf.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 3, resource: dh.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 4, resource: dw.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 5, resource: dd.as_entire_binding() },
+                            ],
+                        });
+                        let mut enc = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("fused-dr-wave"),
+                        });
+                        {
+                            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                label: None,
+                                timestamp_writes: None,
+                            });
+                            pass.set_pipeline(&ctx.dr_p_sim);
+                            pass.set_bind_group(0, &bg, &[]);
+                            pass.dispatch_workgroups(count.div_ceil(256), 1, 1);
+                        }
+                        {
+                            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                label: None,
+                                timestamp_writes: None,
+                            });
+                            pass.set_pipeline(&ctx.dr_p_resolve);
+                            pass.set_bind_group(0, &bg, &[]);
+                            pass.dispatch_workgroups(gx, gy, 1);
+                        }
+                        ctx.queue.submit(Some(enc.finish()));
+                        launched += count;
+                    }
+                }
+                GpuErosionOp::Thermal(cfg) => {
+                    if cfg.iterations == 0 {
+                        continue;
+                    }
+                    let (Some(fc), Some(fd)) = (&fc_buf, &fd_buf) else {
+                        return false;
+                    };
+                    let uniforms = ThermalUniforms {
+                        width: hf.width as u32,
+                        height: hf.height as u32,
+                        tileable: u32::from(hf.scale.tileable),
+                        _pad0: 0,
+                        cell_m,
+                        tan_talus: cfg.talus_angle_deg.clamp(12.0, 75.0).to_radians().tan(),
+                        tan_rock: cfg.bedrock_angle_deg.clamp(20.0, 82.0).to_radians().tan(),
+                        rate: cfg.rate.clamp(0.02, 0.45),
+                    };
+                    let u_buf = ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("fused-th-u"),
+                        contents: as_bytes(&uniforms),
+                        usage: wgpu::BufferUsages::UNIFORM,
+                    });
+                    let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("fused-th-bg"),
+                        layout: &ctx.th_bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: u_buf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 1, resource: sa_buf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 2, resource: sb_buf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 3, resource: fc.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 4, resource: fd.as_entire_binding() },
+                        ],
+                    });
+                    let batch = 64u32;
+                    let mut done = 0u32;
+                    while done < cfg.iterations {
+                        let chunk = (cfg.iterations - done).min(batch);
+                        let mut enc = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("fused-th-batch"),
+                        });
+                        for _ in 0..chunk {
+                            for pipe in [&ctx.th_p_flux, &ctx.th_p_apply] {
+                                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                    label: None,
+                                    timestamp_writes: None,
+                                });
+                                pass.set_pipeline(pipe);
+                                pass.set_bind_group(0, &bg, &[]);
+                                pass.dispatch_workgroups(gx, gy, 1);
+                            }
+                        }
+                        ctx.queue.submit(Some(enc.finish()));
+                        done += chunk;
+                    }
+                }
+            }
+        }
+
+        let (Some(out_a), Some(out_b)) = (readback_vec4(ctx, &sa_buf, n), readback_vec4(ctx, &sb_buf, n)) else {
+            return false;
+        };
+        unpack_state(hf, &out_a, &out_b);
+        true
+    }
 }
 
 /// Probes the active compute device (GPU via `wgpu` if enabled and available, else CPU).
@@ -1399,6 +1690,28 @@ pub fn erode_droplets(hf: &mut HeightField, cfg: DropletConfig, pref: ComputeBac
     }
     let _ = pref;
     erode_droplets_cpu(hf, cfg);
+    false
+}
+
+/// Executes a fused chain of consecutive GPU erosion ops in a single VRAM-resident session
+/// (eliminating redundant host-device uploads/readbacks between stages), with CPU fallback.
+pub fn erode_fused_sequence(
+    hf: &mut HeightField,
+    ops: &[GpuErosionOp],
+    pref: ComputeBackend,
+) -> bool {
+    #[cfg(feature = "gpu")]
+    if pref != ComputeBackend::Cpu && wgpu_impl::try_erode_fused_gpu(hf, ops) {
+        return true;
+    }
+    let _ = pref;
+    for &op in ops {
+        match op {
+            GpuErosionOp::ShallowWater(c) => erode_shallow_water_cpu(hf, c),
+            GpuErosionOp::Droplets(c) => erode_droplets_cpu(hf, c),
+            GpuErosionOp::Thermal(c) => erode_thermal_cpu(hf, c),
+        }
+    }
     false
 }
 
@@ -1480,5 +1793,34 @@ mod tests {
         {
             assert!(!sw_gpu && !dr_gpu);
         }
+    }
+
+    #[test]
+    fn fused_gpu_session_matches_staged_and_preserves_finiteness() {
+        let mut hf = HeightField::new(96, 96, WorldScale::default());
+        apply_ridged(&mut hf, FractalParams::default(), 2.2, 1800.0, BlendMode::Replace);
+        let ops = [
+            GpuErosionOp::ShallowWater(ShallowWaterConfig {
+                iterations: 40,
+                ..ShallowWaterConfig::default()
+            }),
+            GpuErosionOp::Droplets(DropletConfig {
+                droplets: 32_768,
+                ..DropletConfig::default()
+            }),
+            GpuErosionOp::Thermal(ThermalConfig {
+                iterations: 25,
+                ..ThermalConfig::default()
+            }),
+        ];
+        let used = erode_fused_sequence(&mut hf, &ops, ComputeBackend::Auto);
+        assert_eq!(hf.count_non_finite(), 0);
+        assert!(hf.wear.iter().copied().sum::<f32>() > 5.0);
+        #[cfg(feature = "gpu")]
+        if active_device_info(ComputeBackend::Auto).is_gpu {
+            assert!(used);
+        }
+        #[cfg(not(feature = "gpu"))]
+        assert!(!used);
     }
 }

@@ -13,7 +13,7 @@ use crate::erosion::{
 };
 use crate::field::{HeightField, WorldScale};
 use crate::gpu::{
-    ComputeBackend, active_device_info, erode_droplets, erode_shallow_water, erode_thermal,
+    ComputeBackend, GpuErosionOp, active_device_info, erode_fused_sequence,
 };
 use crate::hydrology::{HydrologyConfig, HydrologyResult, solve_hydrology};
 use crate::noise::FractalParams;
@@ -284,13 +284,71 @@ pub fn execute_pipeline(
     let mut used_gpu = false;
     let mut stage_timings_ms = Vec::new();
 
+    let mut pending_gpu_ops: Vec<GpuErosionOp> = Vec::new();
+    let flush_gpu_ops = |hf: &mut HeightField,
+                         pending: &mut Vec<GpuErosionOp>,
+                         used_gpu: &mut bool,
+                         timings: &mut Vec<(String, f64)>| {
+        if pending.is_empty() {
+            return;
+        }
+        let tf = Instant::now();
+        let count = pending.len();
+        let g = erode_fused_sequence(hf, pending, backend_pref);
+        *used_gpu |= g;
+        timings.push((format!("gpu_fused({count}ops)"), tf.elapsed().as_secs_f64() * 1000.0));
+        pending.clear();
+    };
+
     for (stage_idx, st) in pipeline.stages.iter().enumerate() {
-        let t0 = Instant::now();
         let stage_seed = get_u32(
             &st.args,
             "seed",
             base_seed.wrapping_add((stage_idx as u32).wrapping_mul(131)),
         );
+        // Coalesce consecutive GPU-accelerable erosion ops into a single zero-roundtrip VRAM session
+        match st.op.as_str() {
+            "erode_sw" => {
+                pending_gpu_ops.push(GpuErosionOp::ShallowWater(ShallowWaterConfig {
+                    iterations: get_u32(&st.args, "iters", 220),
+                    dt: get_f32(&st.args, "dt", 0.035),
+                    rain_rate: get_f32(&st.args, "rain", 0.018),
+                    evaporation: get_f32(&st.args, "evap", 0.016),
+                    capacity: get_f32(&st.args, "kc", 4.2),
+                    erosion_rate: get_f32(&st.args, "ks", 0.36),
+                    deposition_rate: get_f32(&st.args, "kd", 0.30),
+                    ..ShallowWaterConfig::default()
+                }));
+                continue;
+            }
+            "erode_drop" => {
+                pending_gpu_ops.push(GpuErosionOp::Droplets(DropletConfig {
+                    droplets: get_u32(&st.args, "count", 200_000),
+                    max_lifetime: get_u32(&st.args, "life", 72),
+                    radius: get_usize(&st.args, "radius", 3),
+                    inertia: get_f32(&st.args, "inertia", 0.28),
+                    capacity: get_f32(&st.args, "cap", 6.8),
+                    erode_speed: get_f32(&st.args, "erode", 0.28),
+                    deposit_speed: get_f32(&st.args, "deposit", 0.28),
+                    seed: stage_seed as u64,
+                    ..DropletConfig::default()
+                }));
+                continue;
+            }
+            "thermal" => {
+                pending_gpu_ops.push(GpuErosionOp::Thermal(ThermalConfig {
+                    iterations: get_u32(&st.args, "iters", 75),
+                    talus_angle_deg: get_f32(&st.args, "talus", 33.0),
+                    bedrock_angle_deg: get_f32(&st.args, "rock", 52.0),
+                    rate: get_f32(&st.args, "rate", 0.35),
+                }));
+                continue;
+            }
+            _ => {
+                flush_gpu_ops(&mut hf, &mut pending_gpu_ops, &mut used_gpu, &mut stage_timings_ms);
+            }
+        }
+        let t0 = Instant::now();
         match st.op.as_str() {
             "world" => {}
             "ridged" => {
@@ -452,54 +510,6 @@ pub fn execute_pipeline(
                     get_f32(&st.args, "max", default_max),
                 );
             }
-            "erode_sw" => {
-                let g = erode_shallow_water(
-                    &mut hf,
-                    ShallowWaterConfig {
-                        iterations: get_u32(&st.args, "iters", 220),
-                        dt: get_f32(&st.args, "dt", 0.035),
-                        rain_rate: get_f32(&st.args, "rain", 0.018),
-                        evaporation: get_f32(&st.args, "evap", 0.016),
-                        capacity: get_f32(&st.args, "kc", 4.2),
-                        erosion_rate: get_f32(&st.args, "ks", 0.36),
-                        deposition_rate: get_f32(&st.args, "kd", 0.30),
-                        ..ShallowWaterConfig::default()
-                    },
-                    backend_pref,
-                );
-                used_gpu |= g;
-            }
-            "erode_drop" => {
-                let g = erode_droplets(
-                    &mut hf,
-                    DropletConfig {
-                        droplets: get_u32(&st.args, "count", 200_000),
-                        max_lifetime: get_u32(&st.args, "life", 72),
-                        radius: get_usize(&st.args, "radius", 3),
-                        inertia: get_f32(&st.args, "inertia", 0.28),
-                        capacity: get_f32(&st.args, "cap", 6.8),
-                        erode_speed: get_f32(&st.args, "erode", 0.28),
-                        deposit_speed: get_f32(&st.args, "deposit", 0.28),
-                        seed: stage_seed as u64,
-                        ..DropletConfig::default()
-                    },
-                    backend_pref,
-                );
-                used_gpu |= g;
-            }
-            "thermal" => {
-                let g = erode_thermal(
-                    &mut hf,
-                    ThermalConfig {
-                        iterations: get_u32(&st.args, "iters", 75),
-                        talus_angle_deg: get_f32(&st.args, "talus", 33.0),
-                        bedrock_angle_deg: get_f32(&st.args, "rock", 52.0),
-                        rate: get_f32(&st.args, "rate", 0.35),
-                    },
-                    backend_pref,
-                );
-                used_gpu |= g;
-            }
             "erode_glacial" => {
                 erode_glacial_cpu(
                     &mut hf,
@@ -559,6 +569,7 @@ pub fn execute_pipeline(
         }
         stage_timings_ms.push((st.op.clone(), t0.elapsed().as_secs_f64() * 1000.0));
     }
+    flush_gpu_ops(&mut hf, &mut pending_gpu_ops, &mut used_gpu, &mut stage_timings_ms);
 
     // Ensure hydrology & biomes are always populated even if omitted in a minimal DSL script
     let hydrology = match hydro_res {
