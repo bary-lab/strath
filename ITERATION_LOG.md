@@ -69,3 +69,8 @@
   - **主题地质微着色**：分别针对 `Alpine`、`Canyon`、`Volcanic`、`Highland` 定制真实矿岩色带、湿润岸线压暗、河道反光与瀑布白沫。
   - **卫星正射俯视图 (`render_satellite`)** 与 **2×2 四象限诊断图 (`render_diagnostic`)**（海拔等高线 / 侵蚀沉积双极 / 河网湖泊瀑布 / 坡度可通行性）。
 - **验证**：22/22 单元测试通过、`clippy -D warnings` 零警告。
+
+## `v0.9.0` — 管道式地形节点 DSL（`< 250` tokens）与 `eval --autofix` 地貌可玩性审计
+- 新增 [`src/dsl.rs`](./src/dsl.rs)：AI 原生极简管道式节点 DSL（支持 `world / ridged / swiss / fbm / warp / tectonic / strata / volcano / canyon / glacial_valley / island / highland / normalize / erode_sw / erode_drop / thermal / erode_glacial / erode_coastal / hydro / biome / scatter` 21 个地质算子）与 4 大电影级预设（`alpine`、`canyon`、`volcanic`、`highland`，每套仅 ~130–180 tokens，远小于 `< 1,000` tokens 门槛）。
+- 新增 [`src/eval.rs`](./src/eval.rs)：完整地貌与开放世界可玩性审计（坡度直方图、8 邻域中位数异常尖刺检测、NaN/Inf 检测、无缝拼接边界检查、BFS 最大可通行连通域占比、水体连通性报告、16-bit 量化步长审计）与确定性 `--autofix` 修复引擎。
+- **验证**：24/24 单元测试通过（含 4 大预设端到端执行与注入 NaN/尖刺/破损接缝自动修复验证）、`clippy -D warnings` 零警告。
