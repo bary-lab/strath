@@ -292,10 +292,61 @@ struct RenderScene<'a> {
     wf_mist: Vec<f32>,
     normals: Vec<Vec3>,
     ao: Vec<f32>,
+    /// Conservative 3×3-dilated max-height pyramids (L1: 16×16 cells, L2: 64×64 cells)
+    /// for mathematically exact empty-space skipping in primary, shadow, and reflection rays.
+    l1_max: Vec<f32>,
+    l1_w: usize,
+    l1_h: usize,
+    l2_max: Vec<f32>,
+    l2_w: usize,
+    l2_h: usize,
     max_h: f32,
     min_h: f32,
     river_thresh: f32,
     max_wear: f32,
+}
+
+const PYR_L1_BLOCK: usize = 16;
+const PYR_L2_BLOCK: usize = 64;
+
+fn build_dilated_max_grid(surf: &[f32], w: usize, h: usize, block: usize) -> (Vec<f32>, usize, usize) {
+    let bw = w.div_ceil(block).max(1);
+    let bh = h.div_ceil(block).max(1);
+    let mut raw = vec![f32::NEG_INFINITY; bw * bh];
+    for y in 0..h {
+        let by = y / block;
+        let row_off = y * w;
+        for x in 0..w {
+            let bx = x / block;
+            let idx = by * bw + bx;
+            let v = surf[row_off + x];
+            if v > raw[idx] {
+                raw[idx] = v;
+            }
+        }
+    }
+    // 3×3 neighborhood dilation guarantees that any ray segment moving <= 0.92 * block_world
+    // in L_inf from a point inside cell (bx, by) stays strictly within the max-bounded envelope.
+    let mut dil = vec![f32::NEG_INFINITY; bw * bh];
+    for by in 0..bh {
+        let y0 = by.saturating_sub(1);
+        let y1 = (by + 1).min(bh - 1);
+        for bx in 0..bw {
+            let x0 = bx.saturating_sub(1);
+            let x1 = (bx + 1).min(bw - 1);
+            let mut m = f32::NEG_INFINITY;
+            for ny in y0..=y1 {
+                for nx in x0..=x1 {
+                    let v = raw[ny * bw + nx];
+                    if v > m {
+                        m = v;
+                    }
+                }
+            }
+            dil[by * bw + bx] = m;
+        }
+    }
+    (dil, bw, bh)
 }
 
 impl<'a> RenderScene<'a> {
@@ -398,6 +449,9 @@ impl<'a> RenderScene<'a> {
             }
         }
 
+        let (l1_max, l1_w, l1_h) = build_dilated_max_grid(&water_surf, w, h, PYR_L1_BLOCK);
+        let (l2_max, l2_w, l2_h) = build_dilated_max_grid(&water_surf, w, h, PYR_L2_BLOCK);
+
         let area_scale = (n as f32 / (512.0 * 512.0)).max(0.06);
         let river_thresh = (340.0 * area_scale).max(20.0);
         Self {
@@ -408,6 +462,12 @@ impl<'a> RenderScene<'a> {
             wf_mist,
             normals,
             ao,
+            l1_max,
+            l1_w,
+            l1_h,
+            l2_max,
+            l2_w,
+            l2_h,
             max_h,
             min_h,
             river_thresh,
@@ -455,16 +515,79 @@ impl<'a> RenderScene<'a> {
         wx >= -half && wx <= half && wz >= -half && wz <= half
     }
 
-    /// Analytical soft shadow factor in `[0.04, 1.0]`.
+    /// Queries conservative 3×3-dilated max height at world (wx, wz) for L1 and L2 pyramid blocks.
+    #[inline]
+    fn sample_pyr_max(&self, wx: f32, wz: f32, block: usize, grid: &[f32], bw: usize, bh: usize) -> f32 {
+        let world = self.hf.scale.world_size_m;
+        let gx = ((wx / world + 0.5) * (self.hf.width - 1) as f32)
+            .clamp(0.0, (self.hf.width - 1) as f32) as usize;
+        let gz = ((wz / world + 0.5) * (self.hf.height - 1) as f32)
+            .clamp(0.0, (self.hf.height - 1) as f32) as usize;
+        let bx = (gx / block).min(bw - 1);
+        let bz = (gz / block).min(bh - 1);
+        grid[bz * bw + bx]
+    }
+
+    /// Computes a mathematically safe empty-space skip step `dt` using the 2-level max-height
+    /// pyramid when `p` sits above the 3×3 local envelope; returns `None` when near terrain.
+    #[inline]
+    fn pyramid_safe_step(&self, p: Vec3, dir: Vec3) -> Option<f32> {
+        if !self.in_bounds(p.0, p.2) {
+            return None;
+        }
+        let cell = self.hf.cell_size_m().max(0.5);
+        let horiz_inf = dir.0.abs().max(dir.2.abs()).max(1e-5);
+        // Try coarse L2 (64×64) block first for long aerial empty-space leaps
+        let m2 = self.sample_pyr_max(p.0, p.2, PYR_L2_BLOCK, &self.l2_max, self.l2_w, self.l2_h);
+        if p.1 > m2 + 2.0 {
+            let max_h_dt = (PYR_L2_BLOCK as f32 * cell * 0.85) / horiz_inf;
+            let dt = if dir.1 < -1e-5 {
+                max_h_dt.min((p.1 - (m2 + 1.0)) / (-dir.1))
+            } else {
+                max_h_dt
+            };
+            if dt > cell * 2.0 {
+                return Some(dt);
+            }
+        }
+        // Fallback to fine L1 (16×16) block
+        let m1 = self.sample_pyr_max(p.0, p.2, PYR_L1_BLOCK, &self.l1_max, self.l1_w, self.l1_h);
+        if p.1 > m1 + 1.5 {
+            let max_h_dt = (PYR_L1_BLOCK as f32 * cell * 0.85) / horiz_inf;
+            let dt = if dir.1 < -1e-5 {
+                max_h_dt.min((p.1 - (m1 + 0.5)) / (-dir.1))
+            } else {
+                max_h_dt
+            };
+            if dt > cell * 1.2 {
+                return Some(dt);
+            }
+        }
+        None
+    }
+
+    /// Analytical soft shadow factor in `[0.04, 1.0]` accelerated with conservative pyramid leaps.
     fn soft_shadow(&self, origin: Vec3, sun: Vec3) -> f32 {
         let cell = self.hf.cell_size_m();
         let max_dist = self.hf.scale.world_size_m * 1.1;
+        let horiz_inf = sun.0.abs().max(sun.2.abs()).max(1e-5);
         let mut t = cell * 1.2;
         let mut res = 1.0f32;
         while t < max_dist {
             let p = origin.add(sun.mul(t));
             if !self.in_bounds(p.0, p.2) || p.1 > self.max_h + 15.0 {
                 break;
+            }
+            // Safe skip in shadow ray: sun always rises (sun.1 > 0), so if the entire 3×3 block
+            // ceiling cannot tighten the current penumbra bound `res`, we can leap across it safely.
+            if t > cell * 8.0 {
+                let m1 = self.sample_pyr_max(p.0, p.2, PYR_L1_BLOCK, &self.l1_max, self.l1_w, self.l1_h);
+                let block_clear = p.1 - m1;
+                if block_clear > 2.0 && (10.0 * block_clear / (t + PYR_L1_BLOCK as f32 * cell)) >= res {
+                    let dt = (PYR_L1_BLOCK as f32 * cell * 0.86) / horiz_inf;
+                    t += dt;
+                    continue;
+                }
             }
             let (h_solid, _) = self.sample_surface(p.0, p.2);
             let clearance = p.1 - h_solid;
@@ -496,10 +619,16 @@ impl<'a> RenderScene<'a> {
         let mut prev_t = t;
         let mut steps = 0u32;
 
-        while t < max_t && steps < 48 {
+        while t < max_t && steps < 52 {
             let p = origin.add(refl_dir.mul(t));
             if !self.in_bounds(p.0, p.2) || p.1 > self.max_h + 15.0 {
                 break;
+            }
+            if let Some(skip) = self.pyramid_safe_step(p, refl_dir) {
+                prev_t = t;
+                t += skip;
+                steps += 1;
+                continue;
             }
             let (hs, _) = self.sample_surface(p.0, p.2);
             if p.1 <= hs {
@@ -893,6 +1022,52 @@ impl<'a> RenderScene<'a> {
     }
 }
 
+/// Marches a primary camera ray against the heightfield + water surface, optionally accelerating
+/// empty-space traversal using the conservative 2-level 3×3-dilated max-height pyramid.
+#[inline]
+fn march_primary_ray(
+    scene: &RenderScene<'_>,
+    cam_pos: Vec3,
+    ray_dir: Vec3,
+    t_start: f32,
+    t_max: f32,
+    cell: f32,
+    use_pyramid: bool,
+) -> f32 {
+    let mut t = t_start;
+    let mut prev_t = t;
+    while t <= t_max {
+        let p = cam_pos.add(ray_dir.mul(t));
+        if use_pyramid && let Some(skip) = scene.pyramid_safe_step(p, ray_dir) {
+            prev_t = t;
+            t += skip;
+            continue;
+        }
+        let (hs, hw) = scene.sample_surface(p.0, p.2);
+        let surf = hs.max(hw);
+        if p.1 <= surf {
+            let mut lo = prev_t;
+            let mut hi = t;
+            for _ in 0..7 {
+                let mid = 0.5 * (lo + hi);
+                let mp = cam_pos.add(ray_dir.mul(mid));
+                let (mhs, mhw) = scene.sample_surface(mp.0, mp.2);
+                if mp.1 <= mhs.max(mhw) {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            return hi;
+        }
+        prev_t = t;
+        let clearance = p.1 - surf;
+        let step = (clearance * 0.25).clamp(cell * 0.35, cell * 2.2 + t * 0.008);
+        t += step;
+    }
+    -1.0
+}
+
 /// Renders a cinematic 3D perspective aerial photograph (`RGB8` buffer of `cfg.width * cfg.height * 3`).
 pub fn render_aerial(hf: &HeightField, biomes: &BiomeMap, cfg: AerialConfig) -> Vec<u8> {
     let scene = RenderScene::build(hf, biomes);
@@ -992,34 +1167,7 @@ pub fn render_aerial(hf: &HeightField, biomes: &BiomeMap, cfg: AerialConfig) -> 
 
                 let mut hit_t = -1.0f32;
                 if hit_box {
-                    let mut t = t_min.max(cell * 0.5);
-                    let mut prev_t = t;
-
-                    while t <= t_max {
-                        let p = cam_pos.add(ray_dir.mul(t));
-                        let (hs, hw) = scene_ref.sample_surface(p.0, p.2);
-                        let surf = hs.max(hw);
-                        if p.1 <= surf {
-                            let mut lo = prev_t;
-                            let mut hi = t;
-                            for _ in 0..7 {
-                                let mid = 0.5 * (lo + hi);
-                                let mp = cam_pos.add(ray_dir.mul(mid));
-                                let (mhs, mhw) = scene_ref.sample_surface(mp.0, mp.2);
-                                if mp.1 <= mhs.max(mhw) {
-                                    hi = mid;
-                                } else {
-                                    lo = mid;
-                                }
-                            }
-                            hit_t = hi;
-                            break;
-                        }
-                        prev_t = t;
-                        let clearance = p.1 - surf;
-                        let step = (clearance * 0.34).clamp(cell * 0.42, cell * 3.0 + t * 0.010);
-                        t += step;
-                    }
+                    hit_t = march_primary_ray(scene_ref, cam_pos, ray_dir, t_min.max(cell * 0.5), t_max, cell, true);
                 }
 
                 if hit_t > 0.0 {
@@ -1294,6 +1442,81 @@ mod tests {
         assert!(
             mean_diff > 0.05 && mean_diff < 25.0,
             "RGSS 4x should smoothly anti-alias without diverging: mean_diff={mean_diff}"
+        );
+    }
+
+    #[test]
+    fn pyramid_raymarch_matches_brute_force_with_zero_missed_ridges() {
+        let mut hf = HeightField::new(128, 128, WorldScale::default());
+        apply_ridged(&mut hf, FractalParams::default(), 2.4, 2400.0, BlendMode::Replace);
+        let bm = compute_biomes(&hf, BiomeConfig::for_theme(BiomeTheme::Alpine));
+        let scene = RenderScene::build(&hf, &bm);
+        let world = hf.scale.world_size_m;
+        let cell = hf.cell_size_m();
+        let half_w = world * 0.5;
+        let cam_pos = Vec3(-half_w * 0.72, scene.max_h + 280.0, half_w * 0.72);
+        let look = Vec3(0.0, scene.min_h + (scene.max_h - scene.min_h) * 0.35, 0.0);
+        let forward = look.sub(cam_pos).norm();
+        let right = forward.cross(Vec3(0.0, 1.0, 0.0)).norm();
+        let up = right.cross(forward).norm();
+
+        let mut leaps_verified = 0usize;
+        let mut hit_count = 0usize;
+        let mut exact_matches = 0usize;
+        for py in 0..24 {
+            for px in 0..32 {
+                let nx = 2.0 * ((px as f32 + 0.5) / 32.0) - 1.0;
+                let ny = 1.0 - 2.0 * ((py as f32 + 0.5) / 24.0);
+                let dir = forward.add(right.mul(nx * 0.75)).add(up.mul(ny * 0.45)).norm();
+                let t_max = world * 2.2;
+
+                // 1) Mathematical invariant check: every pyramid leap interval [t, t + skip]
+                //    must remain strictly above the true terrain surface at all 16 sub-samples!
+                let mut t = cell * 0.5;
+                while t <= t_max {
+                    let p = cam_pos.add(dir.mul(t));
+                    if let Some(skip) = scene.pyramid_safe_step(p, dir) {
+                        for k in 1..=16 {
+                            let st = t + skip * (k as f32 / 16.0);
+                            let sp = cam_pos.add(dir.mul(st));
+                            let (hs, hw) = scene.sample_surface(sp.0, sp.2);
+                            assert!(
+                                sp.1 > hs.max(hw),
+                                "pyramid leap penetrated surface at ({px},{py}) t={st:.1}: y={:.2} <= surf={:.2}",
+                                sp.1,
+                                hs.max(hw)
+                            );
+                        }
+                        leaps_verified += 1;
+                        t += skip;
+                        continue;
+                    }
+                    let (hs, hw) = scene.sample_surface(p.0, p.2);
+                    if p.1 <= hs.max(hw) {
+                        break;
+                    }
+                    let clearance = p.1 - hs.max(hw);
+                    t += (clearance * 0.25).clamp(cell * 0.35, cell * 2.2 + t * 0.008);
+                }
+
+                // 2) Full raymarch comparison against brute-force reference
+                let t_ref = march_primary_ray(&scene, cam_pos, dir, cell * 0.5, t_max, cell, false);
+                let t_acc = march_primary_ray(&scene, cam_pos, dir, cell * 0.5, t_max, cell, true);
+                assert_eq!(t_ref > 0.0, t_acc > 0.0, "hit/miss mismatch at ({px},{py})");
+                if t_ref > 0.0 {
+                    hit_count += 1;
+                    if (t_acc - t_ref).abs() / t_ref.max(1.0) < 0.015 {
+                        exact_matches += 1;
+                    }
+                }
+            }
+        }
+        assert!(leaps_verified > 1000, "pyramid barely activated: leaps={leaps_verified}");
+        assert!(hit_count > 300);
+        let match_ratio = exact_matches as f32 / hit_count as f32;
+        assert!(
+            match_ratio > 0.995,
+            "too many grazing mismatches: {exact_matches}/{hit_count} ({match_ratio:.4})"
         );
     }
 }

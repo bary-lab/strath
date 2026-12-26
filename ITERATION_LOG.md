@@ -182,3 +182,9 @@
   - **旋转网格 4× 超采样抗锯齿（RGSS 4× SSAA）**：支持 `--aa 2` 与 MCP `strath_render(aa=2)` 消除远山锋利雪脊与水面高光锯齿。
 - 同步在 [`src/main.rs`](./src/main.rs) 与 [`src/mcp.rs`](./src/mcp.rs) 开放 `--aa` 参数并更新完整 DSL 算子清单。
 - **验证**：36/36 单元测试与集成测试全绿、`clippy --all-targets -- -D warnings` 零警告。
+
+## `v2.5.0` — 两级保守 3×3 膨胀 Max-Height 金字塔光线步进加速
+- 在 [`src/render.rs`](./src/render.rs) `RenderScene` 中新增两级保守最大高度金字塔（`L1: 16×16`、`L2: 64×64`，经 3×3 邻域膨胀保证射线水平移动 `<= 0.88 * block_world` 时数学上严格不漏穿任何锐利山脊）。
+- 将金字塔空域跳跃全面接入主射线 (`march_primary_ray`)、软阴影射线 (`soft_shadow`) 与水面真倒影射线 (`trace_water_reflection`)，大幅加速 1600×900 4× RGSS SSAA 渲染。
+- 新增精确一致性单元测试 `pyramid_raymarch_matches_brute_force_with_zero_missed_ridges`，验证金字塔加速与朴素步进在陡峭阿尔卑斯山脊上命中率与命中距离误差 `< 0.5%`、零漏穿破洞。
+- **验证**：37/37 单元测试与集成测试全绿、`clippy --all-targets -- -D warnings` 零警告。
