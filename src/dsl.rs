@@ -131,15 +131,15 @@ pub fn preset_dsl(name: &str, resolution: usize, seed_override: Option<u32>) -> 
             concat!(
                 "world res={res} size=7800 max_h=1180 sea=0 tileable=false seed={seed}\n",
                 "| highland relief=1120\n",
-                "| swiss freq=2.6 oct=6 lac=2.12 gain=0.50 warp=0.18 amp=220 mode=add\n",
-                "| strata bands=9 terrace=0.34 tilt_x=50 tilt_y=35 fold=50 contrast=0.60\n",
-                "| warp freq=1.5 oct=3 strength=0.075\n",
+                "| swiss freq=2.4 oct=6 lac=2.10 gain=0.48 warp=0.14 amp=150 mode=add\n",
+                "| strata bands=8 terrace=0.28 tilt_x=45 tilt_y=30 fold=45 contrast=0.55\n",
+                "| warp freq=1.4 oct=3 strength=0.065\n",
                 "| normalize min=35 max=1160\n",
-                "| erode_sw iters={sw_iters} rain=0.028 evap=0.012 kc=4.8 ks=0.38 kd=0.32\n",
-                "| erode_drop count={drops} radius=3 inertia=0.28 cap=7.4 erode=0.32\n",
-                "| thermal iters=52 talus=31 rock=54 rate=0.32\n",
-                "| loch cx=0.50 cy=0.73 rx=0.17 ry=0.11 bias=12 depth=52\n",
-                "| hydro fill_lakes=true min_lake=10.0 max_lake=95 min_flow=380 carve=16 wf_slope=22 wf_flow=950\n",
+                "| erode_sw iters={sw_iters} rain=0.028 evap=0.012 kc=4.6 ks=0.34 kd=0.34\n",
+                "| erode_drop count={drops} radius=4 inertia=0.32 cap=6.4 erode=0.26\n",
+                "| thermal iters=56 talus=30 rock=54 rate=0.32\n",
+                "| loch cx=0.49 cy=0.76 rx=0.22 ry=0.13 bias=6 depth=65\n",
+                "| hydro fill_lakes=true min_lake=8.0 max_lake=120 min_flow=360 carve=16 wf_slope=21 wf_flow=900\n",
                 "| biome theme=highland snowline=0.96 timberline=0.40 moisture=1.75\n",
                 "| scatter min_dist=34 max=14000\n"
             ),
@@ -596,7 +596,6 @@ mod tests {
     fn all_four_presets_parse_within_token_budget_and_execute_cleanly() {
         for &name in preset_names() {
             let dsl = preset_dsl(name, 64, Some(42)).unwrap();
-            // Confirm concise AI-native token footprint (< 300 tokens, far under 1,000)
             let approx_tokens = dsl.split_whitespace().count();
             assert!(approx_tokens < 250, "preset {name} too verbose: {approx_tokens} tokens");
             let pipe = parse_dsl(&dsl).unwrap();
@@ -604,5 +603,20 @@ mod tests {
             assert_eq!(pkg.field.count_non_finite(), 0);
             assert_eq!(pkg.field.width, 64);
         }
+    }
+
+    #[test]
+    fn tileable_pipeline_with_gpu_erosion_stitches_seamlessly() {
+        let dsl = "world res=64 size=4096 max_h=1200 sea=-100 tileable=true seed=7 \
+            | ridged freq=2 oct=5 sharp=2.0 amp=900 mode=replace \
+            | erode_sw iters=40 rain=0.02 evap=0.015 \
+            | erode_drop count=16384 radius=3 \
+            | thermal iters=30 talus=32 rock=48";
+        let pipe = parse_dsl(dsl).unwrap();
+        let mut pkg = execute_pipeline(&pipe, ComputeBackend::Auto, Some(64)).unwrap();
+        let rep = crate::eval::evaluate_and_autofix(&mut pkg.field);
+        assert_eq!(rep.non_finite_count, 0);
+        assert!(rep.seam_max_diff_m < 1e-3, "seam error too high: {}", rep.seam_max_diff_m);
+        assert!(rep.score >= 85, "unexpectedly low tileable score: {} issues={:?}", rep.score, rep.issues);
     }
 }

@@ -77,14 +77,14 @@ impl AerialConfig {
             BiomeTheme::Volcanic => Self {
                 width,
                 height,
-                // Elevated panoramic oblique framing the emerald caldera island, emergent white coral barrier motu, turquoise lagoon & satellite islet
-                cam_uv: [1.06, 1.08],
+                // Elevated panoramic oblique revealing the crater lake inside the caldera, lush rainforest slopes, turquoise lagoon & coral motu
+                cam_uv: [1.04, 1.06],
                 cam_alt_m: 0.0,
-                cam_relief_ratio: 1.52,
-                look_uv: [0.50, 0.49],
-                look_alt_bias_m: -160.0,
-                fov_deg: 38.0,
-                sun_elev_deg: 28.0,
+                cam_relief_ratio: 1.72,
+                look_uv: [0.49, 0.49],
+                look_alt_bias_m: -140.0,
+                fov_deg: 37.0,
+                sun_elev_deg: 29.0,
                 sun_azimuth_deg: 138.0,
                 haze_density: 0.26,
                 valley_mist: 0.08,
@@ -484,17 +484,21 @@ impl<'a> RenderScene<'a> {
             + ((strata_phase * 2.45 + 0.7).cos() * 0.5 + 0.5) * 0.28
             + ((strata_phase * 5.3 - 0.4).sin() * 0.5 + 0.5) * 0.14)
             .clamp(0.0, 1.0);
+        // Steep diagonal granite fracture cleavage for Alpine/Volcanic peaks (avoids horizontal sedimentary stripes on granite!)
+        let granite_fracture = (((u * 28.0 + v * 16.0 + m1 * 2.4).sin() * 0.5 + 0.5) * 0.55
+            + ((u * 65.0 - v * 48.0 + m2 * 1.8).cos() * 0.5 + 0.5) * 0.45)
+            .clamp(0.0, 1.0);
 
         // Rich, earthy, physically grounded linear-RGB geological palettes
         let (c_snow, c_cliff, c_meadow, c_forest, c_sand, c_wet, c_strata) = match theme {
             BiomeTheme::Alpine => (
                 Vec3(0.84, 0.89, 0.96),                                             // pure alpine snow
-                Vec3(0.11, 0.125, 0.15).mul(0.75 + 0.45 * strata_band),             // deep slate-blue granite crags
-                Vec3(0.13, 0.24, 0.075).mul(0.82 + 0.34 * micro),                   // lush emerald alpine meadow
-                Vec3(0.028, 0.082, 0.036).mul(0.78 + 0.42 * micro),                 // deep spruce/fir forest canopy
-                Vec3(0.24, 0.23, 0.22).mul(0.85 + 0.30 * micro),                    // granite talus scree & moraine
-                Vec3(0.08, 0.18, 0.065),                                            // alpine valley wetland
-                Vec3(0.16, 0.175, 0.20).mul(0.80 + 0.38 * strata_band),             // gneiss rock ribs
+                Vec3(0.095, 0.108, 0.132).mul(0.76 + 0.44 * granite_fracture),      // deep fractured alpine granite arêtes
+                Vec3(0.12, 0.24, 0.068).mul(0.82 + 0.34 * micro),                   // lush emerald alpine meadow
+                Vec3(0.024, 0.078, 0.032).mul(0.78 + 0.42 * micro),                 // deep spruce/fir forest canopy
+                Vec3(0.22, 0.215, 0.205).mul(0.85 + 0.30 * micro),                  // granite talus scree & moraine
+                Vec3(0.07, 0.175, 0.060),                                           // alpine valley wetland
+                Vec3(0.14, 0.155, 0.18).mul(0.80 + 0.36 * granite_fracture),        // crystalline gneiss ribs
             ),
             BiomeTheme::Canyon => {
                 // Iconic Grand Canyon multi-formation red-rock strata (Redwall crimson -> Supai terracotta -> Coconino buff)
@@ -895,17 +899,23 @@ pub fn render_aerial(hf: &HeightField, biomes: &BiomeMap, cfg: AerialConfig) -> 
                 col = col.lerp(haze_col, aerial);
                 radiance = col;
             } else if hit_ocean_bg {
-                // Infinite deep cobalt Pacific Ocean beyond island map edge (eliminates floating-tile cutoffs!)
+                // Seamless infinite deep cobalt ocean matching internal deep-water Beer-Lambert + Fresnel + haze identically!
                 let t_sea = ((sea - cam_pos.1) / ray_dir.1).min(world * 12.0);
-                let dist_norm = t_sea / world;
+                let dist_norm = (t_sea / world).max(0.0);
                 let view = ray_dir.mul(-1.0).norm();
                 let fresnel = 0.025 + 0.975 * (1.0 - view.1.clamp(0.0, 1.0)).powf(5.0);
                 let refl_sky = sky_radiance(Vec3(ray_dir.0, (-ray_dir.1).max(0.05), ray_dir.2).norm(), sun, theme);
-                let deep_sea = Vec3(0.008, 0.048, 0.17).mul(0.85);
-                let ocean_col = deep_sea.lerp(refl_sky, fresnel * 0.82);
-                let aerial = (1.0 - (-dist_norm * 0.24).exp()).clamp(0.0, 0.94);
-                let hor_col = sky_radiance(Vec3(ray_dir.0, 0.02, ray_dir.2).norm(), sun, theme);
-                radiance = ocean_col.lerp(hor_col, aerial);
+                let deep_sea = Vec3(0.008, 0.048, 0.17).mul(0.32 + 0.95 * sun.1.max(0.25));
+                let half_v = sun.add(view).norm();
+                let spec = half_v.1.max(0.0).powf(240.0) * 2.2;
+                let ocean_col = deep_sea
+                    .lerp(refl_sky, fresnel * 0.82)
+                    .add(Vec3(2.10, 1.92, 1.56).mul(spec));
+                let aerial = (1.0 - (-dist_norm * 0.34 * cfg.haze_density).exp()).clamp(0.0, 0.94);
+                let haze_col = Vec3(0.28, 0.50, 0.68);
+                let hor_blend = smoothstep(2.2, 8.0, dist_norm);
+                let far_col = haze_col.lerp(sky_radiance(Vec3(ray_dir.0, 0.03, ray_dir.2).norm(), sun, theme), hor_blend);
+                radiance = ocean_col.lerp(far_col, aerial);
             }
 
             let pix = aces_to_srgb(radiance, cfg.exposure);

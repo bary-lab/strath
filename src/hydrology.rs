@@ -427,7 +427,35 @@ pub fn solve_hydrology(hf: &mut HeightField, cfg: HydrologyConfig) -> HydrologyR
     }
 
     let rivers = extract_river_polylines(w, h, &post_heights, &flow, &d8_down, eff_river_thresh);
-    hf.flow = flow;
+
+    // Smoothly widen major high-flow river channels (eliminates 1-pixel stair-step D8 river lines)
+    let mut smooth_flow = flow.clone();
+    for y in 2..h - 2 {
+        for x in 2..w - 2 {
+            let i = y * w + x;
+            if flow[i] < eff_river_thresh * 0.35 && hf.lake[i] <= 0.1 {
+                // Check if immediately adjacent to a strong river centerline
+                let nb_max = flow[i - 1]
+                    .max(flow[i + 1])
+                    .max(flow[i - w])
+                    .max(flow[i + w]);
+                if nb_max >= eff_river_thresh * 1.4 {
+                    let nb_avg = 0.25
+                        * (flow[i - 1] + flow[i + 1] + flow[i - w] + flow[i + w]);
+                    // Only widen into low-lying valley floor pixels at similar elevation
+                    let z_self = post_heights[i];
+                    let z_min_nb = post_heights[i - 1]
+                        .min(post_heights[i + 1])
+                        .min(post_heights[i - w])
+                        .min(post_heights[i + w]);
+                    if z_self - z_min_nb < cell_m * 0.45 {
+                        smooth_flow[i] = smooth_flow[i].max(nb_avg * 0.82);
+                    }
+                }
+            }
+        }
+    }
+    hf.flow = smooth_flow;
 
     HydrologyResult {
         rivers,

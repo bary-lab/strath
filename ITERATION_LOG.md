@@ -114,3 +114,10 @@
   - 河道着色降饱和加深（告别荧光青），真实匹配冰川青蓝、科罗拉多深翠与苏格兰深褐墨蓝。
 - **生态权重 ([`src/biome.rs`](./src/biome.rs))**：阿尔卑斯雪坡与雪槽放宽至 `37°–53°` 与炭黑花岗岩陡脊强反差；火山岛热带雨林覆盖至 `38°–52°` 纳帕利海岸级尖锐棱脊；抬升外环礁白沙 Motu 对比度。
 - **验证**：26/26 单元测试通过、`clippy -D warnings` 零警告，渲染并归档 `showcase/v3` 四大片。
+
+## `v1.5.0` — 精细美学与无缝世界（Tileable World）闭环升级
+- **火山群岛无限深海无缝融合 ([`src/render.rs`](./src/render.rs))**：将地图外侧无限大洋的 Beer-Lambert 亮度、高光与大气散射公式与地图内部深水完全统一，彻底消除远海 AABB 边界切线；抬升火山岛视角展现破火山口湖与珊瑚礁环礁。
+- **阿尔卑斯花岗岩斜向节理 ([`src/render.rs`](./src/render.rs))**：阿尔卑斯悬崖改用斜向晶体断裂节理纹理，消除远山花岗岩上的水平条纹。
+- **苏格兰高地连贯大 Loch 与丝绒湿地 ([`src/tectonics.rs`](./src/tectonics.rs))**：`loch` 算子增加环湖天然冰碛堤蓄水保障，抑制低谷噪点小坑；河道出口加入平滑展宽（[`src/hydrology.rs`](./src/hydrology.rs)）消除 1px 锯齿折线。
+- **无缝拼接验证 ([`src/dsl.rs`](./src/dsl.rs))**：新增 `tileable_pipeline_with_gpu_erosion_stitches_seamlessly` 端到端测试（GPU 浅水+雨滴+热力+autofix 后边界误差 `< 1e-3 m`）。
+- **验证**：27/27 单元测试通过、`clippy -D warnings` 零警告，渲染 `showcase/v4`。
