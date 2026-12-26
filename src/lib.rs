@@ -2,6 +2,7 @@
 
 pub mod erosion;
 pub mod field;
+pub mod gpu;
 pub mod io;
 pub mod noise;
 pub mod parallel;

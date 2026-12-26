@@ -34,3 +34,12 @@
   - **严格质量守恒 8 邻域热力/碎石坡侵蚀**（区分硬岩悬崖安息角与松散碎石安息角，实测质量守恒相对误差 `< 1e-4`）
   - **冰川 U 形谷磨损与冰碛沉积** + **海岸波浪海蚀崖与浅滩砂沉积**
 - **验证**：11/11 单元测试通过、`RUSTFLAGS="-D warnings"` + `clippy -D warnings` 零警告。
+
+## `v0.4.0` — `wgpu` Metal/Vulkan/DX12 Compute GPU 侵蚀引擎与双档体积锁死
+- 新增 [`src/gpu.rs`](./src/gpu.rs) 跨平台 `wgpu 31` Compute 管线（macOS Metal / Linux Vulkan / Windows DX12+Vulkan）及自动精确 CPU 回退：
+  - 内嵌 3 套 WGSL Compute Shaders：`SHALLOW_WATER_WGSL`（8 邻域 Pipe-Model + 双层岩性硬度 + 半拉格朗日输沙，32 步单 CommandEncoder 批提交）、`THERMAL_WGSL`（严格质量守恒 8 邻域双安息角崩塌）、`DROPLET_WGSL`（定点数 `atomic<i32>` 并发百万雨滴无竞争刷核侵蚀）。
+  - 动态请求适配器完整 `limits()`（Apple M1 单 Buffer 上限 **4095 MiB**，支持 4096×4096 GPU 原生计算）。
+- **验证**：Full(GPU) 与 Lite(CPU) 双模式 13/13 测试通过、`clippy -D warnings` 零警告；实测 GPU vs CPU 热力质量守恒误差 `< 1e-4`、高程最大偏差 `< 1e-2`。
+- **双档 `release-lite` 真实链接体积实测**：
+  - `lite`（纯 CPU 零 GPU）：**361 KB (`369,680 bytes`)**（门槛 `<= 1.2 MB`）
+  - `full`（含完整 `wgpu` Metal + 3 套 WGSL）：**1.82 MB (`1,905,856 bytes`)**（门槛 `<= 4.0 MB`）
