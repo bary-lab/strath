@@ -43,3 +43,11 @@
 - **双档 `release-lite` 真实链接体积实测**：
   - `lite`（纯 CPU 零 GPU）：**361 KB (`369,680 bytes`)**（门槛 `<= 1.2 MB`）
   - `full`（含完整 `wgpu` Metal + 3 套 WGSL）：**1.82 MB (`1,905,856 bytes`)**（门槛 `<= 4.0 MB`）
+
+## `v0.5.0` — 水文网络求解器（Priority-Flood 湖泊 + MFD 汇流 + 河床雕刻 + 瀑布检测）
+- 新增 [`src/hydrology.rs`](./src/hydrology.rs)：
+  - **Barnes (2014) Priority-Flood 精确填洼**：提取封闭盆地高山冰斗湖、火山口湖与谷底湖泊 (`hf.lake`)，平坦区域加微梯度防死锁。
+  - **Freeman MFD 多流向汇流面积**：拓扑降序遍历（无环），地形雨调制，刻画自然分形树枝水系 (`hf.flow`)。
+  - **水力几何河床自适应雕刻** + 河岸侧向平滑。
+  - **瀑布落差检测 (`WaterfallSite`)** 与 **主干河道中心线矢量化 (`RiverPolyline`)**。
+- **验证**：15/15 单元测试通过（含精确堰塞口水位填洼、人工断崖瀑布命中与河道提取）、`clippy -D warnings` 零警告。
