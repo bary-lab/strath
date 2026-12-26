@@ -1,0 +1,533 @@
+//! Watertight adaptive error-driven LOD terrain meshing via Evans (1997) / Martini RTIN
+//! (Right-Triangulated Irregular Network) with pure-Rust `.glb` (glTF 2.0), `.obj`, and `.usda` (OpenUSD) exporters.
+
+use crate::field::HeightField;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
+use std::path::Path;
+
+/// Indexed triangle mesh with metric positions (`+Y` up), smooth unit normals, and normalized UVs.
+#[derive(Debug, Clone)]
+pub struct TerrainMesh {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub uvs: Vec<[f32; 2]>,
+    /// Counter-clockwise triangle vertex indices (`len % 3 == 0`).
+    pub indices: Vec<u32>,
+    /// RTIN grid dimension `(2^k + 1)` used to build the mesh.
+    pub grid_size: usize,
+    /// Configured maximum vertical approximation error in meters.
+    pub max_error_m: f32,
+}
+
+impl TerrainMesh {
+    pub fn triangle_count(&self) -> usize {
+        self.indices.len() / 3
+    }
+
+    pub fn vertex_count(&self) -> usize {
+        self.positions.len()
+    }
+
+    /// Verifies topological watertightness:
+    /// - Every internal undirected edge is shared by exactly 2 triangles (zero cracks / T-junctions)
+    /// - Every boundary undirected edge is shared by exactly 1 triangle
+    /// - Zero degenerate triangles (no repeated vertex indices)
+    pub fn verify_watertight(&self) -> Result<(), String> {
+        if self.indices.is_empty() || !self.indices.len().is_multiple_of(3) {
+            return Err("invalid index buffer length".into());
+        }
+        let mut edge_counts: HashMap<(u32, u32), u32> = HashMap::with_capacity(self.indices.len());
+        for tri in self.indices.chunks_exact(3) {
+            let (a, b, c) = (tri[0], tri[1], tri[2]);
+            if a == b || b == c || c == a {
+                return Err(format!("degenerate triangle ({a}, {b}, {c})"));
+            }
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                let key = if u < v { (u, v) } else { (v, u) };
+                *edge_counts.entry(key).or_insert(0) += 1;
+            }
+        }
+        let eps = 1e-3;
+        for ((u, v), count) in edge_counts {
+            if count == 2 {
+                continue;
+            }
+            if count == 1 {
+                // Must lie along one of the 4 outer domain boundaries (u == 0 || u == 1 || v == 0 || v == 1)
+                let uvu = self.uvs[u as usize];
+                let uvv = self.uvs[v as usize];
+                let on_same_border = (uvu[0] < eps && uvv[0] < eps)
+                    || ((1.0 - uvu[0]).abs() < eps && (1.0 - uvv[0]).abs() < eps)
+                    || (uvu[1] < eps && uvv[1] < eps)
+                    || ((1.0 - uvu[1]).abs() < eps && (1.0 - uvv[1]).abs() < eps);
+                if !on_same_border {
+                    return Err(format!(
+                        "internal crack / T-junction edge between UV {:?} and {:?}",
+                        uvu, uvv
+                    ));
+                }
+            } else {
+                return Err(format!("non-manifold edge shared by {count} triangles"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Builds a watertight RTIN adaptive LOD mesh from `hf` with guaranteed vertical error `<= max_error_m`.
+/// `max_grid` caps the `(2^k + 1)` RTIN base resolution (e.g. `257`, `513`, `1025`).
+pub fn build_rtin_lod_mesh(hf: &HeightField, max_error_m: f32, max_grid: usize) -> TerrainMesh {
+    // Choose highest (2^k + 1) <= min(max(hf.width, hf.height), max_grid), clamped to [17, 1025]
+    let target = hf.width.max(hf.height).min(max_grid).max(17);
+    let mut pow2 = 16usize;
+    while pow2 * 2 < target && pow2 < 1024 {
+        pow2 *= 2;
+    }
+    let grid = pow2 + 1; // 2^k + 1
+
+    // Resample terrain cleanly onto `(grid × grid)`
+    let mut terrain = vec![0.0f32; grid * grid];
+    let sx = (hf.width - 1) as f32 / (grid - 1) as f32;
+    let sy = (hf.height - 1) as f32 / (grid - 1) as f32;
+    for y in 0..grid {
+        for x in 0..grid {
+            let (h, _, _) = hf.sample_height_and_grad(x as f32 * sx, y as f32 * sy);
+            terrain[y * grid + x] = h;
+        }
+    }
+
+    // Mapbox Martini / Evans RTIN bottom-up error propagation across all splittable triangles
+    let num_triangles = pow2 * pow2 * 2 - 2;
+    let num_parent_triangles = num_triangles - pow2 * pow2;
+    let mut errors = vec![0.0f32; grid * grid];
+
+    for i in (0..num_triangles).rev() {
+        let id = i + 2;
+        // Binary layout of `id`: `1 <root_bit> <child_bit_0> ... <child_bit_d>`
+        let highest_bit = usize::BITS - 1 - id.leading_zeros();
+        let root_bit = (id >> (highest_bit - 1)) & 1;
+        let (mut ax, mut ay, mut bx, mut by, mut cx, mut cy) = if root_bit != 0 {
+            (0usize, 0usize, pow2, pow2, pow2, 0usize)
+        } else {
+            (pow2, pow2, 0usize, 0usize, 0usize, pow2)
+        };
+        if highest_bit >= 2 {
+            let mut mask = 1usize << (highest_bit - 2);
+            while mask > 0 {
+                let mx = (ax + bx) >> 1;
+                let my = (ay + by) >> 1;
+                if (id & mask) != 0 {
+                    // right child: (B, C, M)
+                    let (nbx, nby) = (cx, cy);
+                    ax = bx;
+                    ay = by;
+                    bx = nbx;
+                    by = nby;
+                    cx = mx;
+                    cy = my;
+                } else {
+                    // left child: (C, A, M)
+                    let (nax, nay) = (cx, cy);
+                    bx = ax;
+                    by = ay;
+                    ax = nax;
+                    ay = nay;
+                    cx = mx;
+                    cy = my;
+                }
+                mask >>= 1;
+            }
+        }
+        let mx = (ax + bx) >> 1;
+        let my = (ay + by) >> 1;
+        let interpolated = 0.5 * (terrain[ay * grid + ax] + terrain[by * grid + bx]);
+        let mid_idx = my * grid + mx;
+        let mut err = (terrain[mid_idx] - interpolated).abs();
+
+        if i < num_parent_triangles {
+            // Propagate children midpoint errors so subdivision is strictly monotonic & crack-free
+            let lmx = (ax + cx) >> 1;
+            let lmy = (ay + cy) >> 1;
+            let rmx = (bx + cx) >> 1;
+            let rmy = (by + cy) >> 1;
+            err = err
+                .max(errors[lmy * grid + lmx])
+                .max(errors[rmy * grid + rmx]);
+        }
+        errors[mid_idx] = errors[mid_idx].max(err);
+    }
+
+    // Top-down recursive RTIN mesh extraction
+    let mut vert_map = vec![u32::MAX; grid * grid];
+    let mut positions: Vec<[f32; 3]> = Vec::new();
+    let mut normals: Vec<[f32; 3]> = Vec::new();
+    let mut uvs: Vec<[f32; 2]> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+
+    let world = hf.scale.world_size_m;
+    let inv_g = 1.0 / (grid - 1) as f32;
+    let err_thresh = max_error_m.max(0.0);
+
+    struct EmitCtx<'a> {
+        hf: &'a HeightField,
+        terrain: &'a [f32],
+        errors: &'a [f32],
+        grid: usize,
+        world: f32,
+        inv_g: f32,
+        sx: f32,
+        sy: f32,
+        err_thresh: f32,
+        vert_map: &'a mut [u32],
+        positions: &'a mut Vec<[f32; 3]>,
+        normals: &'a mut Vec<[f32; 3]>,
+        uvs: &'a mut Vec<[f32; 2]>,
+        indices: &'a mut Vec<u32>,
+    }
+
+    impl<'a> EmitCtx<'a> {
+        fn get_or_add_vertex(&mut self, x: usize, y: usize) -> u32 {
+            let idx = y * self.grid + x;
+            let existing = self.vert_map[idx];
+            if existing != u32::MAX {
+                return existing;
+            }
+            let u = x as f32 * self.inv_g;
+            let v = y as f32 * self.inv_g;
+            let elev = self.terrain[idx];
+            let wx = (u - 0.5) * self.world;
+            let wz = (v - 0.5) * self.world;
+            let hfx = ((x as f32 * self.sx).round() as usize).min(self.hf.width - 1);
+            let hfy = ((y as f32 * self.sy).round() as usize).min(self.hf.height - 1);
+            let nrm = self.hf.normal_at(hfx, hfy);
+            let vid = self.positions.len() as u32;
+            self.vert_map[idx] = vid;
+            self.positions.push([wx, elev, wz]);
+            self.normals.push(nrm);
+            self.uvs.push([u, v]);
+            vid
+        }
+
+        fn process_tri(&mut self, ax: usize, ay: usize, bx: usize, by: usize, cx: usize, cy: usize) {
+            let mx = (ax + bx) >> 1;
+            let my = (ay + by) >> 1;
+            let can_split = (ax.abs_diff(bx) > 1) || (ay.abs_diff(by) > 1);
+            if can_split && self.errors[my * self.grid + mx] > self.err_thresh {
+                self.process_tri(cx, cy, ax, ay, mx, my);
+                self.process_tri(bx, by, cx, cy, mx, my);
+            } else {
+                let ia = self.get_or_add_vertex(ax, ay);
+                let ib = self.get_or_add_vertex(bx, by);
+                let ic = self.get_or_add_vertex(cx, cy);
+                // Ensure consistent upward-facing (+Y) CCW winding
+                let pa = self.positions[ia as usize];
+                let pb = self.positions[ib as usize];
+                let pc = self.positions[ic as usize];
+                let cross_y = (pb[2] - pa[2]) * (pc[0] - pa[0]) - (pb[0] - pa[0]) * (pc[2] - pa[2]);
+                if cross_y >= 0.0 {
+                    self.indices.extend_from_slice(&[ia, ib, ic]);
+                } else {
+                    self.indices.extend_from_slice(&[ia, ic, ib]);
+                }
+            }
+        }
+    }
+
+    let mut ctx = EmitCtx {
+        hf,
+        terrain: &terrain,
+        errors: &errors,
+        grid,
+        world,
+        inv_g,
+        sx,
+        sy,
+        err_thresh,
+        vert_map: &mut vert_map,
+        positions: &mut positions,
+        normals: &mut normals,
+        uvs: &mut uvs,
+        indices: &mut indices,
+    };
+
+    // Two root right-triangles covering the full square domain
+    ctx.process_tri(0, 0, pow2, pow2, pow2, 0);
+    ctx.process_tri(pow2, pow2, 0, 0, 0, pow2);
+
+    TerrainMesh {
+        positions,
+        normals,
+        uvs,
+        indices,
+        grid_size: grid,
+        max_error_m,
+    }
+}
+
+/// Writes Wavefront `.obj` mesh.
+pub fn write_obj(path: &Path, mesh: &TerrainMesh) -> io::Result<()> {
+    let mut f = BufWriter::new(File::create(path)?);
+    writeln!(f, "# Generated by strath RTIN watertight LOD mesher")?;
+    writeln!(
+        f,
+        "# vertices={} triangles={} max_error_m={:.2}",
+        mesh.vertex_count(),
+        mesh.triangle_count(),
+        mesh.max_error_m
+    )?;
+    for p in &mesh.positions {
+        writeln!(f, "v {:.3} {:.3} {:.3}", p[0], p[1], p[2])?;
+    }
+    for uv in &mesh.uvs {
+        writeln!(f, "vt {:.5} {:.5}", uv[0], uv[1])?;
+    }
+    for n in &mesh.normals {
+        writeln!(f, "vn {:.4} {:.4} {:.4}", n[0], n[1], n[2])?;
+    }
+    for tri in mesh.indices.chunks_exact(3) {
+        let a = tri[0] + 1;
+        let b = tri[1] + 1;
+        let c = tri[2] + 1;
+        writeln!(f, "f {a}/{a}/{a} {b}/{b}/{b} {c}/{c}/{c}")?;
+    }
+    Ok(())
+}
+
+/// Writes OpenUSD ASCII `.usda` mesh (Houdini Solaris / UE5 / USDView compatible).
+pub fn write_usda(path: &Path, mesh: &TerrainMesh) -> io::Result<()> {
+    let mut f = BufWriter::new(File::create(path)?);
+    writeln!(f, "#usda 1.0")?;
+    writeln!(f, "(")?;
+    writeln!(f, "    defaultPrim = \"TerrainRoot\"")?;
+    writeln!(f, "    metersPerUnit = 1")?;
+    writeln!(f, "    upAxis = \"Y\"")?;
+    writeln!(f, ")\n")?;
+    writeln!(f, "def Xform \"TerrainRoot\" {{")?;
+    writeln!(f, "    def Mesh \"Terrain\" {{")?;
+
+    let tri_count = mesh.triangle_count();
+    write!(f, "        int[] faceVertexCounts = [")?;
+    for i in 0..tri_count {
+        if i > 0 {
+            write!(f, ",")?;
+        }
+        write!(f, "3")?;
+    }
+    writeln!(f, "]")?;
+
+    write!(f, "        int[] faceVertexIndices = [")?;
+    for (i, &idx) in mesh.indices.iter().enumerate() {
+        if i > 0 {
+            write!(f, ",")?;
+        }
+        write!(f, "{idx}")?;
+    }
+    writeln!(f, "]")?;
+
+    write!(f, "        point3f[] points = [")?;
+    for (i, p) in mesh.positions.iter().enumerate() {
+        if i > 0 {
+            write!(f, ",")?;
+        }
+        write!(f, "({:.3},{:.3},{:.3})", p[0], p[1], p[2])?;
+    }
+    writeln!(f, "]")?;
+
+    write!(f, "        normal3f[] normals = [")?;
+    for (i, n) in mesh.normals.iter().enumerate() {
+        if i > 0 {
+            write!(f, ",")?;
+        }
+        write!(f, "({:.4},{:.4},{:.4})", n[0], n[1], n[2])?;
+    }
+    writeln!(f, "] ( interpolation = \"vertex\" )")?;
+
+    write!(f, "        texCoord2f[] primvars:st = [")?;
+    for (i, uv) in mesh.uvs.iter().enumerate() {
+        if i > 0 {
+            write!(f, ",")?;
+        }
+        write!(f, "({:.5},{:.5})", uv[0], uv[1])?;
+    }
+    writeln!(f, "] ( interpolation = \"vertex\" )")?;
+
+    writeln!(f, "        uniform token subdivisionScheme = \"none\"")?;
+    writeln!(f, "    }}")?;
+    writeln!(f, "}}")?;
+    Ok(())
+}
+
+/// Encodes a spec-compliant binary glTF 2.0 `.glb` file (`POSITION`, `NORMAL`, `TEXCOORD_0`, `UINT32` indices).
+pub fn encode_glb(mesh: &TerrainMesh) -> Vec<u8> {
+    let mut bin: Vec<u8> = Vec::with_capacity(
+        mesh.positions.len() * 12
+            + mesh.normals.len() * 12
+            + mesh.uvs.len() * 8
+            + mesh.indices.len() * 4
+            + 16,
+    );
+
+    let mut min_p = [f32::INFINITY; 3];
+    let mut max_p = [f32::NEG_INFINITY; 3];
+    let pos_off = 0usize;
+    for p in &mesh.positions {
+        for k in 0..3 {
+            min_p[k] = min_p[k].min(p[k]);
+            max_p[k] = max_p[k].max(p[k]);
+            bin.extend_from_slice(&p[k].to_le_bytes());
+        }
+    }
+    let pos_len = bin.len() - pos_off;
+
+    let nrm_off = bin.len();
+    for n in &mesh.normals {
+        for &c in n {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    let nrm_len = bin.len() - nrm_off;
+
+    let uv_off = bin.len();
+    for uv in &mesh.uvs {
+        bin.extend_from_slice(&uv[0].to_le_bytes());
+        bin.extend_from_slice(&uv[1].to_le_bytes());
+    }
+    let uv_len = bin.len() - uv_off;
+
+    let idx_off = bin.len();
+    for &i in &mesh.indices {
+        bin.extend_from_slice(&i.to_le_bytes());
+    }
+    let idx_len = bin.len() - idx_off;
+
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+
+    let vcount = mesh.positions.len();
+    let icount = mesh.indices.len();
+    let json_str = format!(
+        concat!(
+            "{{\"asset\":{{\"version\":\"2.0\",\"generator\":\"strath\"}},",
+            "\"scene\":0,\"scenes\":[{{\"nodes\":[0]}}],",
+            "\"nodes\":[{{\"mesh\":0,\"name\":\"StrathTerrain\"}}],",
+            "\"meshes\":[{{\"name\":\"StrathTerrain\",\"primitives\":[{{\"attributes\":{{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2}},\"indices\":3,\"mode\":4}}]}}],",
+            "\"buffers\":[{{\"byteLength\":{}}}],",
+            "\"bufferViews\":[",
+            "{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":{},\"target\":34962}},",
+            "{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":{},\"target\":34962}},",
+            "{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":{},\"target\":34962}},",
+            "{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":{},\"target\":34963}}",
+            "],\"accessors\":[",
+            "{{\"bufferView\":0,\"componentType\":5126,\"count\":{},\"type\":\"VEC3\",\"min\":[{:.4},{:.4},{:.4}],\"max\":[{:.4},{:.4},{:.4}]}},",
+            "{{\"bufferView\":1,\"componentType\":5126,\"count\":{},\"type\":\"VEC3\"}},",
+            "{{\"bufferView\":2,\"componentType\":5126,\"count\":{},\"type\":\"VEC2\"}},",
+            "{{\"bufferView\":3,\"componentType\":5125,\"count\":{},\"type\":\"SCALAR\"}}",
+            "]}}"
+        ),
+        bin.len(),
+        pos_off,
+        pos_len,
+        nrm_off,
+        nrm_len,
+        uv_off,
+        uv_len,
+        idx_off,
+        idx_len,
+        vcount,
+        min_p[0],
+        min_p[1],
+        min_p[2],
+        max_p[0],
+        max_p[1],
+        max_p[2],
+        vcount,
+        vcount,
+        icount
+    );
+
+    let mut json_bytes = json_str.into_bytes();
+    while !json_bytes.len().is_multiple_of(4) {
+        json_bytes.push(b' ');
+    }
+
+    let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+    let mut glb = Vec::with_capacity(total_len);
+    glb.extend_from_slice(b"glTF");
+    glb.extend_from_slice(&2u32.to_le_bytes());
+    glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+
+    // JSON chunk (0x4E4F534A)
+    glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+    glb.extend_from_slice(&json_bytes);
+
+    // BIN chunk (0x004E4942)
+    glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+    glb.extend_from_slice(&bin);
+    glb
+}
+
+/// Writes binary glTF 2.0 `.glb` to disk.
+pub fn write_glb(path: &Path, mesh: &TerrainMesh) -> io::Result<()> {
+    let bytes = encode_glb(mesh);
+    let mut f = BufWriter::new(File::create(path)?);
+    f.write_all(&bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::field::WorldScale;
+    use crate::noise::FractalParams;
+    use crate::tectonics::{BlendMode, apply_ridged};
+
+    #[test]
+    fn rtin_lod_meshes_are_strictly_watertight_across_error_levels() {
+        let mut hf = HeightField::new(129, 129, WorldScale::default());
+        apply_ridged(&mut hf, FractalParams::default(), 2.3, 2100.0, BlendMode::Replace);
+
+        let lod0 = build_rtin_lod_mesh(&hf, 2.0, 129);
+        let lod1 = build_rtin_lod_mesh(&hf, 12.0, 129);
+        let lod2 = build_rtin_lod_mesh(&hf, 35.0, 129);
+
+        lod0.verify_watertight().expect("LOD0 must be watertight");
+        lod1.verify_watertight().expect("LOD1 must be watertight");
+        lod2.verify_watertight().expect("LOD2 must be watertight");
+
+        assert!(lod0.triangle_count() > lod1.triangle_count());
+        assert!(lod1.triangle_count() > lod2.triangle_count());
+        assert!(lod2.triangle_count() >= 2);
+    }
+
+    #[test]
+    fn glb_obj_usda_exporters_produce_valid_headers() {
+        let mut hf = HeightField::new(33, 33, WorldScale::default());
+        apply_ridged(&mut hf, FractalParams::default(), 2.0, 1000.0, BlendMode::Replace);
+        let mesh = build_rtin_lod_mesh(&hf, 8.0, 33);
+        mesh.verify_watertight().unwrap();
+
+        let glb = encode_glb(&mesh);
+        assert_eq!(&glb[0..4], b"glTF");
+        assert_eq!(u32::from_le_bytes([glb[4], glb[5], glb[6], glb[7]]), 2);
+        assert_eq!(
+            u32::from_le_bytes([glb[8], glb[9], glb[10], glb[11]]) as usize,
+            glb.len()
+        );
+
+        let tmp_usda = std::env::temp_dir().join("strath_test_v07.usda");
+        let tmp_obj = std::env::temp_dir().join("strath_test_v07.obj");
+        write_usda(&tmp_usda, &mesh).unwrap();
+        write_obj(&tmp_obj, &mesh).unwrap();
+        let usda_text = std::fs::read_to_string(&tmp_usda).unwrap();
+        let obj_text = std::fs::read_to_string(&tmp_obj).unwrap();
+        let _ = std::fs::remove_file(&tmp_usda);
+        let _ = std::fs::remove_file(&tmp_obj);
+        assert!(usda_text.starts_with("#usda 1.0"));
+        assert!(usda_text.contains("def Mesh \"Terrain\""));
+        assert!(obj_text.contains("v ") && obj_text.contains("f "));
+    }
+}

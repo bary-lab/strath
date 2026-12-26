@@ -57,3 +57,8 @@
   - 基于海拔、坡度、Laplacian 曲率、太阳朝向日照（Insolation）、地形湿润指数（TWI）、沉积/冲刷、岩性硬度，自动生成严格归一化（$\sum w = 1$）的 **8 通道语义 Biome Splatmap**（雪/冰、悬崖岩、高山草甸/石南/灌丛、针叶林/热带林、碎石坡/河滩砂石、湿地/泥炭/河岸、沉积岩阶/火山玄武岩、水体），内置 `Alpine` / `Canyon` / `Volcanic` / `Highland` 4 大生态主题。
   - 实现 $O(N)$ 网格加速 **Bridson Poisson-Disk Sampling** 植被/漂砾点云散布（严格最小间距、坡度过滤、避水避雪）。
 - **验证**：17/17 单元测试通过（全主题权重归一化、泊松盘最小间距与避水校验）、`clippy -D warnings` 零警告。
+
+## `v0.7.0` — 全工业格式资产直出与 RTIN 水密自适应 LOD 网格
+- 新增 [`src/io/raster.rs`](./src/io/raster.rs)：纯 Rust 零重依赖导出 **16-bit PNG**、**16-bit RAW `.r16`**（UE5/Unity 标准）、**32-bit Float OpenEXR 2.0 `.exr`**（绝对米制浮点无量化损失）、切线空间法线图 PNG、8 通道 Biome Splatmap RGBA PNG、泊松盘植被 `.csv` 与河道矢量 `.geojson`。
+- 新增 [`src/io/mesh.rs`](./src/io/mesh.rs)：基于 Evans (1997) / Martini 的自底向上误差传播 **RTIN 自适应 LOD 网格简化器**，内置拓扑水密验证器（内部边严格共享 2 次、零 T-junction 裂缝、零退化三角形），直出二进制 **glTF 2.0 `.glb`**、Wavefront **`.obj`** 与 OpenUSD **`.usda`**。
+- **验证**：21/21 单元测试通过（LOD0/LOD1/LOD2 全部拓扑水密校验通过、EXR/R16/GLB/OBJ/USDA 格式头与载荷校验通过）、`clippy -D warnings` 零警告。
