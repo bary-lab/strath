@@ -147,3 +147,11 @@
   - 畸形 DSL、零迭代边界参数、MCP 非法 JSON / 未知方法 / 未初始化调用错误处理检验。
   - 真实二进制子进程 CLI（`info / eval --autofix`）与 stdio 管道 MCP 协议交互集成测试。
 - **验证**：Full(GPU) & Lite(CPU) 双模式 **33/33** 测试全绿、`RUSTFLAGS="-D warnings"` + `clippy --all-targets -- -D warnings` 零警告。
+
+## `v2.0.0` — 正式里程碑发布：中英文双语文档与全栈最终核验
+- 新增专业级英文主文档 [`README.md`](./README.md) 与简体中文镜像文档 [`README.zh-CN.md`](./README.zh-CN.md)，全面呈现 4 幅 2K / 1600×900 电影级实拍大片预览、竞品对比、系统架构、1K/2K/4K 实测基准表、精简 DSL 与 Slim 5 MCP 工具手册。
+- **终极全栈核验**：
+  - Full(GPU) & Lite(CPU) 双模式 `RUSTFLAGS="-D warnings" cargo test`：**33/33** 测试全绿。
+  - Full(GPU) & Lite(CPU) 双模式 `cargo clippy --all-targets -- -D warnings`：零警告。
+  - 双档 `release-lite` 单文件体量核验：`lite` **556 KB** (`<= 1.2 MB`)、`full (wgpu Metal)` **1.98 MiB** (`<= 4.0 MB`)。
+  - 严守红线：所有产物与全部 20 个版本提交/标签严格保留在本地，无任何远程仓库配置。
