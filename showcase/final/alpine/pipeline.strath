@@ -1,0 +1,15 @@
+world res=2048 size=9600 max_h=3050 sea=0 tileable=false seed=42
+| ridged freq=1.35 oct=8 lac=2.08 gain=0.52 sharp=2.45 amp=1850 mode=replace
+| swiss freq=2.2 oct=7 lac=2.10 gain=0.52 warp=0.25 amp=780 mode=add
+| tectonic plates=2 uplift=880 fault=180 warp=0.26
+| warp freq=1.25 oct=3 strength=0.11
+| glacial_valley depth=940 width=0.23 bend=0.14
+| normalize min=220 max=3080
+| erode_glacial snowline=1500 strength=0.78 iters=24
+| erode_sw iters=240 rain=0.022 evap=0.015 kc=5.2 ks=0.42 kd=0.30
+| erode_drop count=3200000 radius=3 inertia=0.26 cap=9.2 erode=0.40
+| ridged freq=9.5 oct=4 lac=2.18 gain=0.50 sharp=2.3 amp=115 mode=add
+| thermal iters=60 talus=32 rock=56 rate=0.34
+| hydro fill_lakes=true min_lake=6.0 max_lake=95 min_flow=520 carve=16 wf_slope=36 wf_flow=4200
+| biome theme=alpine snowline=0.42 timberline=0.44 moisture=1.18
+| scatter min_dist=36 max=14000

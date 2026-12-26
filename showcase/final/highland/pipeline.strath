@@ -1,0 +1,12 @@
+world res=2048 size=7800 max_h=1180 sea=0 tileable=false seed=519
+| highland relief=1120
+| swiss freq=2.4 oct=6 lac=2.10 gain=0.46 warp=0.12 amp=95 mode=add
+| strata bands=8 terrace=0.26 tilt_x=45 tilt_y=30 fold=42 contrast=0.55
+| warp freq=1.4 oct=3 strength=0.055
+| normalize min=95 max=1160
+| erode_sw iters=240 rain=0.028 evap=0.012 kc=4.6 ks=0.34 kd=0.34
+| erode_drop count=3200000 radius=4 inertia=0.32 cap=6.4 erode=0.25
+| thermal iters=54 talus=30 rock=54 rate=0.32
+| hydro fill_lakes=true min_lake=3.5 max_lake=140 min_flow=340 carve=16 wf_slope=20 wf_flow=820
+| biome theme=highland snowline=0.96 timberline=0.40 moisture=1.78
+| scatter min_dist=34 max=14000

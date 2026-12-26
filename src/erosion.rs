@@ -97,7 +97,7 @@ pub fn erode_shallow_water_cpu(hf: &mut HeightField, cfg: ShallowWaterConfig) {
     // Normalize pipe acceleration into grid-independent physical stability
     let pipe_accel = dt * cfg.gravity / cell_m.max(1.0);
     // Scale erosion depth gracefully relative to vertical relief so 512..4096 grids look physically consistent
-    let max_step_cut = (cell_m * 0.22).max(0.4);
+    let max_step_cut = (cell_m * 0.12).max(0.25);
 
     for _iter in 0..cfg.iterations {
         // 1. Rainfall & total surface height (bedrock + sediment + water)
@@ -312,8 +312,8 @@ pub fn erode_shallow_water_cpu(hf: &mut HeightField, cfg: ShallowWaterConfig) {
                 let grad_len = (dhdx * dhdx + dhdy * dhdy).sqrt();
                 let sin_alpha = (grad_len / (1.0 + grad_len * grad_len).sqrt()).max(cfg.min_slope);
                 let speed = (vel_x[i] * vel_x[i] + vel_y[i] * vel_y[i]).sqrt();
-                // Shallow-water modulation prevents dry cells from carving and deep lakes from scouring bottoms
-                let depth_factor = (d / (d + 0.04)).min(1.0) * (1.0 / (1.0 + (d * 0.25).powi(2)));
+                // Shallow-water modulation: flowing shallow streams carve, deep standing pools deposit instead of drilling potholes
+                let depth_factor = (d / (d + 0.05)).min(1.0) / (1.0 + (d * 0.72).powi(2));
                 let cap = cfg.capacity * sin_alpha * speed * depth_factor;
 
                 if cap > susp[i] {

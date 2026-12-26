@@ -1,0 +1,13 @@
+world res=2048 size=8600 max_h=1450 sea=0 tileable=false seed=307
+| ridged freq=2.2 oct=6 lac=2.10 gain=0.50 sharp=1.95 amp=260 mode=replace
+| volcano cx=0.45 cy=0.48 radius=0.33 height=1360 crater=0.22 depth=0.36 ribs=0.24
+| volcano cx=0.77 cy=0.31 radius=0.14 height=520 crater=0.18 depth=0.28 ribs=0.16
+| warp freq=1.7 oct=3 strength=0.055
+| island sea_floor=-180 shelf=-9 radius=0.35
+| erode_sw iters=240 rain=0.024 evap=0.014 kc=5.0 ks=0.44 kd=0.32
+| erode_drop count=3200000 radius=3 inertia=0.24 cap=8.8 erode=0.40
+| erode_coastal band=26 strength=0.72 iters=20
+| thermal iters=60 talus=31 rock=52 rate=0.34
+| hydro fill_lakes=true min_lake=12.0 max_lake=420 min_flow=520 carve=10 wf_slope=45 wf_flow=99999999
+| biome theme=volcanic snowline=1.35 timberline=0.72 moisture=1.55
+| scatter min_dist=32 max=15000

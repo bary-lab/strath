@@ -126,3 +126,9 @@
 - **精确缺陷修复 ([`src/tectonics.rs`](./src/tectonics.rs) & [`src/dsl.rs`](./src/dsl.rs))**：修复 `v1.5.0` 审片发现的 `apply_river_or_loch_basin` 中 `smoothstep` 边缘参数倒置导致的悬崖大坑 bug，增加海平面下界保护并将 `loch` 置于热力平滑之前，确保湖岸丝滑自然；将 `volcanic` 的 `max_lake` 放宽至 `420m` 以蓄满主破火山口蓝宝石湖。
 - **GPU Compute 批吞吐优化 ([`src/gpu.rs`](./src/gpu.rs))**：将浅水与热力 WGSL CommandEncoder 单批提交提升至 64 步、GPU 粒子雨滴波次提升至 65,536 颗，显著降低 2K/4K CPU-GPU 同步开销。
 - **验证**：27/27 测试通过、`clippy -D warnings` 零警告，复核 `highland` 与 `volcanic` 航拍图。
+
+## `v1.7.0` — 浅水深潭防锅穴物理修正与 2K / 1600×900 电影级四连大片终极渲染
+- **流体物理修正 ([`src/erosion.rs`](./src/erosion.rs) & [`src/gpu.rs`](./src/gpu.rs))**：强化浅水方程 `depth_factor` 在深水潭中的衰减（`1 / (1 + (0.72 d)^2)`）并收紧单步最大下切 `max_step_cut`，彻底根除湿地与缓谷中的深水旋涡锅穴，同时保持山坡锐利侵蚀沟壑。
+- **苏格兰高地天然冰碛湖 ([`src/tectonics.rs`](./src/tectonics.rs) & [`src/dsl.rs`](./src/dsl.rs))**：以自然冰碛围堰与湿地水网替代人工椭圆坑，`highland` 地貌审计评分达 **100/100**。
+- **终极四连大片制作 (`showcase/final/`)**：全部 4 大电影级地貌（阿尔卑斯雪峰冰川峡谷、大峡谷红岩沉积层与蜿蜒河道、火山群岛礁湖与海岸侵蚀、苏格兰高地湿地瀑布）全部升级至 **2048×2048 GPU 物理侵蚀模拟 + 1600×900 超清 3D 航拍透视图 + 900×900 卫星正射图 + 900×900 四联诊断图**，并全套通过水密 LOD 网格导出与肉眼审片验收。
+- **验证**：27/27 单元测试通过、`clippy -D warnings` 零警告。

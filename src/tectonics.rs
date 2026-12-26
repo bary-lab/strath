@@ -547,38 +547,34 @@ pub struct LochConfig {
     pub seed: u32,
 }
 
-/// Carves a continuous, smooth-bottomed Scottish Loch / valley lake basin with a subtle natural
-/// moraine rim so Priority-Flood always fills a single cohesive mirror lake rather than fragmented puddles.
+/// Carves a continuous, gently sloping Scottish Loch / valley lake basin anchored to the lowest
+/// natural perimeter elevation so there is NEVER an artificial cliff wall and Priority-Flood
+/// fills a single cohesive mirror lake.
 pub fn apply_river_or_loch_basin(hf: &mut HeightField, cfg: LochConfig) {
     let w = hf.width;
     let h = hf.height;
     let p = FractalParams {
-        freq: 2.6,
+        freq: 2.4,
         octaves: 3,
         lacunarity: 2.0,
         gain: 0.5,
         seed: cfg.seed,
         tileable: hf.scale.tileable,
     };
-    let center_x = ((cfg.cx * (w - 1) as f32).round() as usize).min(w - 1);
-    let center_y = ((cfg.cy * (h - 1) as f32).round() as usize).min(h - 1);
-    // Compute average elevation around the lake perimeter to establish a realistic natural water table
-    let mut perim_sum = 0.0f32;
-    let mut perim_cnt = 0usize;
-    for k in 0..32 {
-        let ang = (k as f32 / 32.0) * std::f32::consts::TAU;
-        let px = ((cfg.cx + ang.cos() * cfg.rx) * (w - 1) as f32).clamp(0.0, (w - 1) as f32) as usize;
-        let py = ((cfg.cy + ang.sin() * cfg.ry) * (h - 1) as f32).clamp(0.0, (h - 1) as f32) as usize;
-        perim_sum += hf.elevation(px, py);
-        perim_cnt += 1;
+    let sea_floor_guard = hf.scale.sea_level_m + 14.0;
+    // Measure minimum & 25th-percentile rim height along perimeter so water sits naturally in the valley floor
+    let mut rim_samples = Vec::with_capacity(48);
+    for k in 0..48 {
+        let ang = (k as f32 / 48.0) * std::f32::consts::TAU;
+        let px = ((cfg.cx + ang.cos() * cfg.rx * 1.1) * (w - 1) as f32)
+            .clamp(0.0, (w - 1) as f32) as usize;
+        let py = ((cfg.cy + ang.sin() * cfg.ry * 1.1) * (h - 1) as f32)
+            .clamp(0.0, (h - 1) as f32) as usize;
+        rim_samples.push(hf.elevation(px, py));
     }
-    let avg_rim = if perim_cnt > 0 {
-        perim_sum / perim_cnt as f32
-    } else {
-        hf.elevation(center_x, center_y)
-    };
-    let sea_floor_guard = hf.scale.sea_level_m + 12.0;
-    let target_surf = (avg_rim + cfg.water_level_bias_m).max(sea_floor_guard + cfg.max_depth_m + 8.0);
+    rim_samples.sort_by(|a, b| a.total_cmp(b));
+    let natural_water_level = (rim_samples[rim_samples.len() / 4] + cfg.water_level_bias_m)
+        .max(sea_floor_guard + cfg.max_depth_m + 6.0);
 
     for y in 0..h {
         let v = y as f32 / (h - 1).max(1) as f32;
@@ -586,24 +582,31 @@ pub fn apply_river_or_loch_basin(hf: &mut HeightField, cfg: LochConfig) {
             let u = x as f32 / (w - 1).max(1) as f32;
             let dx = (u - cfg.cx) / cfg.rx.max(0.02);
             let dy = (v - cfg.cy) / cfg.ry.max(0.02);
-            let r = (dx * dx + dy * dy).sqrt() + fbm(u * 2.0, v * 2.0, p) * 0.22;
-            if r < 1.65 {
+            let r = (dx * dx + dy * dy).sqrt() + fbm(u * 2.2, v * 2.2, p) * 0.24;
+            if r < 1.85 {
                 let i = y * w + x;
                 let cur = hf.elevation_idx(i);
-                if r < 1.05 {
-                    let basin_t = 1.0 - smoothstep(0.05, 1.02, r);
-                    let bed_target = (target_surf - basin_t * cfg.max_depth_m).max(sea_floor_guard);
-                    let w_blend = 1.0 - smoothstep(0.62, 1.05, r);
-                    let new_h = cur * (1.0 - w_blend) + bed_target.min(cur) * w_blend;
-                    let delta = new_h - cur;
-                    hf.bedrock[i] += delta;
-                    hf.sediment[i] = hf.sediment[i].min(1.5);
+                if r < 1.0 {
+                    // Smooth bowl floor below natural water level (gently sloping shores, zero vertical walls)
+                    let depth_profile = (1.0 - r * r).powf(1.35);
+                    let bed_target =
+                        (natural_water_level - depth_profile * cfg.max_depth_m).max(sea_floor_guard);
+                    let shore_blend = 1.0 - smoothstep(0.68, 1.0, r);
+                    let target = cur.min(bed_target) * shore_blend + bed_target * (1.0 - shore_blend);
+                    // Only lower high bumps inside the lake footprint smoothly toward shore level
+                    let final_h = if cur > natural_water_level {
+                        cur * smoothstep(0.55, 1.0, r) + bed_target * (1.0 - smoothstep(0.55, 1.0, r))
+                    } else {
+                        target
+                    };
+                    hf.bedrock[i] += final_h - cur;
+                    hf.sediment[i] = hf.sediment[i].min(1.0);
                 } else {
-                    // Gentle natural moraine embankment around shoreline holds mirror lake cleanly
-                    let rim_t = 1.0 - smoothstep(1.05, 1.65, r);
-                    let min_rim = target_surf + 6.0 * rim_t;
-                    if cur < min_rim {
-                        hf.bedrock[i] += (min_rim - cur) * rim_t * 0.85;
+                    // Gently raise any low outlet notches around the rim to seal the lake organically
+                    let rim_t = 1.0 - smoothstep(1.0, 1.85, r);
+                    let seal_h = natural_water_level + 8.0 * (1.0 - smoothstep(1.0, 1.45, r));
+                    if cur < seal_h {
+                        hf.bedrock[i] += (seal_h - cur) * rim_t;
                     }
                 }
             }
@@ -770,23 +773,27 @@ pub fn apply_highland_escarpment(hf: &mut HeightField, relief_m: f32, seed: u32)
             // Deepened river glen funneling upper plateau runoff right across the escarpment cliffs!
             let glen_carve = (1.0 - smoothstep(0.015, 0.11, glen_dist)) * 0.11;
 
-            // Scenic Highland Loch basin nestled in the lower strath (v ~ 0.66..0.82)
-            let lx = (u - 0.50) / 0.18;
-            let ly = (v - 0.72) / 0.11;
-            let loch_r = (lx * lx + ly * ly).sqrt() + fbm(u * 2.5, v * 2.5, macro_p) * 0.22;
-            let loch_basin = (1.0 - smoothstep(0.45, 1.05, loch_r)) * 0.10;
+            // Organic winding Highland Loch basin nestled naturally in the lower strath (v ~ 0.68..0.84)
+            let lx = (warp_u - 0.50) / 0.21;
+            let ly = (warp_v - 0.74) / 0.10;
+            let loch_r = (lx * lx + ly * ly).sqrt() + fbm(u * 2.8, v * 2.8, macro_p) * 0.34;
+            let loch_basin = (1.0 - smoothstep(0.25, 1.05, loch_r)).powf(1.4) * 0.085;
+            // Subtle glacial terminal moraine lip downstream of the loch (v ~ 0.85..0.95) so water naturally pools
+            let moraine_lip = (-(warp_v - 0.89).powi(2) / (0.065 * 0.065)).exp()
+                * (1.0 - smoothstep(0.16, 0.38, glen_dist))
+                * 0.042;
 
             // Majestic flanking Highland Munros rising smoothly on west & east sides of the strath
             let flank_peaks = smoothstep(0.10, 0.40, glen_dist)
-                * (0.45 * ridged_multifractal(u, v, crag_p, 1.95)
+                * (0.46 * ridged_multifractal(u, v, crag_p, 1.95)
                     + 0.30 * swiss_turbulence(u, v, crag_p, 0.18))
-                * (1.0 - 0.35 * smoothstep(0.75, 1.0, v));
+                * (1.0 - 0.32 * smoothstep(0.75, 1.0, v));
 
-            // Smooth wetland strath floor (suppresses pitted noise craters in the lower valley!)
-            let valley_flat_mask = smoothstep(0.06, 0.24, glen_dist)
-                * (1.0 - 0.55 * smoothstep(0.56, 0.88, v));
-            let moor_undulation = (fbm(u, v, crag_p) * 0.5 + 0.5) * 0.055 * (0.35 + 0.65 * valley_flat_mask);
-            let h_norm = (base_tier + flank_peaks + moor_undulation - glen_carve - loch_basin).max(0.02);
+            // Smooth wetland strath floor (zero pitted craters inside the valley & loch!)
+            let valley_flat_mask = smoothstep(0.08, 0.28, glen_dist)
+                * (1.0 - 0.72 * smoothstep(0.54, 0.90, v));
+            let moor_undulation = (fbm(u, v, crag_p) * 0.5 + 0.5) * 0.050 * (0.20 + 0.80 * valley_flat_mask);
+            let h_norm = (base_tier + flank_peaks + moor_undulation + moraine_lip - glen_carve - loch_basin).max(0.04);
             *cell = h_norm * relief_m;
         }
     });

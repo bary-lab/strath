@@ -1,0 +1,18 @@
+{
+  "resolution": [2048, 2048],
+  "score": 88,
+  "non_finite_count": 0,
+  "elevation_m": {"min": 320.87, "max": 1881.82, "relief": 1560.95},
+  "slope_histogram_pct": {"flat_0_15": 20.86, "gentle_15_30": 20.13, "steep_30_45": 28.73, "cliff_gt_45": 30.28},
+  "mean_slope_deg": 33.73,
+  "spike_count": 0,
+  "tileable": false,
+  "seam_error_m": {"max": 993.6088, "rms": 361.0574},
+  "walkable_ratio": 0.4374,
+  "walkable_connectivity": 0.1745,
+  "water_ratio": 0.0551,
+  "water_connectivity": 0.8292,
+  "quant16_step_m": 0.02382,
+  "issues": ["fragmented walkable zones (largest connected component 17.4%)"],
+  "fixes_applied": ["despiked 2 anomalous single-pixel spikes"]
+}

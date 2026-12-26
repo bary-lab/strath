@@ -317,7 +317,7 @@ fn sw_water_vel_erode(@builtin(global_invocation_id) gid: vec3<u32>) {
         let gl = sqrt(dhdx * dhdx + dhdy * dhdy);
         let sin_a = max(gl / sqrt(1.0 + gl * gl), p.min_slope);
         let speed = sqrt(vx * vx + vy * vy);
-        let depth_factor = min(d_new / (d_new + 0.04), 1.0) / (1.0 + pow(d_new * 0.25, 2.0));
+        let depth_factor = min(d_new / (d_new + 0.05), 1.0) / (1.0 + pow(d_new * 0.72, 2.0));
         let cap = p.capacity * sin_a * speed * depth_factor;
 
         if (cap > susp) {
@@ -1046,7 +1046,7 @@ fn droplet_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
             erosion_rate: cfg.erosion_rate,
             deposition_rate: cfg.deposition_rate,
             min_slope: cfg.min_slope,
-            max_step_cut: (cell_m * 0.22).max(0.4),
+            max_step_cut: (cell_m * 0.12).max(0.25),
             _pad0: 0.0,
             _pad1: 0.0,
             _pad2: 0.0,
