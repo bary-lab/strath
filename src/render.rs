@@ -77,18 +77,18 @@ impl AerialConfig {
             BiomeTheme::Volcanic => Self {
                 width,
                 height,
-                // Sweeping oblique aerial framing the entire archipelago, turquoise coral barrier reef, sandy motu & emerald caldera volcano
-                cam_uv: [1.02, 1.02],
+                // Elevated panoramic oblique framing the emerald caldera island, emergent white coral barrier motu, turquoise lagoon & satellite islet
+                cam_uv: [1.06, 1.08],
                 cam_alt_m: 0.0,
-                cam_relief_ratio: 1.28,
-                look_uv: [0.49, 0.48],
-                look_alt_bias_m: -120.0,
+                cam_relief_ratio: 1.52,
+                look_uv: [0.50, 0.49],
+                look_alt_bias_m: -160.0,
                 fov_deg: 38.0,
-                sun_elev_deg: 27.0,
+                sun_elev_deg: 28.0,
                 sun_azimuth_deg: 138.0,
-                haze_density: 0.28,
-                valley_mist: 0.10,
-                exposure: 1.06,
+                haze_density: 0.26,
+                valley_mist: 0.08,
+                exposure: 1.08,
             },
             BiomeTheme::Highland => Self {
                 width,
@@ -474,9 +474,10 @@ impl<'a> RenderScene<'a> {
         let wear_norm = (wear / (self.max_wear * 0.25 + 1.0)).clamp(0.0, 1.0);
         let dep_norm = (dep / (dep + 8.0)).clamp(0.0, 1.0);
 
-        // Multi-scale analytical micro-rock detail + vertical strata variation
-        let (m1, mdx1, mdy1) = gradient_noise_2d_deriv(u * 42.0, v * 42.0, 991, 0);
-        let (m2, mdx2, mdy2) = gradient_noise_2d_deriv(u * 125.0, v * 125.0, 1483, 0);
+        // Multi-scale analytical micro-rock detail + forest canopy stipple + vertical strata variation
+        let (m1, mdx1, mdy1) = gradient_noise_2d_deriv(u * 46.0, v * 46.0, 991, 0);
+        let (m2, mdx2, mdy2) = gradient_noise_2d_deriv(u * 140.0, v * 140.0, 1483, 0);
+        let (canopy_n, cdx, cdy) = gradient_noise_2d_deriv(u * 320.0, v * 320.0, 2719, 0);
         let micro = m1 * 0.65 + m2 * 0.35;
         let strata_phase = h_solid * 0.048 + m1 * 1.35 + (u - 0.5) * 3.8 - (v - 0.5) * 2.4;
         let strata_band = ((strata_phase.sin() * 0.5 + 0.5) * 0.58
@@ -550,17 +551,37 @@ impl<'a> RenderScene<'a> {
             }
         };
 
-        // Tactile rock normal bump (stronger on exposed rock/cliffs, smoother on snow & sand)
-        let rock_rough = (bw[1] + bw[6] + bw[4] * 0.5).clamp(0.15, 1.0);
-        let bump_s = 0.065 * rock_rough;
+        // Tactile rock normal bump + granular conifer/rainforest canopy micro-bump!
+        let rock_rough = (bw[1] + bw[6] + bw[4] * 0.45).clamp(0.12, 1.0);
+        let canopy_weight = (bw[3] + bw[2] * 0.25).clamp(0.0, 1.0);
+        let bump_s = 0.072 * rock_rough;
+        let canopy_s = 0.11 * canopy_weight;
         let nrm = Vec3(
-            base_nrm.0 - (mdx1 * 0.55 + mdx2 * 0.45) * bump_s,
+            base_nrm.0 - (mdx1 * 0.55 + mdx2 * 0.45) * bump_s - cdx * canopy_s,
             base_nrm.1,
-            base_nrm.2 - (mdy1 * 0.55 + mdy2 * 0.45) * bump_s,
+            base_nrm.2 - (mdy1 * 0.55 + mdy2 * 0.45) * bump_s - cdy * canopy_s,
         )
         .norm();
 
-        let shadow = self.soft_shadow(hit.add(Vec3(0.0, 1.8, 0.0)), sun);
+        // Large-scale passing cumulus cloud shadow modulation (gives authentic National Geographic dappled sunlight!)
+        let cloud_p = FractalParams {
+            freq: 2.3,
+            octaves: 3,
+            lacunarity: 2.05,
+            gain: 0.5,
+            seed: 881,
+            tileable: false,
+        };
+        let cloud_n = fbm(u + 0.18, v + 0.12, cloud_p) * 0.5 + 0.5;
+        let cloud_dark = match theme {
+            BiomeTheme::Highland => 0.46,
+            BiomeTheme::Alpine => 0.30,
+            BiomeTheme::Volcanic => 0.24,
+            BiomeTheme::Canyon => 0.18,
+        };
+        let cloud_shadow = 1.0 - smoothstep(0.56, 0.80, cloud_n) * cloud_dark;
+
+        let shadow = self.soft_shadow(hit.add(Vec3(0.0, 1.8, 0.0)), sun) * cloud_shadow;
 
         // Golden-hour high-contrast lighting: warm crisp direct sunlight vs cool deep sky fill
         let (sun_col, sky_fill, bounce_col) = match theme {
@@ -667,9 +688,10 @@ impl<'a> RenderScene<'a> {
         let dry_sum = (1.0 - bw[7]).max(0.05);
         albedo = albedo.mul(1.0 / dry_sum);
 
-        // Erosion wear darkens carved gully channels for crisp micro-relief readability; deposition subtly lightens alluvial fans
+        // Erosion wear darkens carved gully channels; canopy stipple adds realistic tree-crown depth
         albedo = albedo.mul(1.0 - wear_norm * 0.22 * (1.0 - bw[0]));
-        albedo = albedo.lerp(c_sand, dep_norm * 0.16 * (1.0 - bw[0]));
+        albedo = albedo.mul(1.0 + canopy_n * 0.18 * canopy_weight);
+        albedo = albedo.lerp(c_sand, dep_norm * 0.15 * (1.0 - bw[0]));
 
         // Wetness darkening near shoreline & riverbanks
         let near_shore = if h_solid >= sea && h_solid < sea + 6.0 {
@@ -699,20 +721,20 @@ impl<'a> RenderScene<'a> {
             lit = lit.add(sun_col.mul(snow_spec));
         }
 
-        // Flowing river ribbon with emerald/glacier tint & glossy sky reflection
-        if bw[7] > 0.08 && h_solid >= sea {
-            let river_t = smoothstep(0.08, 0.60, bw[7]);
+        // Flowing river ribbon with deep natural alpine/emerald tint & glossy sky reflection (never neon cyan!)
+        if bw[7] > 0.12 && h_solid >= sea {
+            let river_t = smoothstep(0.12, 0.65, bw[7]);
             let r_col = match theme {
-                BiomeTheme::Canyon => Vec3(0.05, 0.34, 0.29),
-                BiomeTheme::Alpine => Vec3(0.06, 0.38, 0.48),
-                BiomeTheme::Highland => Vec3(0.04, 0.13, 0.15),
-                BiomeTheme::Volcanic => Vec3(0.04, 0.34, 0.38),
+                BiomeTheme::Canyon => Vec3(0.024, 0.18, 0.15),
+                BiomeTheme::Alpine => Vec3(0.022, 0.17, 0.25),
+                BiomeTheme::Highland => Vec3(0.022, 0.075, 0.095),
+                BiomeTheme::Volcanic => Vec3(0.020, 0.18, 0.21),
             };
-            let r_spec = nrm.dot(half_v).max(0.0).powf(110.0) * shadow * 1.6;
-            let refl_sky = sky_radiance(Vec3(ray_dir.0, 0.30, ray_dir.2).norm(), sun, theme);
+            let r_spec = nrm.dot(half_v).max(0.0).powf(120.0) * shadow * 1.4;
+            let refl_sky = sky_radiance(Vec3(ray_dir.0, 0.28, ray_dir.2).norm(), sun, theme);
             let river_lit = r_col
-                .mul(0.38 + 0.85 * shadow)
-                .lerp(refl_sky, 0.36)
+                .mul(0.45 + 0.85 * shadow)
+                .lerp(refl_sky, 0.26)
                 .add(sun_col.mul(r_spec));
             lit = lit.lerp(river_lit, river_t);
         }
