@@ -132,3 +132,9 @@
 - **苏格兰高地天然冰碛湖 ([`src/tectonics.rs`](./src/tectonics.rs) & [`src/dsl.rs`](./src/dsl.rs))**：以自然冰碛围堰与湿地水网替代人工椭圆坑，`highland` 地貌审计评分达 **100/100**。
 - **终极四连大片制作 (`showcase/final/`)**：全部 4 大电影级地貌（阿尔卑斯雪峰冰川峡谷、大峡谷红岩沉积层与蜿蜒河道、火山群岛礁湖与海岸侵蚀、苏格兰高地湿地瀑布）全部升级至 **2048×2048 GPU 物理侵蚀模拟 + 1600×900 超清 3D 航拍透视图 + 900×900 卫星正射图 + 900×900 四联诊断图**，并全套通过水密 LOD 网格导出与肉眼审片验收。
 - **验证**：27/27 单元测试通过、`clippy -D warnings` 零警告。
+
+## `v1.8.0` — 同机 1K/2K/4K 性能压测与 `BENCHMARK_REPORT.md`
+- 同机（Apple M1 8-core CPU + 8-core Metal GPU, 16 GB RAM）完整实测 1024 / 2048 / 4096 GPU vs CPU 物理侵蚀耗时、RTIN LOD 导出耗时、操作系统级峰值常驻内存（`/usr/bin/time -l` Peak RSS）与双档 `release-lite` 单文件精确字节数，落盘 [`BENCHMARK_REPORT.md`](./BENCHMARK_REPORT.md)：
+  - `lite`: **556 KB (`569,728 bytes`)**；`full (wgpu Metal)`: **1.98 MiB (`2,072,304 bytes`)**
+  - GPU 相比 8 核 CPU 实测 **5.8× – 6.7×** 加速；4K 浅水方程吞吐 **1.66 亿 cell-steps / 秒**；1K/2K/4K 全管线峰值 RSS 分别为 **505 MiB / 1.05 GiB / 3.05 GiB**。
+- **验证**：全量压测无崩溃、无 NaN、LOD 水密 100% 通过。
