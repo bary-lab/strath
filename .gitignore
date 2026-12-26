@@ -1,0 +1,10 @@
+/target
+/out
+/bench_out
+*.r16
+*.exr
+*.glb
+*.obj
+*.usda
+.DS_Store
+!showcase/**

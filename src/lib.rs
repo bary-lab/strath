@@ -1,0 +1,6 @@
+//! `strath` — AI-native pure Rust GPU hydraulic erosion terrain & open-world generator.
+
+pub mod field;
+pub mod io;
+pub mod noise;
+pub mod parallel;

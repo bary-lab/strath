@@ -1,0 +1,39 @@
+[package]
+name = "strath"
+version = "0.1.0"
+edition = "2024"
+description = "AI-native pure Rust GPU hydraulic erosion terrain & open-world generator"
+license = "MIT OR Apache-2.0"
+
+[features]
+default = ["gpu"]
+gpu = ["dep:wgpu", "dep:pollster"]
+
+[dependencies]
+miniz_oxide = "0.9"
+pollster = { version = "1.0", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "31", default-features = false, features = ["std", "metal", "wgsl"], optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wgpu = { version = "31", default-features = false, features = ["std", "vulkan", "wgsl"], optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wgpu = { version = "31", default-features = false, features = ["std", "dx12", "vulkan", "wgsl"], optional = true }
+
+[target.'cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))'.dependencies]
+wgpu = { version = "31", default-features = false, features = ["std", "vulkan", "wgsl"], optional = true }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[profile.release-lite]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
