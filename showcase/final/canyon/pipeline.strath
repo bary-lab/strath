@@ -7,6 +7,8 @@ world res=2048 size=9200 max_h=1950 sea=0 tileable=false seed=108
 | erode_sw iters=240 rain=0.016 evap=0.018 kc=4.8 ks=0.42 kd=0.28
 | erode_drop count=3200000 radius=3 inertia=0.20 cap=8.2 erode=0.38
 | thermal iters=52 talus=31 rock=64 rate=0.30
-| hydro fill_lakes=false min_lake=8.0 max_lake=20 min_flow=420 carve=18 wf_slope=48 wf_flow=99999999
+| erode_wind iters=26 azimuth=290 strength=0.42 carry=1.8
+| hydro fill_lakes=false min_lake=8.0 max_lake=20 min_flow=1800 carve=18 wf_slope=48 wf_flow=99999999
+| canyon_river floor=0.034 meander=0.22 freq=1.15 depth=12.0
 | biome theme=canyon snowline=1.40 timberline=0.22 moisture=0.32
 | scatter min_dist=44 max=9000

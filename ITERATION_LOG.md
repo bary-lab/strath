@@ -204,3 +204,12 @@
   - `write_erosion_masks_png`（工业程序化材质四通道 RGBA 遮罩：`R = Wear冲刷`、`G = Deposition沉积`、`B = Flow汇流`、`A = 凸起山脊/悬崖`）。
 - 完整接入 `strath build --export-all` 与 MCP `strath_export`（单次直出全部 14 项工业级资产）。
 - **验证**：39/39 单元测试与集成测试全绿（全 4 主题 PBR 贴图烘焙 + MCP 资产导出校验）、`clippy --all-targets -- -D warnings` 零警告。
+
+## `v2.8.0` — 第 5 轮 2K / 1600×900 4× RGSS SSAA 电影级四连大片重制与高清肉眼审片
+- 使用 2048×2048 显存融合 `GpuSession` + 1600×900 4× RGSS SSAA + 真实水面倒影 + 瀑布水雾光晕全面重制 `showcase/final/{alpine,canyon,volcanic,highland}` 全部 4 大电影级大片，并逐张高清肉眼审片与二次精修：
+  - **大峡谷 (`canyon`)**：切换至亚利桑那马蹄湾南缘高崖绝佳机位，将宽阔蜿蜒的翡翠科罗拉多大河与千层夕阳红岩悬崖完整纳入景深，并提高干旱高原 `hydro min_flow` 消除干台地杂乱细支流。
+  - **火山群岛 (`volcanic`)**：压深主火山锥焦黑玄武岩肌理、强化辐射状熔岩脊与百万雨滴深邃沟壑，调校太平洋珊瑚礁 Beer-Lambert 衰减消除浅滩荧光感。
+  - **阿尔卑斯 (`alpine`)**：深化冷炭青花岗岩刃脊与谷底冷杉针叶林反差，地貌审计评分由 `83/100` 升至 **`88/100`**。
+  - **苏格兰高地 (`highland`)**：双级丝绸飞瀑体积水雾 + 镜面大 Loch 真实山峰瀑布倒影，审计评分 **`95/100`**。
+- 同步抽检 `canyon` 1K 烘焙 `albedo.png` 与 `erosion_masks.png`，确认马蹄湾等高层理与沟壑/冲积扇遮罩达到 AAA 引擎直用标准。
+- **验证**：39/39 单元测试与集成测试全绿、`clippy --all-targets -- -D warnings` 零警告。

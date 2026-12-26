@@ -8,8 +8,9 @@ world res=2048 size=9600 max_h=3050 sea=0 tileable=false seed=42
 | erode_glacial snowline=1500 strength=0.78 iters=24
 | erode_sw iters=240 rain=0.022 evap=0.015 kc=5.2 ks=0.42 kd=0.30
 | erode_drop count=3200000 radius=3 inertia=0.26 cap=9.2 erode=0.40
-| ridged freq=9.5 oct=4 lac=2.18 gain=0.50 sharp=2.3 amp=115 mode=add
+| ridged freq=9.5 oct=4 lac=2.18 gain=0.50 sharp=2.3 amp=125 mode=add
+| erode_wind iters=20 azimuth=305 strength=0.30 carry=1.5
 | thermal iters=60 talus=32 rock=56 rate=0.34
 | hydro fill_lakes=true min_lake=6.0 max_lake=95 min_flow=520 carve=16 wf_slope=36 wf_flow=4200
-| biome theme=alpine snowline=0.42 timberline=0.44 moisture=1.18
+| biome theme=alpine snowline=0.46 timberline=0.56 moisture=1.28
 | scatter min_dist=36 max=14000

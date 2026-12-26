@@ -67,17 +67,17 @@ impl AerialConfig {
             BiomeTheme::Canyon => Self {
                 width,
                 height,
-                // Elevated rim overlook gazing down across dramatic stepped red-rock walls & the winding emerald river meander
-                cam_uv: [0.10, 0.98],
+                // Horseshoe-Bend rim overlook sweeping straight down the winding emerald Colorado river & crimson stepped walls
+                cam_uv: [0.68, 0.96],
                 cam_alt_m: 0.0,
-                cam_relief_ratio: 0.92,
-                look_uv: [0.54, 0.44],
-                look_alt_bias_m: -140.0,
-                fov_deg: 40.0,
-                sun_elev_deg: 20.0,
-                sun_azimuth_deg: 224.0,
-                haze_density: 0.30,
-                valley_mist: 0.08,
+                cam_relief_ratio: 1.15,
+                look_uv: [0.43, 0.38],
+                look_alt_bias_m: -260.0,
+                fov_deg: 42.0,
+                sun_elev_deg: 21.0,
+                sun_azimuth_deg: 228.0,
+                haze_density: 0.28,
+                valley_mist: 0.06,
                 exposure: 1.06,
                 aa_samples: 1,
                 water_reflections: true,
@@ -737,13 +737,13 @@ impl<'a> RenderScene<'a> {
         // Rich, earthy, physically grounded linear-RGB geological palettes
         let (c_snow, c_cliff, c_meadow, c_forest, c_sand, c_wet, c_strata) = match theme {
             BiomeTheme::Alpine => (
-                Vec3(0.84, 0.89, 0.96),                                             // pure alpine snow
-                Vec3(0.095, 0.108, 0.132).mul(0.76 + 0.44 * granite_fracture),      // deep fractured alpine granite arêtes
-                Vec3(0.12, 0.24, 0.068).mul(0.82 + 0.34 * micro),                   // lush emerald alpine meadow
-                Vec3(0.024, 0.078, 0.032).mul(0.78 + 0.42 * micro),                 // deep spruce/fir forest canopy
-                Vec3(0.22, 0.215, 0.205).mul(0.85 + 0.30 * micro),                  // granite talus scree & moraine
-                Vec3(0.07, 0.175, 0.060),                                           // alpine valley wetland
-                Vec3(0.14, 0.155, 0.18).mul(0.80 + 0.36 * granite_fracture),        // crystalline gneiss ribs
+                Vec3(0.86, 0.91, 0.97),                                             // crisp luminous alpine snow
+                Vec3(0.052, 0.064, 0.086).mul(0.72 + 0.50 * granite_fracture),      // deep charcoal-slate alpine granite arêtes
+                Vec3(0.095, 0.22, 0.058).mul(0.82 + 0.34 * micro),                  // lush emerald alpine meadow
+                Vec3(0.018, 0.072, 0.028).mul(0.76 + 0.44 * micro),                 // dense deep spruce/fir forest canopy
+                Vec3(0.115, 0.120, 0.132).mul(0.84 + 0.32 * micro),                 // dark granite talus scree & moraine
+                Vec3(0.055, 0.165, 0.052),                                          // alpine valley wetland
+                Vec3(0.072, 0.085, 0.108).mul(0.78 + 0.40 * granite_fracture),      // crystalline slate-gneiss ribs
             ),
             BiomeTheme::Canyon => {
                 // Iconic Grand Canyon multi-formation red-rock strata (Redwall crimson -> Supai terracotta -> Coconino buff)
@@ -770,12 +770,12 @@ impl<'a> RenderScene<'a> {
             }
             BiomeTheme::Volcanic => (
                 Vec3(0.84, 0.88, 0.92),
-                Vec3(0.055, 0.058, 0.065).mul(0.75 + 0.45 * strata_band),          // volcanic black basalt cliffs
-                Vec3(0.095, 0.26, 0.055).mul(0.82 + 0.34 * micro),                 // vivid tropical mountain fern/grass
-                Vec3(0.025, 0.145, 0.032).mul(0.76 + 0.44 * micro),                // deep emerald rainforest
-                Vec3(0.78, 0.70, 0.52).mul(0.92 + 0.14 * micro),                   // warm golden coral sand beach
-                Vec3(0.055, 0.20, 0.050),                                          // coastal palms & lush ravine
-                Vec3(0.095, 0.088, 0.085).mul(0.78 + 0.42 * micro),                // volcanic ash & caldera cinder
+                Vec3(0.032, 0.033, 0.038).mul(0.68 + 0.56 * granite_fracture),      // rugged dark basalt cliffs & lava ribs
+                Vec3(0.075, 0.22, 0.042).mul(0.82 + 0.34 * micro),                  // vivid tropical mountain fern/grass
+                Vec3(0.018, 0.125, 0.026).mul(0.74 + 0.46 * micro),                 // deep emerald Na Pali rainforest
+                Vec3(0.72, 0.65, 0.48).mul(0.90 + 0.16 * micro),                    // natural warm coral sand beach
+                Vec3(0.045, 0.18, 0.042),                                           // coastal palms & lush ravine
+                Vec3(0.042, 0.038, 0.040).mul(0.66 + 0.58 * granite_fracture),      // charred basalt cinder & lava flows
             ),
             BiomeTheme::Highland => {
                 // Authentic Scottish Highlands Glencoe / Skye palette: deep mossy emerald, russet bracken, purple heather, dark wet schist
@@ -890,13 +890,13 @@ impl<'a> RenderScene<'a> {
             }
             .mul(0.58 + 0.42 * shadow);
 
-            // Beer-Lambert spectral depth attenuation: crystal turquoise shallow reefs -> deep sapphire ocean
+            // Beer-Lambert spectral depth attenuation: natural crystal shallow reefs -> deep sapphire ocean
             let (shallow_col, mid_col, deep_col, absorb_scale) = match theme {
                 BiomeTheme::Volcanic => (
-                    Vec3(0.06, 0.78, 0.72), // luminous shallow coral turquoise
-                    Vec3(0.02, 0.42, 0.56), // lagoon teal
-                    Vec3(0.008, 0.048, 0.17), // deep cobalt Pacific
-                    0.055,
+                    Vec3(0.042, 0.40, 0.42),  // natural clear turquoise coral shallow (no neon glow)
+                    Vec3(0.014, 0.22, 0.34),  // lagoon teal
+                    Vec3(0.006, 0.042, 0.15), // deep cobalt Pacific
+                    0.062,
                 ),
                 BiomeTheme::Alpine => (
                     Vec3(0.05, 0.48, 0.54), // glacial rock-flour turquoise
@@ -1198,7 +1198,7 @@ pub fn render_aerial(hf: &HeightField, biomes: &BiomeMap, cfg: AerialConfig) -> 
                     let view = ray_dir.mul(-1.0).norm();
                     let fresnel = 0.045 + 0.955 * (1.0 - view.1.clamp(0.0, 1.0)).powf(4.4);
                     let refl_sky = sky_radiance(Vec3(ray_dir.0, (-ray_dir.1).max(0.05), ray_dir.2).norm(), sun, theme);
-                    let deep_sea = Vec3(0.008, 0.048, 0.17).mul(0.32 + 0.95 * sun.1.max(0.25));
+                    let deep_sea = Vec3(0.006, 0.042, 0.15).mul(0.32 + 0.95 * sun.1.max(0.25));
                     let half_v = sun.add(view).norm();
                     let spec = half_v.1.max(0.0).powf(240.0) * 2.2;
                     let ocean_col = deep_sea
