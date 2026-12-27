@@ -66,7 +66,14 @@ where
         }
         handles
             .into_iter()
-            .map(|h| h.join().expect("worker thread panicked"))
+            .enumerate()
+            .map(|(chunk_idx, h)| {
+                h.join().unwrap_or_else(|_| {
+                    let start = chunk_idx * rows_per_chunk;
+                    let end = (start + rows_per_chunk).min(height);
+                    (start..end).map(f_ref).collect::<Vec<T>>()
+                })
+            })
             .collect()
     });
     let mut out = Vec::with_capacity(height);

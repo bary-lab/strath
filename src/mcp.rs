@@ -10,7 +10,9 @@ use crate::dsl::{TerrainPackage, execute_pipeline, parse_dsl, preset_dsl, preset
 use crate::eval::{evaluate_and_autofix, evaluate_terrain};
 use crate::gpu::{ComputeBackend, active_device_info};
 use crate::io::html::write_html_inspector;
-use crate::io::mesh::{build_rtin_lod_pyramid, write_glb, write_obj, write_usda};
+use crate::io::mesh::{
+    build_rtin_lod_pyramid, write_glb, write_glb_textured, write_obj, write_usda,
+};
 use crate::io::png::write_rgb8_png;
 use crate::io::raster::{
     write_albedo_png, write_erosion_masks_png, write_exr, write_geotiff, write_heightmap_png,
@@ -113,7 +115,7 @@ impl McpServer {
                     concat!(
                         "{{\"engine\":\"strath {}\",\"device\":\"{} ({})\",\"gpu\":{},",
                         "\"presets\":[\"alpine\",\"canyon\",\"volcanic\",\"highland\"],",
-                        "\"dsl_ops\":[\"world\",\"import_dem\",\"ridged\",\"swiss\",\"fbm\",\"warp\",\"tectonic\",\"strata\",",
+                        "\"dsl_ops\":[\"world\",\"import_dem\",\"import_geojson\",\"ridged\",\"swiss\",\"fbm\",\"warp\",\"tectonic\",\"strata\",",
                         "\"volcano\",\"canyon\",\"canyon_river\",\"glacial_valley\",\"island\",\"highland\",\"loch\",\"normalize\",",
                         "\"flatten_spline\",\"stamp_plateau\",\"overhang_cliff\",\"carve_arch\",\"carve_cave\",",
                         "\"mask_height\",\"mask_slope\",\"mask_curvature\",\"mask_flow\",\"mask_cavity\",\"mask_combine\",\"mask_blur\",\"apply_hardness\",",
@@ -327,6 +329,13 @@ impl McpServer {
                     write_glb(&dir.join(format!("terrain_lod{lvl}.glb")), m)
                         .map_err(|e| e.to_string())?;
                 }
+                write_glb_textured(
+                    &dir.join("terrain_pbr_lod0.glb"),
+                    &mesh0,
+                    &pkg.field,
+                    &pkg.biomes,
+                )
+                .map_err(|e| e.to_string())?;
                 write_obj(&p_obj, &mesh0).map_err(|e| e.to_string())?;
                 write_usda(&p_usd, &mesh0).map_err(|e| e.to_string())?;
 
@@ -380,7 +389,7 @@ impl McpServer {
                         "\"files\":[\"height16.png\",\"height16.r16\",\"height16_unity.raw\",\"height32.exr\",\"height32.tif\",\"normal.png\",",
                         "\"albedo.png\",\"orm.png\",\"erosion_masks.png\",",
                         "\"splat0.png\",\"splat1.png\",\"scatter.csv\",\"rivers.geojson\",",
-                        "\"terrain_lod0.glb\",\"terrain_lod1.glb\",\"terrain_lod2.glb\",\"terrain_lod3.glb\",\"terrain_lod0.obj\",\"terrain_lod0.usda\"]}}"
+                        "\"terrain_lod0.glb\",\"terrain_lod1.glb\",\"terrain_lod2.glb\",\"terrain_lod3.glb\",\"terrain_pbr_lod0.glb\",\"terrain_lod0.obj\",\"terrain_lod0.usda\"]}}"
                     ),
                     escape_json_str(out_dir),
                     mesh0.vertex_count(),
@@ -429,7 +438,7 @@ const TOOLS_SCHEMA_JSON: &str = concat!(
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"autofix\":{\"type\":\"boolean\",\"default\":false}}}},",
     "{\"name\":\"strath_render\",\"description\":\"Render cinematic 3D aerial view (with time-of-day lighting, sun angles, fog, 2-layer volumetric clouds & optional 4x RGSS SSAA), satellite orthographic map, and 4-quadrant diagnostic PNGs.\",",
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out_dir\":{\"type\":\"string\",\"default\":\"out\"},\"width\":{\"type\":\"integer\",\"default\":960},\"height\":{\"type\":\"integer\",\"default\":540},\"aa\":{\"type\":\"integer\",\"default\":1},\"lighting\":{\"type\":\"string\",\"enum\":[\"golden_hour\",\"noon\",\"alpenglow\",\"overcast\"]},\"sun_az\":{\"type\":\"number\"},\"sun_el\":{\"type\":\"number\"},\"fog\":{\"type\":\"number\"},\"clouds\":{\"type\":\"number\"}}}},",
-    "{\"name\":\"strath_export\",\"description\":\"Export 16-bit PNG, RAW .r16, Unity .raw, Float32 EXR & GeoTIFF .tif, normals, PBR albedo/ORM/masks, 8-channel biome splatmaps, named masks, scatter CSV, river GeoJSON, watertight LOD0-LOD3 .glb/.obj/.usda, optional 3D volumetric overhang/arch/cave .glb/.obj, and optional zero-CDN HTML5 inspector.\",",
+    "{\"name\":\"strath_export\",\"description\":\"Export 16-bit PNG, RAW .r16, Unity .raw, Float32 EXR & GeoTIFF .tif, normals, PBR albedo/ORM/masks, 8-channel biome splatmaps, named masks, scatter CSV, river GeoJSON, watertight LOD0-LOD3 .glb + embedded-PBR terrain_pbr_lod0.glb/.obj/.usda, optional 3D volumetric overhang/arch/cave .glb/.obj, and optional zero-CDN HTML5 inspector.\",",
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out_dir\":{\"type\":\"string\",\"default\":\"out\"},\"lod_error_m\":{\"type\":\"number\",\"default\":5.0},\"volumetric_mesh\":{\"type\":\"boolean\",\"default\":false},\"html\":{\"type\":\"boolean\",\"default\":false}}}}",
     "]"
 );
@@ -487,6 +496,7 @@ mod tests {
         assert!(exp.contains("\"isError\":false"), "exp={exp}");
         assert!(tmp.join("terrain_lod0.glb").exists());
         assert!(tmp.join("terrain_lod3.glb").exists());
+        assert!(tmp.join("terrain_pbr_lod0.glb").exists());
         assert!(tmp.join("terrain_lod0.usda").exists());
         assert!(tmp.join("height32.exr").exists());
         assert!(tmp.join("height32.tif").exists());

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::path::Path;
 use std::time::Instant;
 use strath::dsl::{execute_pipeline, parse_dsl, preset_dsl, preset_names};
@@ -9,7 +11,10 @@ use strath::gpu::{
     erode_shallow_water, erode_thermal,
 };
 use strath::io::html::write_html_inspector;
-use strath::io::mesh::{build_rtin_lod_mesh, build_rtin_lod_pyramid, write_glb, write_obj, write_usda};
+use strath::io::mesh::{
+    build_rtin_lod_mesh, build_rtin_lod_pyramid, write_glb, write_glb_textured, write_obj,
+    write_usda,
+};
 use strath::io::png::write_rgb8_png;
 use strath::io::raster::{
     write_albedo_png, write_erosion_masks_png, write_exr, write_geotiff, write_heightmap_png,
@@ -37,8 +42,8 @@ fn print_usage() {
             "  strath build [--preset <name> | --dsl <file>] [--res <N>] [--seed <S>] [--cpu]\n",
             "               [--autofix] [--out <dir>] [--render] [--render-size <WxH>] [--aa <1|2>]\n",
             "               [--lighting <golden_hour|noon|alpenglow|overcast>] [--sun-az <deg>] [--sun-el <deg>]\n",
-            "               [--fog <0..2>] [--clouds <0..1>] [--export-all] [--export-masks] [--volumetric-mesh]\n",
-            "               [--html] [--lod-error <m>]\n",
+            "               [--fog <0..2>] [--clouds <0..1>] [--export-all] [--export-masks] [--textured-glb]\n",
+            "               [--volumetric-mesh] [--html] [--lod-error <m>]\n",
             "  strath tile  [--preset <name> | --dsl <file>] [--res <N>] [--seed <S>] [--cpu]\n",
             "               [--grid <GxG>] [--lods <1..4>] [--out <dir>] [--lod-error <m>] [--no-glb]\n",
             "  strath eval  [--preset <name> | --dsl <file>] [--res <N>] [--seed <S>] [--cpu] [--autofix]\n",
@@ -297,6 +302,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
             "--render",
             "--export-all",
             "--export-masks",
+            "--textured-glb",
             "--volumetric-mesh",
             "--html",
         ],
@@ -309,6 +315,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     let do_export_all = parsed.has("--export-all");
     let do_render = parsed.has("--render") || do_export_all;
     let do_export_masks = parsed.has("--export-masks") || do_export_all;
+    let do_textured_glb = parsed.has("--textured-glb");
     let do_volumetric = parsed.has("--volumetric-mesh");
     let do_html = parsed.has("--html");
     let lod_err = parsed.parse_f32("--lod-error", 4.5)?;
@@ -420,18 +427,35 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
             let p_glb = dir.join(format!("terrain_lod{lvl}.glb"));
             write_glb(&p_glb, m).map_err(|e| io_err("write", &p_glb, e))?;
         }
+        let p_pbr = dir.join("terrain_pbr_lod0.glb");
+        write_glb_textured(&p_pbr, &mesh0, &pkg.field, &pkg.biomes)
+            .map_err(|e| io_err("write", &p_pbr, e))?;
         let p_obj = dir.join("terrain_lod0.obj");
         write_obj(&p_obj, &mesh0).map_err(|e| io_err("write", &p_obj, e))?;
         let p_usd = dir.join("terrain_lod0.usda");
         write_usda(&p_usd, &mesh0).map_err(|e| io_err("write", &p_usd, e))?;
 
         mesh_summary = format!(
-            " | export={:.1}ms LOD0={}tris LOD1={}tris LOD2={}tris LOD3={}tris (watertight)",
+            " | export={:.1}ms LOD0={}tris LOD1={}tris LOD2={}tris LOD3={}tris (watertight+PBR)",
             t_exp.elapsed().as_secs_f64() * 1000.0,
             mesh0.triangle_count(),
             mesh1.triangle_count(),
             mesh2.triangle_count(),
             mesh3.triangle_count()
+        );
+    } else if do_textured_glb {
+        let t_exp = Instant::now();
+        let mesh0 = build_rtin_lod_mesh(&pkg.field, lod_err, 513);
+        mesh0
+            .verify_watertight()
+            .map_err(|e| format!("LOD0 watertight check failed: {e}"))?;
+        let p_pbr = dir.join("terrain_pbr_lod0.glb");
+        write_glb_textured(&p_pbr, &mesh0, &pkg.field, &pkg.biomes)
+            .map_err(|e| io_err("write", &p_pbr, e))?;
+        mesh_summary = format!(
+            " | textured_glb={:.1}ms LOD0={}tris (watertight+PBR)",
+            t_exp.elapsed().as_secs_f64() * 1000.0,
+            mesh0.triangle_count()
         );
     }
 

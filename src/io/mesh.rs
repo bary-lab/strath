@@ -1,7 +1,9 @@
 //! Watertight adaptive error-driven LOD terrain meshing via Evans (1997) / Martini RTIN
 //! (Right-Triangulated Irregular Network) with pure-Rust `.glb` (glTF 2.0), `.obj`, and `.usda` (OpenUSD) exporters.
 
+use crate::biome::BiomeMap;
 use crate::field::HeightField;
+use crate::io::raster::{encode_albedo_png, encode_normal_map_png, encode_orm_png};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
@@ -537,6 +539,210 @@ pub fn write_glb(path: &Path, mesh: &TerrainMesh) -> io::Result<()> {
     f.write_all(&bytes)
 }
 
+/// Encodes a self-contained, cinema-grade PBR textured binary glTF 2.0 `.glb` file embedding:
+/// - `POSITION` (`VEC3`), `NORMAL` (`VEC3`), `TEXCOORD_0` (`VEC2`), `TANGENT` (`VEC4`, Gram-Schmidt +1 handedness)
+/// - Embedded lossless PNG textures directly inside the BIN chunk (strict 4-byte alignment):
+///   `baseColorTexture` (Albedo), `normalTexture` (Tangent-Space Normal), `occlusionTexture` &
+///   `metallicRoughnessTexture` (ORM with `metallicFactor: 0.0`, `roughnessFactor: 1.0`).
+pub fn encode_glb_textured(
+    mesh: &TerrainMesh,
+    albedo_png: &[u8],
+    normal_png: &[u8],
+    orm_png: &[u8],
+) -> Vec<u8> {
+    let pad4 = |buf: &mut Vec<u8>| {
+        while !buf.len().is_multiple_of(4) {
+            buf.push(0);
+        }
+    };
+    let mut bin: Vec<u8> = Vec::with_capacity(
+        mesh.positions.len() * 48
+            + mesh.indices.len() * 4
+            + albedo_png.len()
+            + normal_png.len()
+            + orm_png.len()
+            + 64,
+    );
+
+    let mut min_p = [f32::INFINITY; 3];
+    let mut max_p = [f32::NEG_INFINITY; 3];
+    let pos_off = 0usize;
+    for p in &mesh.positions {
+        for k in 0..3 {
+            min_p[k] = min_p[k].min(p[k]);
+            max_p[k] = max_p[k].max(p[k]);
+            bin.extend_from_slice(&p[k].to_le_bytes());
+        }
+    }
+    let pos_len = bin.len() - pos_off;
+
+    let nrm_off = bin.len();
+    for n in &mesh.normals {
+        for &c in n {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    let nrm_len = bin.len() - nrm_off;
+
+    let uv_off = bin.len();
+    for uv in &mesh.uvs {
+        bin.extend_from_slice(&uv[0].to_le_bytes());
+        bin.extend_from_slice(&uv[1].to_le_bytes());
+    }
+    let uv_len = bin.len() - uv_off;
+
+    // Gram-Schmidt orthogonalized tangent along +X matching OpenGL tangent-space normal map (`G = -nz`)
+    let tan_off = bin.len();
+    for n in &mesh.normals {
+        let tx = 1.0 - n[0] * n[0];
+        let ty = -n[0] * n[1];
+        let tz = -n[0] * n[2];
+        let tlen = (tx * tx + ty * ty + tz * tz).sqrt();
+        let (x, y, z) = if tlen > 1e-6 {
+            (tx / tlen, ty / tlen, tz / tlen)
+        } else {
+            (1.0, 0.0, 0.0)
+        };
+        for c in [x, y, z, 1.0f32] {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    let tan_len = bin.len() - tan_off;
+
+    let idx_off = bin.len();
+    for &i in &mesh.indices {
+        bin.extend_from_slice(&i.to_le_bytes());
+    }
+    let idx_len = bin.len() - idx_off;
+    pad4(&mut bin);
+
+    let alb_off = bin.len();
+    bin.extend_from_slice(albedo_png);
+    let alb_len = albedo_png.len();
+    pad4(&mut bin);
+
+    let nrm_img_off = bin.len();
+    bin.extend_from_slice(normal_png);
+    let nrm_img_len = normal_png.len();
+    pad4(&mut bin);
+
+    let orm_off = bin.len();
+    bin.extend_from_slice(orm_png);
+    let orm_len = orm_png.len();
+    pad4(&mut bin);
+
+    let vcount = mesh.positions.len();
+    let icount = mesh.indices.len();
+    let json_str = format!(
+        concat!(
+            "{{\"asset\":{{\"version\":\"2.0\",\"generator\":\"strath\"}},",
+            "\"scene\":0,\"scenes\":[{{\"nodes\":[0]}}],",
+            "\"nodes\":[{{\"mesh\":0,\"name\":\"StrathTerrainPBR\"}}],",
+            "\"samplers\":[{{\"magFilter\":9729,\"minFilter\":9987,\"wrapS\":33071,\"wrapT\":33071}}],",
+            "\"images\":[",
+            "{{\"bufferView\":5,\"mimeType\":\"image/png\"}},",
+            "{{\"bufferView\":6,\"mimeType\":\"image/png\"}},",
+            "{{\"bufferView\":7,\"mimeType\":\"image/png\"}}",
+            "],\"textures\":[",
+            "{{\"sampler\":0,\"source\":0}},",
+            "{{\"sampler\":0,\"source\":1}},",
+            "{{\"sampler\":0,\"source\":2}}",
+            "],\"materials\":[{{",
+            "\"name\":\"StrathTerrainPBR\",",
+            "\"pbrMetallicRoughness\":{{",
+            "\"baseColorTexture\":{{\"index\":0}},",
+            "\"metallicRoughnessTexture\":{{\"index\":2}},",
+            "\"metallicFactor\":0.0,\"roughnessFactor\":1.0",
+            "}},",
+            "\"normalTexture\":{{\"index\":1,\"scale\":1.0}},",
+            "\"occlusionTexture\":{{\"index\":2,\"strength\":0.85}}",
+            "}}],\"meshes\":[{{\"name\":\"StrathTerrainPBR\",\"primitives\":[{{",
+            "\"attributes\":{{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2,\"TANGENT\":3}},",
+            "\"indices\":4,\"material\":0,\"mode\":4",
+            "}}]}}],\"buffers\":[{{\"byteLength\":{}}}],\"bufferViews\":[",
+            "{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":{},\"target\":34962}},",
+            "{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":{},\"target\":34962}},",
+            "{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":{},\"target\":34962}},",
+            "{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":{},\"target\":34962}},",
+            "{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":{},\"target\":34963}},",
+            "{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":{}}},",
+            "{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":{}}},",
+            "{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":{}}}",
+            "],\"accessors\":[",
+            "{{\"bufferView\":0,\"componentType\":5126,\"count\":{},\"type\":\"VEC3\",\"min\":[{:.4},{:.4},{:.4}],\"max\":[{:.4},{:.4},{:.4}]}},",
+            "{{\"bufferView\":1,\"componentType\":5126,\"count\":{},\"type\":\"VEC3\"}},",
+            "{{\"bufferView\":2,\"componentType\":5126,\"count\":{},\"type\":\"VEC2\"}},",
+            "{{\"bufferView\":3,\"componentType\":5126,\"count\":{},\"type\":\"VEC4\"}},",
+            "{{\"bufferView\":4,\"componentType\":5125,\"count\":{},\"type\":\"SCALAR\"}}",
+            "]}}"
+        ),
+        bin.len(),
+        pos_off,
+        pos_len,
+        nrm_off,
+        nrm_len,
+        uv_off,
+        uv_len,
+        tan_off,
+        tan_len,
+        idx_off,
+        idx_len,
+        alb_off,
+        alb_len,
+        nrm_img_off,
+        nrm_img_len,
+        orm_off,
+        orm_len,
+        vcount,
+        min_p[0],
+        min_p[1],
+        min_p[2],
+        max_p[0],
+        max_p[1],
+        max_p[2],
+        vcount,
+        vcount,
+        vcount,
+        icount
+    );
+
+    let mut json_bytes = json_str.into_bytes();
+    while !json_bytes.len().is_multiple_of(4) {
+        json_bytes.push(b' ');
+    }
+
+    let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+    let mut glb = Vec::with_capacity(total_len);
+    glb.extend_from_slice(b"glTF");
+    glb.extend_from_slice(&2u32.to_le_bytes());
+    glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+
+    glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+    glb.extend_from_slice(&json_bytes);
+
+    glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+    glb.extend_from_slice(&bin);
+    glb
+}
+
+/// Bakes PBR Albedo, Tangent Normal, and ORM PNGs from `hf`/`biomes` and writes a self-contained
+/// textured PBR binary glTF 2.0 `.glb` terrain asset to `path`.
+pub fn write_glb_textured(
+    path: &Path,
+    mesh: &TerrainMesh,
+    hf: &HeightField,
+    biomes: &BiomeMap,
+) -> io::Result<()> {
+    let albedo = encode_albedo_png(hf, biomes);
+    let normal = encode_normal_map_png(hf);
+    let orm = encode_orm_png(hf, biomes);
+    let bytes = encode_glb_textured(mesh, &albedo, &normal, &orm);
+    let mut f = BufWriter::new(File::create(path)?);
+    f.write_all(&bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -633,5 +839,66 @@ mod tests {
             edge_left_lod0, edge_right_lod3,
             "mixed-LOD tile boundary vertices must match 1-to-1 with zero cracks"
         );
+    }
+
+    #[test]
+    fn textured_pbr_glb_embeds_valid_png_textures_tangents_and_4byte_alignment() {
+        use crate::biome::{BiomeConfig, BiomeTheme, compute_biomes};
+        use crate::json::parse_json;
+
+        let mut hf = HeightField::new(33, 33, WorldScale::default());
+        apply_ridged(&mut hf, FractalParams::default(), 2.2, 1600.0, BlendMode::Replace);
+        let bm = compute_biomes(&hf, BiomeConfig::for_theme(BiomeTheme::Alpine));
+        let mesh = build_rtin_lod_mesh(&hf, 6.0, 33);
+        mesh.verify_watertight().unwrap();
+
+        let alb = encode_albedo_png(&hf, &bm);
+        let nrm = encode_normal_map_png(&hf);
+        let orm = encode_orm_png(&hf, &bm);
+        let glb = encode_glb_textured(&mesh, &alb, &nrm, &orm);
+
+        // Strict glTF 2.0 header & 4-byte chunk alignment
+        assert_eq!(&glb[0..4], b"glTF");
+        assert!(glb.len().is_multiple_of(4));
+        let total = u32::from_le_bytes([glb[8], glb[9], glb[10], glb[11]]) as usize;
+        assert_eq!(total, glb.len());
+
+        let json_len = u32::from_le_bytes([glb[12], glb[13], glb[14], glb[15]]) as usize;
+        assert!(json_len.is_multiple_of(4));
+        assert_eq!(&glb[16..20], b"JSON");
+        let json_str = std::str::from_utf8(&glb[20..20 + json_len]).unwrap();
+        let root = parse_json(json_str).expect("embedded glTF JSON must be valid RFC 8259");
+
+        let bin_hdr = 20 + json_len;
+        let bin_len = u32::from_le_bytes([
+            glb[bin_hdr],
+            glb[bin_hdr + 1],
+            glb[bin_hdr + 2],
+            glb[bin_hdr + 3],
+        ]) as usize;
+        assert!(bin_len.is_multiple_of(4));
+        assert_eq!(&glb[bin_hdr + 4..bin_hdr + 8], b"BIN\0");
+        let bin_slice = &glb[bin_hdr + 8..bin_hdr + 8 + bin_len];
+
+        // Verify TANGENT attribute + all 3 embedded PNG bufferViews carry valid PNG signatures!
+        let views = root.get("bufferViews").unwrap().as_array().unwrap();
+        assert_eq!(views.len(), 8);
+        let png_sig = [137u8, 80, 78, 71, 13, 10, 26, 10];
+        for bv_idx in [5usize, 6, 7] {
+            let off = views[bv_idx].get("byteOffset").unwrap().as_f64().unwrap() as usize;
+            let len = views[bv_idx].get("byteLength").unwrap().as_f64().unwrap() as usize;
+            assert!(off.is_multiple_of(4), "image bufferView {bv_idx} not 4-byte aligned");
+            assert_eq!(
+                &bin_slice[off..off + 8],
+                &png_sig,
+                "embedded image {bv_idx} missing PNG magic"
+            );
+            assert!(len > 128);
+        }
+        assert!(json_str.contains("\"TANGENT\":3"));
+        assert!(json_str.contains("\"baseColorTexture\""));
+        assert!(json_str.contains("\"normalTexture\""));
+        assert!(json_str.contains("\"occlusionTexture\""));
+        assert!(json_str.contains("\"metallicRoughnessTexture\""));
     }
 }

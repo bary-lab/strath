@@ -181,18 +181,140 @@ mod wgpu_impl {
         _pad2: f32,
     }
 
-    fn as_bytes<T: Copy>(val: &T) -> &[u8] {
-        // SAFETY: Uniform and vec4<f32> structs are plain #[repr(C)] POD types with no padding UB.
-        unsafe {
-            std::slice::from_raw_parts((val as *const T) as *const u8, std::mem::size_of::<T>())
+    fn words_to_bytes(words: &[u32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(words.len() * 4);
+        for &w in words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+
+    impl SwUniforms {
+        fn to_bytes(self) -> Vec<u8> {
+            words_to_bytes(&[
+                self.width,
+                self.height,
+                self.tileable,
+                self.orographic,
+                self.dt.to_bits(),
+                self.rain_rate.to_bits(),
+                self.evaporation.to_bits(),
+                self.pipe_accel.to_bits(),
+                self.cell_m.to_bits(),
+                self.sea_level.to_bits(),
+                self.elev_lo.to_bits(),
+                self.elev_span.to_bits(),
+                self.capacity.to_bits(),
+                self.erosion_rate.to_bits(),
+                self.deposition_rate.to_bits(),
+                self.min_slope.to_bits(),
+                self.max_step_cut.to_bits(),
+                self._pad0.to_bits(),
+                self._pad1.to_bits(),
+                self._pad2.to_bits(),
+            ])
         }
     }
 
-    fn slice_as_bytes<T: Copy>(slice: &[T]) -> &[u8] {
-        // SAFETY: T is Copy POD ([f32; 4]).
-        unsafe {
-            std::slice::from_raw_parts(slice.as_ptr() as *const u8, std::mem::size_of_val(slice))
+    impl ThermalUniforms {
+        fn to_bytes(self) -> Vec<u8> {
+            words_to_bytes(&[
+                self.width,
+                self.height,
+                self.tileable,
+                self._pad0,
+                self.cell_m.to_bits(),
+                self.tan_talus.to_bits(),
+                self.tan_rock.to_bits(),
+                self.rate.to_bits(),
+            ])
         }
+    }
+
+    impl DropletUniforms {
+        fn to_bytes(self) -> Vec<u8> {
+            words_to_bytes(&[
+                self.width,
+                self.height,
+                self.tileable,
+                self.droplet_count,
+                self.max_lifetime,
+                self.radius as u32,
+                self.seed_lo,
+                self.seed_hi,
+                self.cell_m.to_bits(),
+                self.sea_level.to_bits(),
+                self.inertia.to_bits(),
+                self.capacity.to_bits(),
+                self.min_slope.to_bits(),
+                self.erode_speed.to_bits(),
+                self.deposit_speed.to_bits(),
+                self.evaporate_speed.to_bits(),
+                self.gravity.to_bits(),
+                self.batch_offset,
+                self._pad0,
+                self._pad1,
+            ])
+        }
+    }
+
+    impl WindUniforms {
+        fn to_bytes(self) -> Vec<u8> {
+            words_to_bytes(&[
+                self.width,
+                self.height,
+                self.tileable,
+                self._pad0,
+                self.wx.to_bits(),
+                self.wy.to_bits(),
+                self.step_cells.to_bits(),
+                self.max_lift.to_bits(),
+                self.cell_m.to_bits(),
+                self.sea_level.to_bits(),
+                self.upwind_dx as u32,
+                self.upwind_dy as u32,
+            ])
+        }
+    }
+
+    impl GlacialUniforms {
+        fn to_bytes(self) -> Vec<u8> {
+            words_to_bytes(&[
+                self.width,
+                self.height,
+                self.tileable,
+                self._pad0,
+                self.cell_m.to_bits(),
+                self.snowline_m.to_bits(),
+                self.strength.to_bits(),
+                self._pad1.to_bits(),
+            ])
+        }
+    }
+
+    impl CoastalUniforms {
+        fn to_bytes(self) -> Vec<u8> {
+            words_to_bytes(&[
+                self.width,
+                self.height,
+                self._pad0,
+                self._pad1,
+                self.sea_level.to_bits(),
+                self.wave_band_m.to_bits(),
+                self.strength.to_bits(),
+                self._pad2.to_bits(),
+            ])
+        }
+    }
+
+    fn vec4_slice_to_bytes(slice: &[[f32; 4]]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(slice.len() * 16);
+        for v in slice {
+            for f in v {
+                out.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        out
     }
 
     const SHALLOW_WATER_WGSL: &str = r#"
@@ -1622,11 +1744,15 @@ fn coastal_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
         let _ = ctx.device.poll(wgpu::PollType::wait_indefinitely());
         rx.recv().ok()?.ok()?;
         let data = slice.get_mapped_range().ok()?;
-        let mut out = vec![[0.0f32; 4]; count];
-        let dst_bytes = unsafe {
-            std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, count * 16)
-        };
-        dst_bytes.copy_from_slice(&data);
+        let mut out = Vec::with_capacity(count);
+        for chunk in data.chunks_exact(16).take(count) {
+            out.push([
+                f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
+                f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
+                f32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]),
+                f32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]),
+            ]);
+        }
         drop(data);
         staging.unmap();
         Some(out)
@@ -1682,14 +1808,16 @@ fn coastal_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
 
         let (sa, sb) = pack_state(hf);
+        let sa_bytes = vec4_slice_to_bytes(&sa);
+        let sb_bytes = vec4_slice_to_bytes(&sb);
         let sa_buf = ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("fused-sa"),
-            contents: slice_as_bytes(&sa),
+            contents: &sa_bytes,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         });
         let sb_buf = ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("fused-sb"),
-            contents: slice_as_bytes(&sb),
+            contents: &sb_bytes,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         });
 
@@ -1716,9 +1844,10 @@ fn coastal_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         let sc_buf = needs_sc.then(|| {
             let sc = pack_state_c(hf);
+            let sc_bytes = vec4_slice_to_bytes(&sc);
             ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("fused-sc"),
-                contents: slice_as_bytes(&sc),
+                contents: &sc_bytes,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             })
         });
@@ -1784,9 +1913,10 @@ fn coastal_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
                         _pad1: 0.0,
                         _pad2: 0.0,
                     };
+                    let u_bytes = uniforms.to_bytes();
                     let u_buf = ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                         label: Some("fused-sw-u"),
-                        contents: as_bytes(&uniforms),
+                        contents: &u_bytes,
                         usage: wgpu::BufferUsages::UNIFORM,
                     });
                     let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1873,9 +2003,10 @@ fn coastal_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
                             _pad0: 0,
                             _pad1: 0,
                         };
+                        let u_bytes = uniforms.to_bytes();
                         let u_buf = ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                             label: Some("fused-dr-u"),
-                            contents: as_bytes(&uniforms),
+                            contents: &u_bytes,
                             usage: wgpu::BufferUsages::UNIFORM,
                         });
                         let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1932,9 +2063,10 @@ fn coastal_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
                         tan_rock: cfg.bedrock_angle_deg.clamp(20.0, 82.0).to_radians().tan(),
                         rate: cfg.rate.clamp(0.02, 0.45),
                     };
+                    let u_bytes = uniforms.to_bytes();
                     let u_buf = ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                         label: Some("fused-th-u"),
-                        contents: as_bytes(&uniforms),
+                        contents: &u_bytes,
                         usage: wgpu::BufferUsages::UNIFORM,
                     });
                     let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2002,9 +2134,10 @@ fn coastal_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
                         upwind_dx: -(wx * 3.0).round() as i32,
                         upwind_dy: -(wy * 3.0).round() as i32,
                     };
+                    let u_bytes = uniforms.to_bytes();
                     let u_buf = ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                         label: Some("fused-wi-u"),
-                        contents: as_bytes(&uniforms),
+                        contents: &u_bytes,
                         usage: wgpu::BufferUsages::UNIFORM,
                     });
                     let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2060,9 +2193,10 @@ fn coastal_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
                         strength: cfg.strength,
                         _pad1: 0.0,
                     };
+                    let u_bytes = uniforms.to_bytes();
                     let u_buf = ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                         label: Some("fused-gl-u"),
-                        contents: as_bytes(&uniforms),
+                        contents: &u_bytes,
                         usage: wgpu::BufferUsages::UNIFORM,
                     });
                     let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2142,9 +2276,10 @@ fn coastal_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
                         strength: cfg.strength.clamp(0.05, 1.0),
                         _pad2: 0.0,
                     };
+                    let u_bytes = uniforms.to_bytes();
                     let u_buf = ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                         label: Some("fused-co-u"),
-                        contents: as_bytes(&uniforms),
+                        contents: &u_bytes,
                         usage: wgpu::BufferUsages::UNIFORM,
                     });
                     let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {

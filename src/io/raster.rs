@@ -8,7 +8,7 @@ use crate::biome::{BiomeMap, BiomeTheme, ScatterInstance};
 use crate::field::HeightField;
 use crate::hydrology::RiverPolyline;
 use crate::io::png::{
-    write_gray8_png, write_heightmap_png16, write_rgb8_png, write_rgba8_png,
+    encode_rgb8_png, write_gray8_png, write_heightmap_png16, write_rgba8_png,
 };
 use crate::mask::MaskField;
 use crate::noise::gradient_noise_2d_deriv;
@@ -281,8 +281,8 @@ pub fn write_exr(path: &Path, hf: &HeightField) -> io::Result<()> {
     f.write_all(&bytes)
 }
 
-/// Writes an 8-bit RGB tangent-space normal map PNG (`R=nx, G=nz, B=ny` mapped to `[0, 255]`).
-pub fn write_normal_map_png(path: &Path, hf: &HeightField) -> io::Result<()> {
+/// Encodes an 8-bit RGB tangent-space normal map PNG (`R=nx, G=-nz, B=ny` mapped to `[0, 255]`).
+pub fn encode_normal_map_png(hf: &HeightField) -> Vec<u8> {
     let mut rgb = Vec::with_capacity(hf.len() * 3);
     for y in 0..hf.height {
         for x in 0..hf.width {
@@ -296,7 +296,14 @@ pub fn write_normal_map_png(path: &Path, hf: &HeightField) -> io::Result<()> {
             rgb.push(b);
         }
     }
-    write_rgb8_png(path, hf.width, hf.height, &rgb)
+    encode_rgb8_png(hf.width, hf.height, &rgb)
+}
+
+/// Writes an 8-bit RGB tangent-space normal map PNG (`R=nx, G=nz, B=ny` mapped to `[0, 255]`).
+pub fn write_normal_map_png(path: &Path, hf: &HeightField) -> io::Result<()> {
+    let bytes = encode_normal_map_png(hf);
+    let mut f = BufWriter::new(File::create(path)?);
+    f.write_all(&bytes)
 }
 
 /// Writes both 4-channel RGBA Biome Splatmap PNGs (`splat0` & `splat1`).
@@ -330,9 +337,8 @@ fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     ]
 }
 
-/// Bakes a shadow-free, engine-ready PBR BaseColor (Albedo) sRGB 8-bit PNG directly from the
-/// 8-channel biome map, erosion wear/deposition, geological strata, and rock fractures.
-pub fn write_albedo_png(path: &Path, hf: &HeightField, biomes: &BiomeMap) -> io::Result<()> {
+/// Encodes a shadow-free, engine-ready PBR BaseColor (Albedo) sRGB 8-bit PNG into memory.
+pub fn encode_albedo_png(hf: &HeightField, biomes: &BiomeMap) -> Vec<u8> {
     let w = hf.width;
     let h = hf.height;
     let heights = hf.combined_heights();
@@ -463,14 +469,19 @@ pub fn write_albedo_png(path: &Path, hf: &HeightField, biomes: &BiomeMap) -> io:
             row[x * 3 + 2] = lin_to_srgb_u8(acc[2]);
         }
     });
-    write_rgb8_png(path, w, h, &rgb)
+    encode_rgb8_png(w, h, &rgb)
 }
 
-/// Bakes a glTF / UE5 / Unity-standard linear ORM PBR map PNG:
-/// - `R` = Multi-scale 8-compass Horizon Ambient Occlusion `[0..255]`
-/// - `G` = Physically based surface Roughness `[0..255]` (water ~0.08, snow ~0.46, rock ~0.78, foliage ~0.90)
-/// - `B` = Surface Wetness / Specular Mask `[0..255]` (water/river/shoreline/wetlands)
-pub fn write_orm_png(path: &Path, hf: &HeightField, biomes: &BiomeMap) -> io::Result<()> {
+/// Bakes a shadow-free, engine-ready PBR BaseColor (Albedo) sRGB 8-bit PNG directly from the
+/// 8-channel biome map, erosion wear/deposition, geological strata, and rock fractures.
+pub fn write_albedo_png(path: &Path, hf: &HeightField, biomes: &BiomeMap) -> io::Result<()> {
+    let bytes = encode_albedo_png(hf, biomes);
+    let mut f = BufWriter::new(File::create(path)?);
+    f.write_all(&bytes)
+}
+
+/// Encodes a glTF / UE5 / Unity-standard linear ORM PBR map PNG (`R=AO, G=Roughness, B=Wetness`).
+pub fn encode_orm_png(hf: &HeightField, biomes: &BiomeMap) -> Vec<u8> {
     let w = hf.width;
     let h = hf.height;
     let heights = hf.combined_heights();
@@ -535,7 +546,17 @@ pub fn write_orm_png(path: &Path, hf: &HeightField, biomes: &BiomeMap) -> io::Re
             row[x * 3 + 2] = (wetness * 255.0).round() as u8;
         }
     });
-    write_rgb8_png(path, w, h, &rgb)
+    encode_rgb8_png(w, h, &rgb)
+}
+
+/// Bakes a glTF / UE5 / Unity-standard linear ORM PBR map PNG:
+/// - `R` = Multi-scale 8-compass Horizon Ambient Occlusion `[0..255]`
+/// - `G` = Physically based surface Roughness `[0..255]` (water ~0.08, snow ~0.46, rock ~0.78, foliage ~0.90)
+/// - `B` = Surface Wetness / Specular Mask `[0..255]` (water/river/shoreline/wetlands)
+pub fn write_orm_png(path: &Path, hf: &HeightField, biomes: &BiomeMap) -> io::Result<()> {
+    let bytes = encode_orm_png(hf, biomes);
+    let mut f = BufWriter::new(File::create(path)?);
+    f.write_all(&bytes)
 }
 
 /// Bakes industrial geological masks into a single RGBA8 PNG for procedural material graphs

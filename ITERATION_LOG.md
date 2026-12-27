@@ -280,3 +280,20 @@
   - `RUSTFLAGS="-D warnings" cargo clippy --all-targets -- -D warnings`（`full` & `lite` 双模式）：**0 警告**。
   - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**63/63**（54 单元测试 + 9 集成测试）全绿。
   - 双档 `release-lite` 体积：`lite` = **702.3 KiB (`719,184 B`, `<= 720 KB`)**、`full` = **2.12 MiB (`2,221,728 B`, `<= 2.38 MiB`)**。
+
+## `v3.4.0` — 真实 GeoJSON 矢量雕刻、内嵌 PBR 贴图 `.glb` 直出与 100% 安全零 Panic Rust (`#![forbid(unsafe_code)]`)
+- **真实世界矢量 GeoJSON 河网/道路/台地导入 ([`src/io/geojson.rs`](./src/io/geojson.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs))**：
+  - 零新依赖基于 RFC 8259 [`src/json.rs`](./src/json.rs) 实现完整 GeoJSON 解析器，支持 `FeatureCollection`、`Feature`、`GeometryCollection`、`LineString`、`MultiLineString`、`Polygon` 与 `MultiPolygon`。
+  - 新增 `import_geojson path="..." mode=road|river|plateau width=... depth=... [falloff=...] [max_grade=...] [elev=...] [coords=auto|uv|metric|bbox]`（总计 39 个 DSL 算子，支持 `mask=<name>` 局部调制）。
+  - 自动投影归一化 `[0..1]` UV、米制 `[0..world_size_m]` 坐标或经纬度外包框（自动北朝上拟合）至地形空间：河道模式自动下切单调顺坡河床、塑造平滑河岸斜坡并填充 3D `river_depth`；道路模式接入 `flatten_spline`；多边形台地模式精确求取点在多边形内并带挖/填方边坡整平。
+  - 新增端到端闭环集成测试：导出 `rivers.geojson` 后经 `import_geojson mode=river` 回灌至新地形验证真实水文雕刻，并验证畸形 GeoJSON 返回清晰错误且零 panic。
+- **内嵌贴图影院级 PBR `.glb` 导出 ([`src/io/raster.rs`](./src/io/raster.rs), [`src/io/mesh.rs`](./src/io/mesh.rs), [`src/main.rs`](./src/main.rs), [`src/mcp.rs`](./src/mcp.rs))**：
+  - 抽离无冗余内存 PNG 编码器 `encode_albedo_png`、`encode_normal_map_png` 与 `encode_orm_png`。
+  - 新增 `encode_glb_textured` / `write_glb_textured` 与 CLI `--textured-glb`（`--export-all` 及 MCP `strath_export` 自动产出 `terrain_pbr_lod0.glb`）：在单一二进制 glTF 2.0 缓冲区中严格按 4 字节对齐内嵌 `POSITION`、`NORMAL`、`TEXCOORD_0`、Gram-Schmidt 正交 `TANGENT` (`VEC4`)、索引以及 Albedo / Normal / ORM 三张 PNG 贴图（绑定 `baseColorTexture`、`normalTexture`、`occlusionTexture`、`metallicRoughnessTexture`），单元测试严格校验 4 字节块对齐、PNG 魔数头与切线/UV 完整性。
+- **100% 安全 Rust (`#![forbid(unsafe_code)]`) 与零生产 Panic 加固 ([`src/parallel.rs`](./src/parallel.rs), [`src/gpu.rs`](./src/gpu.rs), [`src/lib.rs`](./src/lib.rs), [`src/main.rs`](./src/main.rs))**：
+  - 消除 [`src/parallel.rs`](./src/parallel.rs) 中最后一处生产路径 `.expect()`（工作线程异常时安全回退），全仓 `src/` 生产代码 `.unwrap()/.expect()` 数量严格归 **0**。
+  - 彻底移除 [`src/gpu.rs`](./src/gpu.rs) 中全部 3 处 `unsafe` 字节强转块（替换为零开销安全小端字节打包与 `chunks_exact(16)` 解码），在 [`src/lib.rs`](./src/lib.rs) 与 [`src/main.rs`](./src/main.rs) 启用编译期铁律 `#![forbid(unsafe_code)]`，全仓 `unsafe` 严格归 **0**。
+- **全栈双模式验证与体积核验**：
+  - `RUSTFLAGS="-D warnings" cargo clippy --all-targets -- -D warnings`（`full` & `lite` 双模式）：**0 警告**。
+  - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**68/68**（58 单元测试 + 10 集成测试）全绿。
+  - 双档 `release-lite` 体积：`lite` = **718.6 KiB (`735,824 B`, `<= 740 KB`)**、`full` = **2.13 MiB (`2,238,352 B`, `<= 2.42 MiB`)**。

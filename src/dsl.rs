@@ -17,6 +17,9 @@ use crate::gpu::{
 };
 use crate::hydrology::{HydrologyConfig, HydrologyResult, solve_hydrology};
 use crate::io::dem::{DemFormat, DemImportConfig, import_dem_file};
+use crate::io::geojson::{
+    GeoCoordSpace, GeoJsonImportConfig, GeoJsonMode, import_geojson_file,
+};
 use crate::level::{PlateauConfig, SplineFlattenConfig, apply_flatten_spline, apply_stamp_plateau};
 use crate::mask::{
     CurvatureMode, MaskCombineOp, MaskRegister, apply_hardness_mask, mask_blur, mask_cavity,
@@ -511,6 +514,7 @@ pub fn execute_pipeline(
         let op_uses_stage_mask = matches!(
             st.op.as_str(),
             "import_dem"
+                | "import_geojson"
                 | "ridged"
                 | "swiss"
                 | "fbm"
@@ -692,6 +696,56 @@ pub fn execute_pipeline(
                     blend: get_blend(&st.args, BlendMode::Replace),
                 };
                 import_dem_file(&mut hf, std::path::Path::new(path_str), &cfg)?;
+            }
+            "import_geojson" => {
+                let path_str = st
+                    .args
+                    .get("path")
+                    .ok_or_else(|| "import_geojson requires `path=<file>`".to_string())?;
+                let mode = match st
+                    .args
+                    .get("mode")
+                    .map(|s| s.to_ascii_lowercase())
+                    .as_deref()
+                {
+                    None | Some("road") | Some("path") | Some("spline") => GeoJsonMode::Road,
+                    Some("river") | Some("stream") | Some("channel") => GeoJsonMode::River,
+                    Some("plateau") | Some("pad") | Some("polygon") => GeoJsonMode::Plateau,
+                    Some(other) => {
+                        return Err(format!(
+                            "unknown import_geojson mode `{other}` (expected road|river|plateau)"
+                        ));
+                    }
+                };
+                let coord_space = match st
+                    .args
+                    .get("coords")
+                    .map(|s| s.to_ascii_lowercase())
+                    .as_deref()
+                {
+                    None | Some("auto") => GeoCoordSpace::Auto,
+                    Some("uv") | Some("norm") => GeoCoordSpace::Uv,
+                    Some("metric") | Some("meters") => GeoCoordSpace::Metric,
+                    Some("bbox") | Some("lonlat") | Some("geo") => GeoCoordSpace::BboxFit,
+                    Some(other) => {
+                        return Err(format!(
+                            "unknown import_geojson coords `{other}` (expected auto|uv|metric|bbox)"
+                        ));
+                    }
+                };
+                let defaults = GeoJsonImportConfig::default();
+                let cfg = GeoJsonImportConfig {
+                    mode,
+                    coords: coord_space,
+                    width_m: get_f32(&st.args, "width", defaults.width_m),
+                    depth_m: get_f32(&st.args, "depth", defaults.depth_m),
+                    falloff_m: get_f32(&st.args, "falloff", defaults.falloff_m),
+                    elevation_m: get_opt_f32(&st.args, "elev"),
+                    max_grade: get_f32(&st.args, "max_grade", defaults.max_grade),
+                    cut_slope: get_f32(&st.args, "cut_slope", defaults.cut_slope),
+                    fill_slope: get_f32(&st.args, "fill_slope", defaults.fill_slope),
+                };
+                import_geojson_file(&mut hf, std::path::Path::new(path_str), &cfg)?;
             }
             "ridged" => {
                 let p = FractalParams {
@@ -1155,5 +1209,48 @@ NODATA_value -9999
         );
         verify_closed_manifold(&mesh).unwrap();
         assert!(count_max_column_intersections(&mesh, 20) >= 4);
+    }
+
+    #[test]
+    fn dsl_import_geojson_carves_river_and_grades_road_and_plateau() {
+        let dir = std::env::temp_dir().join("strath_dsl_v34_geojson");
+        std::fs::create_dir_all(&dir).unwrap();
+        let river_path = dir.join("river.geojson");
+        let geo = r#"{
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "geometry": {
+                        "type": "LineString",
+                        "coordinates": [[0.1, 0.5], [0.5, 0.5], [0.9, 0.5]]
+                    }
+                }
+            ]
+        }"#;
+        std::fs::write(&river_path, geo).unwrap();
+
+        let dsl = format!(
+            "world res=64 size=2048 max_h=1000 sea=0 seed=3 \
+            | fbm freq=1.4 oct=4 amp=300 mode=replace \
+            | normalize min=200 max=600 \
+            | hydro fill_lakes=false \
+            | import_geojson path=\"{}\" mode=river width=64 depth=28 falloff=90",
+            river_path.display()
+        );
+        let pipe = parse_dsl(&dsl).unwrap();
+        let pkg = execute_pipeline(&pipe, ComputeBackend::Cpu, Some(64)).unwrap();
+        assert_eq!(pkg.field.count_non_finite(), 0);
+        let max_depth = pkg
+            .field
+            .river_depth
+            .iter()
+            .copied()
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_depth > 8.0,
+            "DSL import_geojson mode=river should carve & fill river_depth, got {max_depth}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -465,3 +465,140 @@ world res=64 size=1024 max_h=600 sea=0 seed=9
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v34_geojson_roundtrip_and_textured_pbr_glb_cli() {
+    let bin = env!("CARGO_BIN_EXE_strath");
+    let dir = std::env::temp_dir().join("strath_integration_v34_geo_pbr");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Export rivers.geojson + textured PBR .glb via CLI (`--export-all`)
+    let out_dir = dir.join("world_a");
+    let build = Command::new(bin)
+        .args([
+            "build",
+            "--preset",
+            "alpine",
+            "--res",
+            "64",
+            "--seed",
+            "42",
+            "--export-all",
+            "--render-size",
+            "240x135",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "v3.4 build --export-all failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    // Also test standalone `--textured-glb` flag without `--export-all`
+    let pbr_only_dir = dir.join("world_pbr_only");
+    let pbr_only = Command::new(bin)
+        .args([
+            "build",
+            "--preset",
+            "alpine",
+            "--res",
+            "64",
+            "--seed",
+            "42",
+            "--textured-glb",
+            "--out",
+            pbr_only_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pbr_only.status.success(),
+        "v3.4 build --textured-glb failed: {}",
+        String::from_utf8_lossy(&pbr_only.stderr)
+    );
+
+    for pbr_path in [
+        out_dir.join("terrain_pbr_lod0.glb"),
+        pbr_only_dir.join("terrain_pbr_lod0.glb"),
+    ] {
+        let bytes = std::fs::read(&pbr_path).expect("missing terrain_pbr_lod0.glb");
+        assert!(bytes.len() > 1024);
+        assert_eq!(&bytes[0..4], b"glTF");
+        let total_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        assert_eq!(total_len, bytes.len());
+        let json_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        assert_eq!(json_len % 4, 0);
+        let json_str = std::str::from_utf8(&bytes[20..20 + json_len]).unwrap();
+        assert!(json_str.contains("\"baseColorTexture\""));
+        assert!(json_str.contains("\"normalTexture\""));
+        assert!(json_str.contains("\"occlusionTexture\""));
+        assert!(json_str.contains("\"metallicRoughnessTexture\""));
+        assert!(json_str.contains("\"TEXCOORD_0\""));
+        assert!(json_str.contains("\"TANGENT\""));
+        assert!(json_str.contains("\"image/png\""));
+        // Embedded binary chunk must contain at least 3 PNG headers (albedo, normal, orm)
+        let bin_start = 20 + json_len + 8;
+        let png_headers = bytes[bin_start..]
+            .windows(8)
+            .filter(|w| *w == b"\x89PNG\r\n\x1a\n")
+            .count();
+        assert!(
+            png_headers >= 3,
+            "expected >=3 embedded PNG textures in PBR GLB, found {png_headers}"
+        );
+    }
+
+    // 2. Roundtrip re-import exported `rivers.geojson` onto a fresh terrain via `import_geojson`
+    let rivers_path = out_dir.join("rivers.geojson");
+    assert!(rivers_path.exists(), "missing rivers.geojson");
+    let base_dsl = "\
+world res=64 size=9600 max_h=1200 sea=0 seed=77
+| fbm freq=1.4 oct=4 amp=180 mode=replace
+| normalize min=450 max=700
+| hydro fill_lakes=false
+";
+    let base_pkg = execute_pipeline(&parse_dsl(base_dsl).unwrap(), ComputeBackend::Cpu, Some(64))
+        .unwrap();
+
+    let carved_dsl = format!(
+        "{base_dsl}| import_geojson path=\"{}\" mode=river width=140 depth=32 falloff=180\n",
+        rivers_path.display()
+    );
+    let carved_pkg =
+        execute_pipeline(&parse_dsl(&carved_dsl).unwrap(), ComputeBackend::Cpu, Some(64)).unwrap();
+    assert_eq!(carved_pkg.field.count_non_finite(), 0);
+
+    let max_carve = base_pkg
+        .field
+        .bedrock
+        .iter()
+        .zip(&carved_pkg.field.bedrock)
+        .map(|(&a, &b)| a - b)
+        .fold(0.0f32, f32::max);
+    let max_river_depth = carved_pkg
+        .field
+        .river_depth
+        .iter()
+        .copied()
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_carve > 5.0 && max_river_depth > 4.0,
+        "roundtrip import_geojson should carve hydrographic channel (max_carve={max_carve}, max_river_depth={max_river_depth})"
+    );
+
+    // 3. Malformed GeoJSON must return clean error without panicking
+    let bad_geo = dir.join("broken.geojson");
+    std::fs::write(&bad_geo, r#"{"type":"FeatureCollection","features":[broken"#).unwrap();
+    let bad_dsl = format!(
+        "world res=64 size=2048 max_h=1000 sea=0 | import_geojson path=\"{}\" mode=river",
+        bad_geo.display()
+    );
+    let err = execute_pipeline(&parse_dsl(&bad_dsl).unwrap(), ComputeBackend::Cpu, Some(64));
+    assert!(err.is_err(), "malformed GeoJSON must return Err");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
