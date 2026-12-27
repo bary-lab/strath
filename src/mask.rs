@@ -441,6 +441,199 @@ pub fn apply_hardness_mask(hf: &mut HeightField, mask: &MaskField, min_h: f32, m
     }
 }
 
+/// Physical multi-azimuth solar insolation & hemispherical sky-view factor fields.
+/// Coordinate convention: `+X` = East, `-Z` (`y-`) = North, `+Z` (`y+`) = South, `+Y` = Up.
+#[derive(Debug, Clone)]
+pub struct InsolationField {
+    pub width: usize,
+    pub height: usize,
+    /// Normalized `[0.0, 1.0]` daily integrated solar insolation (direct self-shadowed + diffuse sky).
+    pub insolation: Vec<f32>,
+    /// Normalized `[0.0, 1.0]` hemispherical sky-view factor (`1.0` = open ridge, `0.0` = deep cleft).
+    pub sky_view: Vec<f32>,
+}
+
+/// Computes multi-azimuth physical solar insolation (modeling latitude, equinox/summer-average solar arc,
+/// and 3D terrain self-shadowing) alongside an 8-azimuth hemispherical Sky-View Factor (SVF).
+pub fn compute_insolation(hf: &HeightField, latitude_deg: f32) -> InsolationField {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    let cell_m = hf.cell_size_m().max(0.25);
+    let heights = hf.combined_heights();
+    let tileable = hf.scale.tileable;
+
+    let lat = latitude_deg.clamp(-85.0, 85.0).to_radians();
+    let (sin_lat, cos_lat) = lat.sin_cos();
+
+    // 6 solar hour angles across morning -> noon -> afternoon (-75°, -45°, -15°, +15°, +45°, +75°)
+    // at equinox declination (delta = 0) so northern latitudes (+lat) place the sun arc due South (+Z).
+    let hour_angles_deg: [f32; 6] = [-75.0, -45.0, -15.0, 15.0, 45.0, 75.0];
+    let mut solar_dirs: Vec<([f32; 3], f32)> = Vec::with_capacity(6);
+    for &ha_deg in &hour_angles_deg {
+        let ha = ha_deg.to_radians();
+        let (sin_h, cos_h) = ha.sin_cos();
+        let sx = -sin_h;
+        let sy = cos_lat * cos_h;
+        let sz = sin_lat * cos_h;
+        if sy > 0.04 {
+            // Simple atmospheric Kasten air-mass transmission weight
+            let trans = (-0.14 / sy.max(0.12)).exp();
+            solar_dirs.push(([sx, sy, sz], trans));
+        }
+    }
+    let total_sun_w: f32 = solar_dirs.iter().map(|(_, tw)| *tw).sum::<f32>().max(1e-4);
+
+    // 8 compass azimuths for hemispherical Sky-View Factor
+    const COMPASS: [[f32; 2]; 8] = [
+        [1.0, 0.0],
+        [0.707_106_77, 0.707_106_77],
+        [0.0, 1.0],
+        [-0.707_106_77, 0.707_106_77],
+        [-1.0, 0.0],
+        [-0.707_106_77, -0.707_106_77],
+        [0.0, -1.0],
+        [0.707_106_77, -0.707_106_77],
+    ];
+
+    let max_march = ((w.max(h) as f32) * 0.25).clamp(8.0, 160.0);
+    // Exponential step distances (cells) for fast O(1)-per-pixel horizon & self-shadow marches
+    let svf_steps: [f32; 7] = [1.0, 2.5, 5.0, 10.0, 20.0, 38.0, 68.0];
+    let shd_steps: [f32; 8] = [1.2, 2.8, 5.5, 10.5, 19.0, 34.0, 62.0, 110.0];
+
+    let sample_h = |fx: f32, fy: f32| -> Option<f32> {
+        let (x0, x1, tx) = if tileable {
+            let wf = w as f32;
+            let wx = fx.rem_euclid(wf);
+            let ix = (wx.floor() as usize) % w;
+            (ix, (ix + 1) % w, wx - wx.floor())
+        } else {
+            if fx < 0.0 || fx > (w - 1) as f32 {
+                return None;
+            }
+            let ix = (fx.floor() as usize).min(w - 1);
+            (ix, (ix + 1).min(w - 1), fx - ix as f32)
+        };
+        let (y0, y1, ty) = if tileable {
+            let hf_f = h as f32;
+            let wy = fy.rem_euclid(hf_f);
+            let iy = (wy.floor() as usize) % h;
+            (iy, (iy + 1) % h, wy - wy.floor())
+        } else {
+            if fy < 0.0 || fy > (h - 1) as f32 {
+                return None;
+            }
+            let iy = (fy.floor() as usize).min(h - 1);
+            (iy, (iy + 1).min(h - 1), fy - iy as f32)
+        };
+        let h00 = heights[y0 * w + x0];
+        let h10 = heights[y0 * w + x1];
+        let h01 = heights[y1 * w + x0];
+        let h11 = heights[y1 * w + x1];
+        Some(
+            h00 * (1.0 - tx) * (1.0 - ty)
+                + h10 * tx * (1.0 - ty)
+                + h01 * (1.0 - tx) * ty
+                + h11 * tx * ty,
+        )
+    };
+
+    let mut pairs = vec![[0.0f32; 2]; n];
+    let solar_ref = &solar_dirs;
+
+    par_for_each_row_mut(&mut pairs, w, |y, row| {
+        for (x, dst) in row.iter_mut().enumerate() {
+            let h0 = heights[y * w + x];
+            let nrm = hf.normal_at(x, y);
+
+            // 1. Hemispherical Sky-View Factor across 8 compass azimuths
+            let mut svf_sum = 0.0f32;
+            for &[dx, dz] in &COMPASS {
+                let mut max_tan = 0.0f32;
+                for &sc in &svf_steps {
+                    if sc > max_march {
+                        break;
+                    }
+                    let Some(hs) = sample_h(x as f32 + dx * sc, y as f32 + dz * sc) else {
+                        break;
+                    };
+                    let tan_el = (hs - h0) / (sc * cell_m);
+                    if tan_el > max_tan {
+                        max_tan = tan_el;
+                    }
+                }
+                // cos^2(atan(max_tan)) = 1 / (1 + max_tan^2) — exact Dozier/Yokoyama SVF integrand!
+                svf_sum += 1.0 / (1.0 + max_tan * max_tan);
+            }
+            let svf = (svf_sum * 0.125).clamp(0.0, 1.0);
+
+            // 2. Multi-azimuth solar insolation with terrain self-shadowing
+            let mut direct_sum = 0.0f32;
+            for &(sdir, tw) in solar_ref {
+                let ndotl = (nrm[0] * sdir[0] + nrm[1] * sdir[1] + nrm[2] * sdir[2]).max(0.0);
+                if ndotl <= 1e-4 {
+                    continue;
+                }
+                let horiz = (sdir[0] * sdir[0] + sdir[2] * sdir[2]).sqrt().max(1e-4);
+                let step_dx = sdir[0] / horiz;
+                let step_dz = sdir[2] / horiz;
+                let ray_slope = sdir[1] / horiz;
+                let mut vis = 1.0f32;
+                for &sc in &shd_steps {
+                    if sc > max_march {
+                        break;
+                    }
+                    let Some(hs) = sample_h(x as f32 + step_dx * sc, y as f32 + step_dz * sc)
+                    else {
+                        break;
+                    };
+                    let dist_m = sc * cell_m;
+                    let ray_y = h0 + ray_slope * dist_m;
+                    let excess = hs - ray_y;
+                    if excess > 0.0 {
+                        // Soft penumbra attenuation based on angular occlusion
+                        let occ = (excess / (dist_m * 0.12).max(1.5)).clamp(0.0, 1.0);
+                        vis = vis.min(1.0 - occ);
+                        if vis <= 0.01 {
+                            vis = 0.0;
+                            break;
+                        }
+                    }
+                }
+                direct_sum += ndotl * vis * tw;
+            }
+            let direct = (direct_sum / total_sun_w).clamp(0.0, 1.0);
+            // Combine direct solar flux (84%) + diffuse sky dome irradiance (16% * SVF)
+            let insol = (direct * 0.84 + svf * 0.16).clamp(0.0, 1.0);
+            *dst = [insol, svf];
+        }
+    });
+
+    let mut insolation = Vec::with_capacity(n);
+    let mut sky_view = Vec::with_capacity(n);
+    for [ins, svf] in pairs {
+        insolation.push(ins);
+        sky_view.push(svf);
+    }
+    InsolationField {
+        width: w,
+        height: h,
+        insolation,
+        sky_view,
+    }
+}
+
+/// Procedural selector generating a normalized `[0.0, 1.0]` physical solar insolation mask
+/// at `latitude_deg` (`+45` = Northern Hemisphere where south-facing slopes are sun-baked).
+pub fn mask_insolation(hf: &HeightField, latitude_deg: f32) -> MaskField {
+    let field = compute_insolation(hf, latitude_deg);
+    MaskField {
+        width: field.width,
+        height: field.height,
+        values: field.insolation,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -481,5 +674,67 @@ mod tests {
 
         apply_hardness_mask(&mut hf, &blurred, 0.12, 0.94);
         assert!(hf.hardness.iter().all(|&h| (0.05..=0.98).contains(&h)));
+    }
+
+    #[test]
+    fn insolation_and_sky_view_capture_north_south_asymmetry_and_valleys() {
+        // Build a clean East-West triangular mountain ridge across the middle (y = 32):
+        // y < 32 slopes down toward -Z (North-facing), y > 32 slopes down toward +Z (South-facing).
+        let mut hf = HeightField::new(
+            64,
+            64,
+            WorldScale {
+                world_size_m: 2048.0,
+                max_elevation_m: 1200.0,
+                sea_level_m: 0.0,
+                tileable: false,
+            },
+        );
+        for y in 0..64 {
+            let dist = (y as f32 - 32.0).abs();
+            let elev = (950.0 - dist * 28.0).max(50.0);
+            for x in 0..64 {
+                hf.bedrock[y * 64 + x] = elev;
+            }
+        }
+
+        let north_hem = compute_insolation(&hf, 45.0);
+        assert!(north_hem.insolation.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+        assert!(north_hem.sky_view.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+
+        // North-facing mid-slope (y=18) vs South-facing mid-slope (y=46)
+        let n_slope = north_hem.insolation[18 * 64 + 32];
+        let s_slope = north_hem.insolation[46 * 64 + 32];
+        assert!(
+            s_slope > n_slope + 0.25,
+            "at +45°N, south-facing slope ({s_slope:.3}) must receive far more insolation than north-facing ({n_slope:.3})"
+        );
+
+        // Southern hemisphere (-45°S) reverses the asymmetry
+        let south_hem = compute_insolation(&hf, -45.0);
+        assert!(
+            south_hem.insolation[18 * 64 + 32] > south_hem.insolation[46 * 64 + 32] + 0.25,
+            "at -45°S, north-facing slope must receive more insolation than south-facing"
+        );
+
+        // Deep V-valley has lower Sky-View Factor than exposed ridge crest
+        let mut valley = HeightField::new(64, 64, hf.scale);
+        for y in 0..64 {
+            let elev = 100.0 + (y as f32 - 32.0).abs() * 32.0;
+            for x in 0..64 {
+                valley.bedrock[y * 64 + x] = elev;
+            }
+        }
+        let v_ins = compute_insolation(&valley, 45.0);
+        let svf_valley = v_ins.sky_view[32 * 64 + 32];
+        let svf_ridge = north_hem.sky_view[32 * 64 + 32];
+        assert!(
+            svf_ridge > svf_valley + 0.20,
+            "ridge SVF ({svf_ridge:.3}) must exceed valley floor SVF ({svf_valley:.3})"
+        );
+
+        let m = mask_insolation(&hf, 45.0);
+        assert_eq!(m.len(), 64 * 64);
+        assert!((m.values[46 * 64 + 32] - s_slope).abs() < 1e-6);
     }
 }

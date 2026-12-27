@@ -217,6 +217,8 @@ pub fn extract_tile_biomes(bm: &BiomeMap, x0: usize, x1: usize, y0: usize, y1: u
     let mut weights = vec![[0.0f32; 8]; tw * th];
     let mut curvature = vec![0.0f32; tw * th];
     let mut wetness = vec![0.0f32; tw * th];
+    let mut insolation = vec![0.5f32; tw * th];
+    let mut sky_view = vec![1.0f32; tw * th];
     for ly in 0..th {
         let sy = y0 + ly;
         let dst = ly * tw;
@@ -224,6 +226,12 @@ pub fn extract_tile_biomes(bm: &BiomeMap, x0: usize, x1: usize, y0: usize, y1: u
         weights[dst..dst + tw].copy_from_slice(&bm.weights[src..src + tw]);
         curvature[dst..dst + tw].copy_from_slice(&bm.curvature[src..src + tw]);
         wetness[dst..dst + tw].copy_from_slice(&bm.wetness[src..src + tw]);
+        if bm.insolation.len() == bm.width * bm.height {
+            insolation[dst..dst + tw].copy_from_slice(&bm.insolation[src..src + tw]);
+        }
+        if bm.sky_view.len() == bm.width * bm.height {
+            sky_view[dst..dst + tw].copy_from_slice(&bm.sky_view[src..src + tw]);
+        }
     }
     BiomeMap {
         width: tw,
@@ -232,6 +240,8 @@ pub fn extract_tile_biomes(bm: &BiomeMap, x0: usize, x1: usize, y0: usize, y1: u
         weights,
         curvature,
         wetness,
+        insolation,
+        sky_view,
     }
 }
 

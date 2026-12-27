@@ -602,3 +602,60 @@ world res=64 size=9600 max_h=1200 sea=0 seed=77
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v35_insolation_volumetric_render_and_usda_pbr_cli() {
+    let bin = env!("CARGO_BIN_EXE_strath");
+    let dir = std::env::temp_dir().join("strath_integration_v35_sol_vol_usd");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let dsl_path = dir.join("sol_arch.strath");
+    let dsl = "\
+world res=64 size=1024 max_h=700 sea=0 seed=35
+| ridged freq=1.8 oct=5 sharp=2.1 amp=420 mode=replace
+| mask_insolation lat=45 out=sun_mask
+| carve_arch cx=0.5 cy=0.5 span=180 height=120 length=140 roof=55
+| overhang_cliff cx=0.72 cy=0.68 radius=100 depth=80 height=70
+| hydro fill_lakes=false
+| biome theme=canyon lat=36
+";
+    std::fs::write(&dsl_path, dsl).unwrap();
+
+    let out_dir = dir.join("out");
+    let res = Command::new(bin)
+        .args([
+            "build",
+            "--dsl",
+            dsl_path.to_str().unwrap(),
+            "--res",
+            "64",
+            "--export-all",
+            "--export-masks",
+            "--volumetric-render",
+            "--render-size",
+            "200x120",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "v3.5 build failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+
+    assert!(out_dir.join("masks/sun_mask.png").exists());
+    assert!(out_dir.join("aerial.png").exists());
+    let usda = std::fs::read_to_string(out_dir.join("terrain_lod0.usda")).unwrap();
+    assert!(usda.contains("UsdPreviewSurface"));
+    assert!(usda.contains("UsdUVTexture"));
+    assert!(usda.contains("UsdPrimvarReader_float2"));
+    assert!(usda.contains("rel material:binding = </TerrainRoot/Looks/TerrainPBR>"));
+    assert!(usda.contains("@./albedo.png@"));
+    assert!(usda.contains("@./normal.png@"));
+    assert!(usda.contains("@./orm.png@"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

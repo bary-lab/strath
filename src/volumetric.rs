@@ -476,6 +476,169 @@ fn eval_volumetric_sdf(
     d
 }
 
+/// Compiled 3D volumetric signed-distance field evaluator supporting sphere-tracing,
+/// analytical gradient normals, 3D soft shadows, and 3D volumetric ambient occlusion.
+pub struct VolumetricSdf<'a> {
+    hf: &'a HeightField,
+    features: Vec<ResolvedFeature>,
+    pub world_m: f32,
+    pub min_y: f32,
+    pub max_y: f32,
+}
+
+impl<'a> VolumetricSdf<'a> {
+    /// Compiles `hf` + 3D volumetric CSG features into a fast sphere-traceable 3D SDF.
+    pub fn new(hf: &'a HeightField, features: &[VolumetricFeature]) -> Self {
+        let world_m = hf.scale.world_size_m.max(1.0);
+        let resolved = resolve_features(hf, features);
+        let (mut min_y, mut max_y) = hf.elevation_range();
+        for feat in &resolved {
+            match feat {
+                ResolvedFeature::Arch {
+                    base_y,
+                    arch_h,
+                    roof_thick,
+                    ..
+                } => {
+                    max_y = max_y.max(base_y + arch_h + roof_thick * 1.45);
+                    min_y = min_y.min(base_y - roof_thick);
+                }
+                ResolvedFeature::Cave { nodes, radius, .. } => {
+                    for p in nodes {
+                        min_y = min_y.min(p[1] - radius * 1.5);
+                    }
+                }
+                ResolvedFeature::Overhang { cy, half_h, .. } => {
+                    min_y = min_y.min(cy - half_h * 1.5);
+                }
+            }
+        }
+        Self {
+            hf,
+            features: resolved,
+            world_m,
+            min_y: min_y - 80.0,
+            max_y: max_y + 60.0,
+        }
+    }
+
+    /// Signed distance at world position `(wx, wy, wz)` (`< 0` solid rock, `> 0` open air).
+    #[inline]
+    pub fn eval(&self, wx: f32, wy: f32, wz: f32) -> f32 {
+        let sy = sample_hf_exact(self.hf, wx, wz);
+        eval_volumetric_sdf(wx, wy, wz, sy, &self.features)
+    }
+
+    /// Outward-pointing unit 3D surface normal via central finite differences (supports downward
+    /// overhang & arch-ceiling normals `ny < 0`).
+    #[inline]
+    pub fn normal(&self, wx: f32, wy: f32, wz: f32) -> [f32; 3] {
+        let eps = (self.hf.cell_size_m() * 0.25).clamp(0.4, 3.0);
+        let gx = self.eval(wx + eps, wy, wz) - self.eval(wx - eps, wy, wz);
+        let gy = self.eval(wx, wy + eps, wz) - self.eval(wx, wy - eps, wz);
+        let gz = self.eval(wx, wy, wz + eps) - self.eval(wx, wy, wz - eps);
+        let len = (gx * gx + gy * gy + gz * gz).sqrt();
+        if len > 1e-6 {
+            [gx / len, gy / len, gz / len]
+        } else {
+            [0.0, 1.0, 0.0]
+        }
+    }
+
+    /// Conservative 3D SDF sphere-tracing along `origin + t * dir` over `[t_min, t_max]`.
+    /// Returns `Some(t_hit)` on rock intersection or `None` when the ray escapes cleanly into open sky
+    /// (for example, passing straight through a carved natural stone arch).
+    pub fn sphere_trace(&self, origin: [f32; 3], dir: [f32; 3], t_min: f32, t_max: f32) -> Option<f32> {
+        let mut t = t_min.max(0.0);
+        let hit_eps = (self.hf.cell_size_m() * 0.03).clamp(0.12, 0.75);
+        let min_step = (self.hf.cell_size_m() * 0.06).clamp(0.25, 1.25);
+        let mut prev_t = t;
+        let prev_d = self.eval(
+            origin[0] + dir[0] * t,
+            origin[1] + dir[1] * t,
+            origin[2] + dir[2] * t,
+        );
+        if prev_d <= hit_eps {
+            return Some(t);
+        }
+
+        for _ in 0..240 {
+            if t > t_max {
+                break;
+            }
+            let px = origin[0] + dir[0] * t;
+            let py = origin[1] + dir[1] * t;
+            let pz = origin[2] + dir[2] * t;
+            let d = self.eval(px, py, pz);
+            if d <= hit_eps {
+                // Bisect sign crossing for crisp sub-meter arch & cliff silhouettes
+                let mut lo = prev_t;
+                let mut hi = t;
+                for _ in 0..7 {
+                    let mid = 0.5 * (lo + hi);
+                    let md = self.eval(
+                        origin[0] + dir[0] * mid,
+                        origin[1] + dir[1] * mid,
+                        origin[2] + dir[2] * mid,
+                    );
+                    if md <= 0.0 {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                    }
+                }
+                return Some(hi);
+            }
+            prev_t = t;
+            // Conservative Lipschitz factor 0.52 prevents over-stepping distorted CSG/noise fields
+            let step = (d * 0.52).max(min_step + t * 0.0012);
+            t += step;
+        }
+        None
+    }
+
+    /// True 3D SDF soft shadow marching toward `sun_dir` (casts authentic dark shadows under
+    /// overhanging cliffs, stone arch lintels, and inside cave entrances).
+    pub fn soft_shadow(&self, origin: [f32; 3], sun_dir: [f32; 3], t_max: f32) -> f32 {
+        let mut t = (self.hf.cell_size_m() * 0.35).clamp(1.2, 4.5);
+        let mut shade = 1.0f32;
+        for _ in 0..72 {
+            if t > t_max {
+                break;
+            }
+            let d = self.eval(
+                origin[0] + sun_dir[0] * t,
+                origin[1] + sun_dir[1] * t,
+                origin[2] + sun_dir[2] * t,
+            );
+            if d <= 0.05 {
+                return 0.0;
+            }
+            shade = shade.min((8.0 * d / t).clamp(0.0, 1.0));
+            t += (d * 0.55).clamp(1.2, 45.0);
+        }
+        shade.clamp(0.0, 1.0)
+    }
+
+    /// 5-step 3D SDF ambient occlusion along outward surface normal `nrm`.
+    pub fn ambient_occlusion(&self, pos: [f32; 3], nrm: [f32; 3]) -> f32 {
+        let base_step = (self.hf.cell_size_m() * 0.75).clamp(2.5, 16.0);
+        let mut occ = 0.0f32;
+        let mut weight = 0.5f32;
+        for k in 1..=5 {
+            let dist = base_step * (k as f32) * 1.15;
+            let d = self.eval(
+                pos[0] + nrm[0] * dist,
+                pos[1] + nrm[1] * dist,
+                pos[2] + nrm[2] * dist,
+            );
+            occ += weight * ((dist - d).max(0.0) / dist).clamp(0.0, 1.0);
+            weight *= 0.58;
+        }
+        (1.0 - occ * 1.25).clamp(0.10, 1.0)
+    }
+}
+
 /// 6 Kuhn tetrahedra decomposing a unit cube with strictly positive volume (`det = +1`)
 /// and translationally identical shared diagonals across all 6 faces (zero face ambiguity!).
 const KUHN_TETS: [[usize; 4]; 6] = [
@@ -971,6 +1134,58 @@ mod tests {
         assert!(
             max_z_hits >= 4,
             "expected >= 4 vertical intersections proving true 3D overhang/arch/cave topology, got {max_z_hits}"
+        );
+    }
+
+    #[test]
+    fn volumetric_sdf_rays_pass_through_arch_to_sky_and_hit_lintel_and_floor() {
+        let mut hf = HeightField::new(
+            64,
+            64,
+            WorldScale {
+                world_size_m: 1024.0,
+                max_elevation_m: 600.0,
+                sea_level_m: 0.0,
+                tileable: false,
+            },
+        );
+        for v in &mut hf.bedrock {
+            *v = 120.0;
+        }
+        let arch = VolumetricFeature::Arch(ArchConfig {
+            cx: 0.50,
+            cz: 0.50,
+            azimuth_deg: 0.0, // tunnel axis runs along +X
+            span_m: 180.0,
+            height_m: 130.0,
+            length_m: 140.0,
+            roof_thickness_m: 60.0,
+            base_elev_m: Some(120.0),
+            build_bridge: true,
+            roughness: 0.05,
+            seed: 11,
+        });
+        let sdf = VolumetricSdf::new(&hf, &[arch]);
+
+        // Horizontal ray along +X straight through the open arch vault (y = 120 + 55 = 175) -> MUST see open sky!
+        let ray_through = sdf.sphere_trace([-300.0, 175.0, 0.0], [1.0, 0.0, 0.0], 1.0, 700.0);
+        assert!(
+            ray_through.is_none(),
+            "ray passing through carved arch opening must hit open sky, got {ray_through:?}"
+        );
+
+        // Horizontal ray aimed at the solid sandstone bridge lintel above (y = 120 + 130 + 25 = 275) -> MUST hit rock!
+        let ray_roof = sdf.sphere_trace([-300.0, 275.0, 0.0], [1.0, 0.0, 0.0], 1.0, 700.0);
+        assert!(
+            ray_roof.is_some(),
+            "ray aimed at arch stone roof lintel must hit rock"
+        );
+
+        // Horizontal ray aimed into the ground below the arch floor (y = 100) -> MUST hit rock!
+        let ray_floor = sdf.sphere_trace([-300.0, 100.0, 0.0], [1.0, 0.0, 0.0], 1.0, 700.0);
+        assert!(
+            ray_floor.is_some(),
+            "ray aimed at terrain floor beneath arch must hit rock"
         );
     }
 }

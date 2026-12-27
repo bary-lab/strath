@@ -9,6 +9,7 @@ use crate::biome::{BiomeMap, BiomeTheme};
 use crate::field::HeightField;
 use crate::noise::{FractalParams, fbm, gradient_noise_2d_deriv};
 use crate::parallel::par_for_each_row_mut;
+use crate::volumetric::{VolumetricFeature, VolumetricSdf};
 
 /// Time-of-day physical atmosphere & sky lighting preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1431,6 +1432,252 @@ pub fn render_aerial(hf: &HeightField, biomes: &BiomeMap, cfg: AerialConfig) -> 
     rgb
 }
 
+/// Renders a true 3D volumetric SDF sphere-traced perspective view (`RGB8` buffer of
+/// `cfg.width * cfg.height * 3`) capable of seeing open sky directly THROUGH carved natural
+/// stone arches and casting deep 3D shadows & ambient occlusion UNDER overhanging sea cliffs
+/// and inside caves — impossible in 2.5D heightfield raymarchers!
+pub fn render_volumetric(
+    hf: &HeightField,
+    biomes: &BiomeMap,
+    features: &[VolumetricFeature],
+    cfg: AerialConfig,
+) -> Vec<u8> {
+    if features.is_empty() {
+        return render_aerial(hf, biomes, cfg);
+    }
+
+    let sdf = VolumetricSdf::new(hf, features);
+    let scene = RenderScene::build(hf, biomes);
+    let sun = sun_direction(cfg.sun_elev_deg, cfg.sun_azimuth_deg);
+    let world = hf.scale.world_size_m.max(1.0);
+    let sea = hf.scale.sea_level_m;
+    let relief = (sdf.max_y - scene.min_h.max(sea)).max(200.0);
+
+    let cam_x = (cfg.cam_uv[0] - 0.5) * world;
+    let cam_z = (cfg.cam_uv[1] - 0.5) * world;
+    let (cam_ground, cam_water) = scene.sample_surface(cam_x, cam_z);
+    let cam_y = if cfg.cam_alt_m > 0.0 {
+        cfg.cam_alt_m
+    } else {
+        let base_elev = scene.min_h.max(sea) + relief * cfg.cam_relief_ratio;
+        base_elev.max(cam_ground.max(cam_water) + 180.0)
+    };
+    let cam_pos = Vec3(cam_x, cam_y, cam_z);
+
+    let look_x = (cfg.look_uv[0] - 0.5) * world;
+    let look_z = (cfg.look_uv[1] - 0.5) * world;
+    let (look_ground, look_water) = scene.sample_surface(look_x, look_z);
+    let look_y = look_ground.max(look_water) + cfg.look_alt_bias_m;
+    let look_pos = Vec3(look_x, look_y, look_z);
+
+    let forward = look_pos.sub(cam_pos).norm();
+    let right = forward.cross(Vec3(0.0, 1.0, 0.0)).norm();
+    let up = right.cross(forward).norm();
+
+    let aspect = cfg.width as f32 / cfg.height.max(1) as f32;
+    let tan_half_fov = (cfg.fov_deg.clamp(18.0, 90.0) * 0.5).to_radians().tan();
+    let max_t = world * 2.6;
+    let half_w = world * 0.5;
+    let theme = biomes.theme;
+
+    let (mut sun_col, mut sky_fill, bounce_col) = match theme {
+        BiomeTheme::Alpine => (
+            Vec3(2.15, 1.82, 1.42),
+            Vec3(0.18, 0.34, 0.68),
+            Vec3(0.07, 0.09, 0.12),
+        ),
+        BiomeTheme::Canyon => (
+            Vec3(2.25, 1.62, 1.02),
+            Vec3(0.20, 0.31, 0.56),
+            Vec3(0.28, 0.11, 0.045),
+        ),
+        BiomeTheme::Volcanic => (
+            Vec3(2.10, 1.92, 1.56),
+            Vec3(0.18, 0.40, 0.68),
+            Vec3(0.06, 0.10, 0.08),
+        ),
+        BiomeTheme::Highland => (
+            Vec3(1.95, 1.64, 1.24),
+            Vec3(0.20, 0.30, 0.48),
+            Vec3(0.07, 0.09, 0.06),
+        ),
+    };
+    match cfg.lighting {
+        LightingPreset::GoldenHour => {}
+        LightingPreset::Noon => {
+            sun_col = Vec3(2.45, 2.40, 2.32);
+            sky_fill = Vec3(0.26, 0.48, 0.82);
+        }
+        LightingPreset::Alpenglow => {
+            sun_col = Vec3(2.35, 1.02, 0.66);
+            sky_fill = Vec3(0.24, 0.17, 0.42);
+        }
+        LightingPreset::Overcast => {
+            sun_col = Vec3(0.75, 0.78, 0.84);
+            sky_fill = Vec3(0.58, 0.62, 0.68);
+        }
+    }
+
+    let haze_col = match cfg.lighting {
+        LightingPreset::Alpenglow => Vec3(0.62, 0.30, 0.32),
+        LightingPreset::Overcast => Vec3(0.46, 0.49, 0.53),
+        LightingPreset::Noon => Vec3(0.40, 0.62, 0.86),
+        LightingPreset::GoldenHour => match theme {
+            BiomeTheme::Canyon => Vec3(0.56, 0.46, 0.39),
+            BiomeTheme::Highland => Vec3(0.32, 0.40, 0.50),
+            BiomeTheme::Volcanic => Vec3(0.28, 0.50, 0.68),
+            BiomeTheme::Alpine => Vec3(0.28, 0.42, 0.64),
+        },
+    };
+
+    let aa = cfg.aa_samples.clamp(1, 2);
+    let sub_offsets: &[(f32, f32)] = if aa == 2 {
+        &[(0.125, 0.375), (0.625, 0.125), (0.375, 0.875), (0.875, 0.625)]
+    } else {
+        &[(0.5, 0.5)]
+    };
+    let inv_spp = 1.0 / sub_offsets.len() as f32;
+
+    let mut rgb = vec![0u8; cfg.width * cfg.height * 3];
+    let sdf_ref = &sdf;
+    let scene_ref = &scene;
+
+    par_for_each_row_mut(&mut rgb, cfg.width * 3, |py, row| {
+        for px in 0..cfg.width {
+            let mut accum = Vec3(0.0, 0.0, 0.0);
+            for &(ox, oy) in sub_offsets {
+                let ndc_y = 1.0 - 2.0 * ((py as f32 + oy) / cfg.height as f32);
+                let ndc_x = 2.0 * ((px as f32 + ox) / cfg.width as f32) - 1.0;
+                let ray_dir = forward
+                    .add(right.mul(ndc_x * aspect * tan_half_fov))
+                    .add(up.mul(ndc_y * tan_half_fov))
+                    .norm();
+
+                let mut t_min = 0.0f32;
+                let mut t_max = max_t;
+                let mut hit_box = true;
+                for (o, d, bmin, bmax) in [
+                    (cam_pos.0, ray_dir.0, -half_w, half_w),
+                    (cam_pos.2, ray_dir.2, -half_w, half_w),
+                    (cam_pos.1, ray_dir.1, sdf_ref.min_y, sdf_ref.max_y),
+                ] {
+                    if d.abs() < 1e-7 {
+                        if o < bmin || o > bmax {
+                            hit_box = false;
+                            break;
+                        }
+                    } else {
+                        let inv = 1.0 / d;
+                        let mut t0 = (bmin - o) * inv;
+                        let mut t1 = (bmax - o) * inv;
+                        if t0 > t1 {
+                            std::mem::swap(&mut t0, &mut t1);
+                        }
+                        t_min = t_min.max(t0);
+                        t_max = t_max.min(t1);
+                        if t_min > t_max {
+                            hit_box = false;
+                            break;
+                        }
+                    }
+                }
+
+                let mut radiance = sky_radiance(ray_dir, sun, theme, cfg.lighting, cfg.cloud_coverage);
+
+                if hit_box
+                    && let Some(hit_t) = sdf_ref.sphere_trace(
+                        [cam_pos.0, cam_pos.1, cam_pos.2],
+                        [ray_dir.0, ray_dir.1, ray_dir.2],
+                        t_min.max(0.5),
+                        t_max,
+                    )
+                {
+                    let hit_p = cam_pos.add(ray_dir.mul(hit_t));
+                    let n_arr = sdf_ref.normal(hit_p.0, hit_p.1, hit_p.2);
+                    let nrm = Vec3(n_arr[0], n_arr[1], n_arr[2]);
+                    let ao = sdf_ref.ambient_occlusion([hit_p.0, hit_p.1, hit_p.2], n_arr);
+                    let shd_orig = [
+                        hit_p.0 + n_arr[0] * 2.2,
+                        hit_p.1 + n_arr[1] * 2.2,
+                        hit_p.2 + n_arr[2] * 2.2,
+                    ];
+                    let shadow = sdf_ref.soft_shadow(shd_orig, [sun.0, sun.1, sun.2], world * 0.75);
+
+                    // Triplanar geological strata & overhanging rock albedo
+                    let strata = (hit_p.1 * 0.085
+                        + (hit_p.0 * 0.008).sin() * 1.4
+                        + (hit_p.2 * 0.008).cos() * 1.1)
+                        .sin()
+                        * 0.5
+                        + 0.5;
+                    let rock_col = match theme {
+                        BiomeTheme::Canyon => Vec3(0.42, 0.14, 0.065)
+                            .lerp(Vec3(0.56, 0.25, 0.11), strata)
+                            .mul(0.85 + 0.25 * strata),
+                        BiomeTheme::Alpine => Vec3(0.18, 0.19, 0.22).mul(0.80 + 0.35 * strata),
+                        BiomeTheme::Volcanic => Vec3(0.10, 0.10, 0.11).mul(0.78 + 0.36 * strata),
+                        BiomeTheme::Highland => Vec3(0.17, 0.18, 0.16).mul(0.80 + 0.32 * strata),
+                    };
+
+                    // Upward-facing terrain blends smoothly with biome surface shading; vertical walls &
+                    // downward overhang/arch ceilings (`nrm.1 < 0.35`) reveal true 3D stratified rock!
+                    let top_blend = smoothstep(0.45, 0.85, nrm.1);
+                    let surface_albedo = if top_blend > 0.01 {
+                        let base_col = scene_ref.shade_hit(
+                            hit_p,
+                            ray_dir,
+                            sun,
+                            theme,
+                            cfg.lighting,
+                            cfg.cloud_coverage,
+                            false,
+                        );
+                        // Extract approximate diffuse reflectance for smooth transition
+                        let ndotl = nrm.dot(sun).max(0.0);
+                        let sky_hemi = (nrm.1 * 0.5 + 0.5).clamp(0.06, 1.0);
+                        let rock_lit = rock_col.mul_v(
+                            sun_col
+                                .mul(ndotl * shadow)
+                                .add(sky_fill.mul(sky_hemi * ao * 0.38))
+                                .add(bounce_col.mul((1.0 - sky_hemi) * ao * 0.45)),
+                        );
+                        rock_lit.lerp(base_col.mul(0.65 + 0.35 * shadow * ao), top_blend)
+                    } else {
+                        let ndotl = nrm.dot(sun).max(0.0);
+                        let sky_hemi = (nrm.1 * 0.5 + 0.5).clamp(0.05, 1.0);
+                        rock_col.mul_v(
+                            sun_col
+                                .mul(ndotl * shadow)
+                                .add(sky_fill.mul(sky_hemi * ao * 0.36))
+                                .add(bounce_col.mul((1.0 - sky_hemi) * ao * 0.42)),
+                        )
+                    };
+
+                    let dist_norm = (hit_t / world).max(0.0);
+                    let aerial = (1.0 - (-dist_norm * 0.34 * cfg.haze_density).exp()).clamp(0.0, 0.65);
+                    let alt_norm = ((hit_p.1 - sea) / relief).clamp(0.0, 1.0);
+                    let valley_fog = (1.0 - smoothstep(0.02, 0.42, alt_norm))
+                        * (1.0 - (-dist_norm * 0.95 * cfg.valley_mist).exp())
+                        * cfg.valley_mist
+                        * 0.42;
+                    let mist_col = haze_col.lerp(Vec3(0.72, 0.76, 0.84), 0.38);
+                    let mut col = surface_albedo.lerp(mist_col, valley_fog.clamp(0.0, 0.48));
+                    col = col.lerp(haze_col, aerial);
+                    radiance = col;
+                }
+                accum = accum.add(radiance);
+            }
+
+            let pix = aces_to_srgb(accum.mul(inv_spp), cfg.exposure);
+            row[px * 3] = pix[0];
+            row[px * 3 + 1] = pix[1];
+            row[px * 3 + 2] = pix[2];
+        }
+    });
+
+    rgb
+}
+
 /// Renders a crisp top-down orthographic satellite photograph (`width × height` RGB8).
 pub fn render_satellite(
     hf: &HeightField,
@@ -1784,5 +2031,76 @@ mod tests {
         // All 4 presets produce distinct renderings
         assert!((lum_gold - lum_noon).abs() > 2.0 || (rb_gold - rb_noon).abs() > 0.05);
         assert!(lum_ovc > 20.0 && lum_gold > 20.0);
+    }
+
+    #[test]
+    fn volumetric_renderer_sees_sky_through_carved_arch_and_rock_above_and_below() {
+        use crate::biome::{BiomeConfig, compute_biomes};
+        use crate::field::WorldScale;
+        use crate::volumetric::{ArchConfig, VolumetricFeature};
+
+        let mut hf = HeightField::new(
+            64,
+            64,
+            WorldScale {
+                world_size_m: 1024.0,
+                max_elevation_m: 600.0,
+                sea_level_m: 0.0,
+                tileable: false,
+            },
+        );
+        for v in &mut hf.bedrock {
+            *v = 120.0;
+        }
+        let bm = compute_biomes(&hf, BiomeConfig::for_theme(BiomeTheme::Canyon));
+        let features = [VolumetricFeature::Arch(ArchConfig {
+            cx: 0.50,
+            cz: 0.50,
+            azimuth_deg: 0.0,
+            span_m: 180.0,
+            height_m: 130.0,
+            length_m: 140.0,
+            roof_thickness_m: 60.0,
+            base_elev_m: Some(120.0),
+            build_bridge: true,
+            roughness: 0.05,
+            seed: 17,
+        })];
+
+        // Place camera facing horizontally straight through the arch opening along +X!
+        let mut cfg = AerialConfig::for_theme(BiomeTheme::Canyon, 96, 64);
+        cfg.cam_uv = [0.18, 0.50];
+        cfg.cam_alt_m = 185.0;
+        cfg.look_uv = [0.50, 0.50];
+        cfg.look_alt_bias_m = 65.0; // look at y = 185 right through arch center
+        cfg.fov_deg = 52.0;
+        cfg.apply_lighting_preset(LightingPreset::Noon);
+
+        let rgb = render_volumetric(&hf, &bm, &features, cfg);
+        assert_eq!(rgb.len(), 96 * 64 * 3);
+
+        // Center pixel looks through the open arch -> blue noon sky (B > R)!
+        let center_idx = (32 * 96 + 48) * 3;
+        let (cr, _cg, cb) = (rgb[center_idx], rgb[center_idx + 1], rgb[center_idx + 2]);
+        assert!(
+            cb > cr + 15,
+            "center ray through sandstone arch must see blue sky (got RGB={cr},{_cg},{cb})"
+        );
+
+        // Upper-center row hits the warm sandstone lintel bridge above the opening (R > B)!
+        let roof_idx = (17 * 96 + 48) * 3;
+        let (rr, _rg, rb) = (rgb[roof_idx], rgb[roof_idx + 1], rgb[roof_idx + 2]);
+        assert!(
+            rr > rb + 10,
+            "ray aimed above arch opening must hit warm sandstone lintel (got RGB={rr},{_rg},{rb})"
+        );
+
+        // Lower-center row hits the solid canyon floor below the opening (R > B)!
+        let floor_idx = (54 * 96 + 48) * 3;
+        let (fr, _fg, fb) = (rgb[floor_idx], rgb[floor_idx + 1], rgb[floor_idx + 2]);
+        assert!(
+            fr > fb + 10,
+            "ray aimed below arch opening must hit warm terrain floor (got RGB={fr},{_fg},{fb})"
+        );
     }
 }

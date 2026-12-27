@@ -23,7 +23,7 @@ use crate::io::geojson::{
 use crate::level::{PlateauConfig, SplineFlattenConfig, apply_flatten_spline, apply_stamp_plateau};
 use crate::mask::{
     CurvatureMode, MaskCombineOp, MaskRegister, apply_hardness_mask, mask_blur, mask_cavity,
-    mask_combine, mask_curvature, mask_flow, mask_height, mask_slope,
+    mask_combine, mask_curvature, mask_flow, mask_height, mask_insolation, mask_slope,
 };
 use crate::noise::FractalParams;
 use crate::tectonics::{
@@ -605,6 +605,17 @@ pub fn execute_pipeline(
                 let strength = get_f32(&st.args, "strength", 1.2);
                 masks.insert(out_name, mask_cavity(&hf, radius, strength));
             }
+            "mask_insolation" => {
+                let out_name = st
+                    .args
+                    .get("out")
+                    .cloned()
+                    .unwrap_or_else(|| "insolation".to_string());
+                let lat = get_opt_f32(&st.args, "lat")
+                    .or_else(|| get_opt_f32(&st.args, "latitude"))
+                    .unwrap_or(45.0);
+                masks.insert(out_name, mask_insolation(&hf, lat));
+            }
             "mask_combine" => {
                 let a_name = st
                     .args
@@ -1023,6 +1034,9 @@ pub fn execute_pipeline(
                 b.snowline = get_f32(&st.args, "snowline", b.snowline);
                 b.timberline = get_f32(&st.args, "timberline", b.timberline);
                 b.moisture = get_f32(&st.args, "moisture", b.moisture);
+                b.latitude_deg = get_opt_f32(&st.args, "lat")
+                    .or_else(|| get_opt_f32(&st.args, "latitude"))
+                    .unwrap_or(b.latitude_deg);
                 b.seed = stage_seed;
                 biome_cfg = Some(b);
             }

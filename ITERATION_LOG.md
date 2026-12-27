@@ -297,3 +297,19 @@
   - `RUSTFLAGS="-D warnings" cargo clippy --all-targets -- -D warnings`（`full` & `lite` 双模式）：**0 警告**。
   - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**68/68**（58 单元测试 + 10 集成测试）全绿。
   - 双档 `release-lite` 体积：`lite` = **718.6 KiB (`735,824 B`, `<= 740 KB`)**、`full` = **2.13 MiB (`2,238,352 B`, `<= 2.42 MiB`)**。
+
+## `v3.5.0` — 物理太阳辐射与坡向生态、真 3D 体积 SDF 球追踪渲染与 OpenUSD PBR `.usda`
+- **物理多方位角太阳辐射与半球天空视野因子 ([`src/mask.rs`](./src/mask.rs), [`src/biome.rs`](./src/biome.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/tiling.rs`](./src/tiling.rs))**：
+  - 新增 `compute_insolation` 与 `mask_insolation(lat=45, out=sun_mask)`（第 40 个 DSL 算子）：基于地理纬度与晨-午-暮 6 方位太阳弧 + Kasten 大气透射率 + 指数步长地形自阴影追踪计算真实日积分太阳辐射，并同步计算 8 方位 Dozier/Yokoyama 半球 Sky-View Factor (`sky_view`)。
+  - 将 `insolation` 与 `sky_view` 深度集成进 `compute_biomes`（支持 `biome lat=...`）：高纬北坡背阴面自然保留更深积雪与繁茂苔藓/针叶林，向阳南坡则更早消融并裸露岩壁碎石。
+  - 新增南北坡辐射不对称（南北半球反转）、峡谷 vs 山脊 Sky-View Factor 及阿尔卑斯北坡积雪/苔藓生态单元测试。
+- **真 3D 体积 SDF 球追踪预览渲染器 ([`src/volumetric.rs`](./src/volumetric.rs), [`src/render.rs`](./src/render.rs), [`src/main.rs`](./src/main.rs), [`src/mcp.rs`](./src/mcp.rs))**：
+  - 抽象可复用 `VolumetricSdf` 评估器，提供保守 Lipschitz 球追踪（`sphere_trace` + 7 步二分求精）、支持朝下顶板法线的 3D SDF 梯度法线（`normal`）、真 3D 软阴影（`soft_shadow`）与 5 步 3D 环境光遮蔽（`ambient_occlusion`）。
+  - 新增 `render_volumetric` 与 `--volumetric-render` CLI 标志（当场景存在 `overhang_cliff` / `carve_arch` / `carve_cave` 时 CLI 与 MCP `strath_render` 自动启用）：光线穿透天然石拱门直接呈现背后蓝天白云，悬崖倒挂下方投射真实 3D 阴影与暗部 AO；单元测试严格验证穿拱光线命中蓝天、上方拱梁与下方地面命中暖色砂岩。
+- **OpenUSD 完整 PBR 材质 `.usda` 导出 ([`src/io/mesh.rs`](./src/io/mesh.rs))**：
+  - 新增 `write_usda_pbr` 并升级 `write_usda`：自动生成 `MaterialBindingAPI`、`UsdPreviewSurface`、`UsdPrimvarReader_float2`（绑定 `primvars:st`）及 3 个 `UsdUVTexture` 节点引用 `./albedo.png`（sRGB）、`./normal.png`（raw + `[2,2,2]/[-1,-1,-1]` 切线空间映射）与 `./orm.png`（R=AO, G=Roughness），在 Houdini Solaris / Omniverse / Blender / Unreal 中开箱即用。
+- **全栈双模式验证、安全审计与体积核验**：
+  - `#![forbid(unsafe_code)]`：`0` `unsafe`、`0` 生产 `.unwrap()/.expect()`。
+  - `RUSTFLAGS="-D warnings" cargo clippy --all-targets -- -D warnings`（`full` & `lite` 双模式）：**0 警告**。
+  - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**73/73**（62 单元测试 + 11 集成测试）全绿。
+  - 双档 `release-lite` 体积：`lite` = **718.7 KiB (`735,920 B`, `<= 780 KB`)**、`full` = **2.15 MiB (`2,254,960 B`, `<= 2.48 MiB`)**。

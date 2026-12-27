@@ -4,6 +4,7 @@
 //! plus Bridson O(N) Poisson-disk vegetation scatter.
 
 use crate::field::HeightField;
+use crate::mask::compute_insolation;
 use crate::noise::{FractalParams, Rng, fbm};
 use crate::parallel::par_for_each_row_mut;
 use std::f32::consts::TAU;
@@ -46,6 +47,8 @@ pub struct BiomeConfig {
     pub timberline: f32,
     pub moisture: f32,
     pub sun_azimuth_deg: f32,
+    /// Geographic latitude in degrees (`+45` = Northern Hemisphere; controls multi-azimuth solar insolation).
+    pub latitude_deg: f32,
     pub seed: u32,
 }
 
@@ -58,6 +61,7 @@ impl BiomeConfig {
                 timberline: 0.44,
                 moisture: 1.15,
                 sun_azimuth_deg: 122.0,
+                latitude_deg: 46.0,
                 seed: 101,
             },
             BiomeTheme::Canyon => Self {
@@ -66,6 +70,7 @@ impl BiomeConfig {
                 timberline: 0.22,
                 moisture: 0.32,
                 sun_azimuth_deg: 228.0,
+                latitude_deg: 36.0,
                 seed: 202,
             },
             BiomeTheme::Volcanic => Self {
@@ -74,6 +79,7 @@ impl BiomeConfig {
                 timberline: 0.66,
                 moisture: 1.45,
                 sun_azimuth_deg: 132.0,
+                latitude_deg: 21.0,
                 seed: 303,
             },
             BiomeTheme::Highland => Self {
@@ -82,6 +88,7 @@ impl BiomeConfig {
                 timberline: 0.38,
                 moisture: 1.70,
                 sun_azimuth_deg: 118.0,
+                latitude_deg: 57.0,
                 seed: 404,
             },
         }
@@ -105,6 +112,10 @@ pub struct BiomeMap {
     pub weights: Vec<[f32; 8]>,
     pub wetness: Vec<f32>,
     pub curvature: Vec<f32>,
+    /// Multi-azimuth physical solar insolation in `[0.0, 1.0]`.
+    pub insolation: Vec<f32>,
+    /// Hemispherical Sky-View Factor in `[0.0, 1.0]`.
+    pub sky_view: Vec<f32>,
 }
 
 impl BiomeMap {
@@ -149,6 +160,7 @@ pub fn compute_biomes(hf: &HeightField, cfg: BiomeConfig) -> BiomeMap {
     let sun_dz = sun_az.sin();
 
     let heights = hf.combined_heights();
+    let solar = compute_insolation(hf, cfg.latitude_deg);
     let mut weights = vec![[0.0f32; 8]; n];
     let mut wetness = vec![0.0f32; n];
     let mut curvature = vec![0.0f32; n];
@@ -198,6 +210,8 @@ pub fn compute_biomes(hf: &HeightField, cfg: BiomeConfig) -> BiomeMap {
     let wet_ref = &wetness;
     let curv_ref = &curvature;
     let h_ref = &heights;
+    let insol_ref = &solar.insolation;
+    let svf_ref = &solar.sky_view;
     let area_scale = (n as f32 / (512.0 * 512.0)).max(0.06);
     let river_thresh = (340.0 * area_scale).max(20.0);
 
@@ -210,9 +224,15 @@ pub fn compute_biomes(hf: &HeightField, cfg: BiomeConfig) -> BiomeMap {
             let norm_h = ((elev - land_lo) / land_span).clamp(0.0, 1.0);
             let nrm = hf.normal_at(x, y);
             let slope_deg = nrm[1].clamp(0.0, 1.0).acos().to_degrees();
-            let insolation = (nrm[0] * sun_dx + nrm[2] * sun_dz).clamp(-1.0, 1.0);
+            // Combine physical multi-azimuth solar insolation with local azimuth aspect
+            let phys_insol = insol_ref[i];
+            let svf = svf_ref[i];
+            let aspect_dot = (nrm[0] * sun_dx + nrm[2] * sun_dz).clamp(-1.0, 1.0);
+            // Signed insolation anomaly: negative on shaded north slopes, positive on sun-baked south slopes
+            let insolation = ((phys_insol - 0.50) * 1.75 + aspect_dot * 0.25).clamp(-1.0, 1.0);
+            let shade_cool = (1.0 - phys_insol).clamp(0.0, 1.0);
             let jitter = fbm(u, v, noise_p) * 0.075;
-            let wet = wet_ref[i];
+            let wet = (wet_ref[i] + shade_cool * 0.14 * cfg.moisture).clamp(0.0, 1.0);
             let curv = curv_ref[i];
             let sed = hf.sediment[i];
             let wear = hf.wear[i];
@@ -232,8 +252,9 @@ pub fn compute_biomes(hf: &HeightField, cfg: BiomeConfig) -> BiomeMap {
 
             let dry = (1.0 - ch[7]).max(0.0);
             if dry > 1e-4 {
-                // 0: Snow & glacial ice — generous alpine snowpacks & couloir drifts up to 42-54°, shedding off sheer granite arêtes
-                let snow_elev = norm_h + jitter * 0.85 - insolation * 0.065 - curv * 0.22;
+                // 0: Snow & glacial ice — shaded north-facing slopes & sheltered gullies (low insolation/SVF)
+                // retain deeper snowpacks at lower elevation while sun-baked south slopes melt earlier!
+                let snow_elev = norm_h + jitter * 0.85 - insolation * 0.11 + (1.0 - svf) * 0.045 - curv * 0.22;
                 let (snow_s0, snow_s1) = match cfg.theme {
                     BiomeTheme::Alpine => (37.0, 53.0),
                     _ => (28.0, 44.0),
@@ -255,8 +276,11 @@ pub fn compute_biomes(hf: &HeightField, cfg: BiomeConfig) -> BiomeMap {
                 let cliff_slope = smoothstep(cliff_min, cliff_min + 14.0, slope_deg + jitter * 24.0);
                 let wear_expose = (wear / (wear + 18.0)).clamp(0.0, 0.58)
                     * smoothstep(22.0, 38.0, slope_deg);
-                let cliff_w = (cliff_slope * 1.2 + wear_expose * 0.45 + (curv * 0.45).clamp(0.0, 0.28))
-                    .clamp(0.0, 1.0);
+                let cliff_w = (cliff_slope * 1.2
+                    + wear_expose * 0.45
+                    + (curv * 0.45).clamp(0.0, 0.28)
+                    + insolation.max(0.0) * 0.14 * smoothstep(14.0, 32.0, slope_deg))
+                .clamp(0.0, 1.0);
 
                 // 6: Stratified sandstone / volcanic summit cinder / basalt ledges
                 let strata_w = match cfg.theme {
@@ -288,9 +312,11 @@ pub fn compute_biomes(hf: &HeightField, cfg: BiomeConfig) -> BiomeMap {
                     _ => (beach_band * 0.8 + scree_w * 0.65 + river_w * 0.22).clamp(0.0, 0.85),
                 };
 
-                // 5: Wetland / Peat moss / Riparian green
-                let riparian = smoothstep(0.38, 0.82, wet)
-                    * (1.0 - smoothstep(18.0, 32.0, slope_deg))
+                // 5: Wetland / Peat moss / Riparian green — thrives on cooler shaded north aspects & sheltered valleys
+                let moss_shade = 0.78 + 0.52 * shade_cool;
+                let riparian = smoothstep(0.32, 0.78, wet)
+                    * moss_shade
+                    * (1.0 - smoothstep(18.0, 34.0, slope_deg))
                     * (1.0 - smoothstep(cfg.timberline + 0.16, cfg.snowline, norm_h));
                 let wetland_w = match cfg.theme {
                     BiomeTheme::Highland => (riparian * 1.65 * (1.0 - norm_h * 0.40)).clamp(0.0, 1.0),
@@ -298,7 +324,7 @@ pub fn compute_biomes(hf: &HeightField, cfg: BiomeConfig) -> BiomeMap {
                         (smoothstep(0.35, 0.85, river_w + wet * 0.45) * (1.0 - smoothstep(0.0, 0.22, norm_h)))
                             .clamp(0.0, 0.95)
                     }
-                    _ => (riparian * 0.68).clamp(0.0, 0.85),
+                    _ => (riparian * 0.72).clamp(0.0, 0.88),
                 };
 
                 // 3: Forest (rich alpine conifer valleys, Na-Pali lush tropical emerald ridges on Volcanic!)
@@ -320,7 +346,7 @@ pub fn compute_biomes(hf: &HeightField, cfg: BiomeConfig) -> BiomeMap {
                         (forest_slope * forest_elev * 0.72 * (1.0 - wetland_w * 0.42)).clamp(0.0, 0.85)
                     }
                     BiomeTheme::Alpine => {
-                        (forest_slope * forest_elev * (1.35 + 0.40 * wet)).clamp(0.0, 1.0)
+                        (forest_slope * forest_elev * (1.25 + 0.40 * wet + 0.28 * shade_cool)).clamp(0.0, 1.0)
                     }
                 };
 
@@ -363,6 +389,8 @@ pub fn compute_biomes(hf: &HeightField, cfg: BiomeConfig) -> BiomeMap {
         weights,
         wetness,
         curvature,
+        insolation: solar.insolation,
+        sky_view: solar.sky_view,
     }
 }
 
@@ -611,5 +639,48 @@ mod tests {
                 assert!(d2 + 1e-3 >= cfg.min_distance_m * cfg.min_distance_m);
             }
         }
+    }
+
+    #[test]
+    fn alpine_north_vs_south_slope_retains_more_snow_and_moss() {
+        // Symmetric East-West alpine ridge: y < 32 faces North (-Z), y > 32 faces South (+Z)
+        let mut hf = HeightField::new(
+            64,
+            64,
+            WorldScale {
+                world_size_m: 3200.0,
+                max_elevation_m: 2000.0,
+                sea_level_m: 0.0,
+                tileable: false,
+            },
+        );
+        for y in 0..64 {
+            let d = (y as f32 - 32.0).abs();
+            // ~25° realistic alpine mountain flank (ideal for both snowline & conifer/moss belts)
+            let elev = 1700.0 - d * 24.0;
+            for x in 0..64 {
+                hf.bedrock[y * 64 + x] = elev;
+            }
+        }
+        let bm = compute_biomes(&hf, BiomeConfig::for_theme(BiomeTheme::Alpine));
+        // Near snowline (y=18 north-facing vs y=46 south-facing) and conifer/moss belt (y=8 vs y=56)
+        let mut north_snow = 0.0f32;
+        let mut south_snow = 0.0f32;
+        let mut north_moss_forest = 0.0f32;
+        let mut south_moss_forest = 0.0f32;
+        for x in 12..52 {
+            north_snow += bm.weights[18 * 64 + x][0];
+            south_snow += bm.weights[46 * 64 + x][0];
+            north_moss_forest += bm.weights[8 * 64 + x][5] + bm.weights[8 * 64 + x][3];
+            south_moss_forest += bm.weights[56 * 64 + x][5] + bm.weights[56 * 64 + x][3];
+        }
+        assert!(
+            north_snow > south_snow + 1.5,
+            "shaded north alpine slope must retain deeper snowpack ({north_snow:.2}) than sun-baked south ({south_snow:.2})"
+        );
+        assert!(
+            north_moss_forest > south_moss_forest + 1.0,
+            "shaded north slope must retain richer moss/conifer cover ({north_moss_forest:.2}) than south ({south_moss_forest:.2})"
+        );
     }
 }

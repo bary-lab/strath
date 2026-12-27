@@ -25,6 +25,7 @@ use strath::mcp::McpServer;
 use strath::noise::FractalParams;
 use strath::render::{
     AerialConfig, LightingPreset, render_aerial, render_diagnostic, render_satellite,
+    render_volumetric,
 };
 use strath::tectonics::{BlendMode, apply_ridged};
 use strath::tiling::{TileExportConfig, export_tiles};
@@ -43,7 +44,7 @@ fn print_usage() {
             "               [--autofix] [--out <dir>] [--render] [--render-size <WxH>] [--aa <1|2>]\n",
             "               [--lighting <golden_hour|noon|alpenglow|overcast>] [--sun-az <deg>] [--sun-el <deg>]\n",
             "               [--fog <0..2>] [--clouds <0..1>] [--export-all] [--export-masks] [--textured-glb]\n",
-            "               [--volumetric-mesh] [--html] [--lod-error <m>]\n",
+            "               [--volumetric-mesh] [--volumetric-render] [--html] [--lod-error <m>]\n",
             "  strath tile  [--preset <name> | --dsl <file>] [--res <N>] [--seed <S>] [--cpu]\n",
             "               [--grid <GxG>] [--lods <1..4>] [--out <dir>] [--lod-error <m>] [--no-glb]\n",
             "  strath eval  [--preset <name> | --dsl <file>] [--res <N>] [--seed <S>] [--cpu] [--autofix]\n",
@@ -304,6 +305,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
             "--export-masks",
             "--textured-glb",
             "--volumetric-mesh",
+            "--volumetric-render",
             "--html",
         ],
     )?;
@@ -313,7 +315,8 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     let use_cpu = parsed.has("--cpu");
     let do_autofix = parsed.has("--autofix");
     let do_export_all = parsed.has("--export-all");
-    let do_render = parsed.has("--render") || do_export_all;
+    let do_volumetric_render = parsed.has("--volumetric-render");
+    let do_render = parsed.has("--render") || do_export_all || do_volumetric_render;
     let do_export_masks = parsed.has("--export-masks") || do_export_all;
     let do_textured_glb = parsed.has("--textured-glb");
     let do_volumetric = parsed.has("--volumetric-mesh");
@@ -522,7 +525,11 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         }
         acfg.aa_samples = aa_samples;
 
-        let aerial = render_aerial(&pkg.field, &pkg.biomes, acfg);
+        let aerial = if do_volumetric_render || !pkg.volumetric_features.is_empty() {
+            render_volumetric(&pkg.field, &pkg.biomes, &pkg.volumetric_features, acfg)
+        } else {
+            render_aerial(&pkg.field, &pkg.biomes, acfg)
+        };
         let p_aer = dir.join("aerial.png");
         write_rgb8_png(&p_aer, rw, rh, &aerial).map_err(|e| io_err("write", &p_aer, e))?;
 

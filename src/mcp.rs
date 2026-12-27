@@ -22,6 +22,7 @@ use crate::io::raster::{
 pub use crate::json::{JsonVal, escape_json_str, parse_json};
 use crate::render::{
     AerialConfig, LightingPreset, render_aerial, render_diagnostic, render_satellite,
+    render_volumetric,
 };
 use crate::volumetric::{VolumetricMeshConfig, export_volumetric_glb, export_volumetric_obj};
 use std::io::{BufRead, BufReader, Write};
@@ -118,7 +119,7 @@ impl McpServer {
                         "\"dsl_ops\":[\"world\",\"import_dem\",\"import_geojson\",\"ridged\",\"swiss\",\"fbm\",\"warp\",\"tectonic\",\"strata\",",
                         "\"volcano\",\"canyon\",\"canyon_river\",\"glacial_valley\",\"island\",\"highland\",\"loch\",\"normalize\",",
                         "\"flatten_spline\",\"stamp_plateau\",\"overhang_cliff\",\"carve_arch\",\"carve_cave\",",
-                        "\"mask_height\",\"mask_slope\",\"mask_curvature\",\"mask_flow\",\"mask_cavity\",\"mask_combine\",\"mask_blur\",\"apply_hardness\",",
+                        "\"mask_height\",\"mask_slope\",\"mask_curvature\",\"mask_flow\",\"mask_cavity\",\"mask_insolation\",\"mask_combine\",\"mask_blur\",\"apply_hardness\",",
                         "\"erode_sw\",\"erode_drop\",\"thermal\",\"erode_glacial\",\"erode_coastal\",\"erode_wind\",\"hydro\",\"biome\",\"scatter\"]}}"
                     ),
                     env!("CARGO_PKG_VERSION"),
@@ -251,7 +252,15 @@ impl McpServer {
                     acfg.cloud_coverage = (cl as f32).clamp(0.0, 1.0);
                 }
                 acfg.aa_samples = aa;
-                let aerial = render_aerial(&pkg.field, &pkg.biomes, acfg);
+                let force_vol = args
+                    .and_then(|a| a.get("volumetric"))
+                    .and_then(JsonVal::as_bool)
+                    .unwrap_or(false);
+                let aerial = if force_vol || !pkg.volumetric_features.is_empty() {
+                    render_volumetric(&pkg.field, &pkg.biomes, &pkg.volumetric_features, acfg)
+                } else {
+                    render_aerial(&pkg.field, &pkg.biomes, acfg)
+                };
                 write_rgb8_png(&aerial_path, rw, rh, &aerial).map_err(|e| e.to_string())?;
 
                 let sat_sz = rh.min(1024);
@@ -436,8 +445,8 @@ const TOOLS_SCHEMA_JSON: &str = concat!(
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"preset\":{\"type\":\"string\",\"enum\":[\"alpine\",\"canyon\",\"volcanic\",\"highland\"]},\"dsl\":{\"type\":\"string\"},\"resolution\":{\"type\":\"integer\",\"default\":512},\"seed\":{\"type\":\"integer\"},\"cpu\":{\"type\":\"boolean\",\"default\":false}}}},",
     "{\"name\":\"strath_eval\",\"description\":\"Audit slope distribution, spikes, NaNs, tileable seams, open-world walkability & hydrology connectivity; optionally autofix defects.\",",
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"autofix\":{\"type\":\"boolean\",\"default\":false}}}},",
-    "{\"name\":\"strath_render\",\"description\":\"Render cinematic 3D aerial view (with time-of-day lighting, sun angles, fog, 2-layer volumetric clouds & optional 4x RGSS SSAA), satellite orthographic map, and 4-quadrant diagnostic PNGs.\",",
-    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out_dir\":{\"type\":\"string\",\"default\":\"out\"},\"width\":{\"type\":\"integer\",\"default\":960},\"height\":{\"type\":\"integer\",\"default\":540},\"aa\":{\"type\":\"integer\",\"default\":1},\"lighting\":{\"type\":\"string\",\"enum\":[\"golden_hour\",\"noon\",\"alpenglow\",\"overcast\"]},\"sun_az\":{\"type\":\"number\"},\"sun_el\":{\"type\":\"number\"},\"fog\":{\"type\":\"number\"},\"clouds\":{\"type\":\"number\"}}}},",
+    "{\"name\":\"strath_render\",\"description\":\"Render cinematic 3D aerial view (automatic 3D SDF sphere-tracing when volumetric features exist, time-of-day lighting, sun angles, fog, 2-layer volumetric clouds & optional 4x RGSS SSAA), satellite orthographic map, and 4-quadrant diagnostic PNGs.\",",
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out_dir\":{\"type\":\"string\",\"default\":\"out\"},\"width\":{\"type\":\"integer\",\"default\":960},\"height\":{\"type\":\"integer\",\"default\":540},\"aa\":{\"type\":\"integer\",\"default\":1},\"lighting\":{\"type\":\"string\",\"enum\":[\"golden_hour\",\"noon\",\"alpenglow\",\"overcast\"]},\"sun_az\":{\"type\":\"number\"},\"sun_el\":{\"type\":\"number\"},\"fog\":{\"type\":\"number\"},\"clouds\":{\"type\":\"number\"},\"volumetric\":{\"type\":\"boolean\",\"default\":false}}}},",
     "{\"name\":\"strath_export\",\"description\":\"Export 16-bit PNG, RAW .r16, Unity .raw, Float32 EXR & GeoTIFF .tif, normals, PBR albedo/ORM/masks, 8-channel biome splatmaps, named masks, scatter CSV, river GeoJSON, watertight LOD0-LOD3 .glb + embedded-PBR terrain_pbr_lod0.glb/.obj/.usda, optional 3D volumetric overhang/arch/cave .glb/.obj, and optional zero-CDN HTML5 inspector.\",",
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out_dir\":{\"type\":\"string\",\"default\":\"out\"},\"lod_error_m\":{\"type\":\"number\",\"default\":5.0},\"volumetric_mesh\":{\"type\":\"boolean\",\"default\":false},\"html\":{\"type\":\"boolean\",\"default\":false}}}}",
     "]"
