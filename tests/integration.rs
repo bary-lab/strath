@@ -373,3 +373,95 @@ world res=64 size=2048 max_h=1600 sea=0 seed=23
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v33_zero_panic_cli_error_handling_and_volumetric_lighting_export() {
+    let bin = env!("CARGO_BIN_EXE_strath");
+
+    // 1. Malformed / missing / invalid CLI arguments must NEVER panic and must report clean errors
+    let bad_invocations: &[&[&str]] = &[
+        &["build", "--res"],
+        &["build", "--res", "not_a_number"],
+        &["build", "--res", "0"],
+        &["build", "--render-size", "badformat"],
+        &["build", "--lighting", "moonlight"],
+        &["build", "--unknown-flag"],
+        &["build", "--dsl", "definitely_nonexistent_file_v33.strath"],
+        &["tile", "--grid", "0x4"],
+        &["bench", "--sizes", "abc"],
+        &["bogus_subcmd"],
+    ];
+    for &argv in bad_invocations {
+        let out = Command::new(bin).args(argv).output().unwrap();
+        assert!(
+            !out.status.success(),
+            "expected non-zero exit for `{argv:?}`"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains("panicked"),
+            "CLI panicked on `{argv:?}`: {stderr}"
+        );
+        assert!(
+            stderr.contains("error:"),
+            "expected clean `error:` message for `{argv:?}`, got: {stderr}"
+        );
+    }
+
+    // 2. End-to-end 3D volumetric arch/overhang + alpenglow atmosphere lighting CLI build
+    let dir = std::env::temp_dir().join("strath_integration_v33_vol");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let dsl_path = dir.join("arch_world.strath");
+    let dsl = "\
+world res=64 size=1024 max_h=600 sea=0 seed=9
+| fbm freq=1.6 oct=4 amp=240 mode=replace
+| carve_arch cx=0.5 cy=0.5 span=180 height=120 length=140 roof=55
+| overhang_cliff cx=0.72 cy=0.68 radius=100 depth=80 height=70
+| hydro fill_lakes=false
+| biome theme=canyon
+";
+    std::fs::write(&dsl_path, dsl).unwrap();
+
+    let out_dir = dir.join("out");
+    let res = Command::new(bin)
+        .args([
+            "build",
+            "--dsl",
+            dsl_path.to_str().unwrap(),
+            "--res",
+            "64",
+            "--render",
+            "--render-size",
+            "240x135",
+            "--lighting",
+            "alpenglow",
+            "--sun-az",
+            "215",
+            "--sun-el",
+            "10",
+            "--fog",
+            "0.45",
+            "--clouds",
+            "0.6",
+            "--volumetric-mesh",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "v3.3 volumetric + alpenglow CLI failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert!(out_dir.join("terrain_volumetric.glb").exists());
+    assert!(out_dir.join("terrain_volumetric.obj").exists());
+    assert!(out_dir.join("aerial.png").exists());
+
+    let glb = std::fs::read(out_dir.join("terrain_volumetric.glb")).unwrap();
+    assert_eq!(&glb[0..4], b"glTF");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

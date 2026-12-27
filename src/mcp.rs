@@ -18,7 +18,10 @@ use crate::io::raster::{
     write_scatter_csv, write_splatmaps, write_unity_raw,
 };
 pub use crate::json::{JsonVal, escape_json_str, parse_json};
-use crate::render::{AerialConfig, render_aerial, render_diagnostic, render_satellite};
+use crate::render::{
+    AerialConfig, LightingPreset, render_aerial, render_diagnostic, render_satellite,
+};
+use crate::volumetric::{VolumetricMeshConfig, export_volumetric_glb, export_volumetric_obj};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 
@@ -112,7 +115,7 @@ impl McpServer {
                         "\"presets\":[\"alpine\",\"canyon\",\"volcanic\",\"highland\"],",
                         "\"dsl_ops\":[\"world\",\"import_dem\",\"ridged\",\"swiss\",\"fbm\",\"warp\",\"tectonic\",\"strata\",",
                         "\"volcano\",\"canyon\",\"canyon_river\",\"glacial_valley\",\"island\",\"highland\",\"loch\",\"normalize\",",
-                        "\"flatten_spline\",\"stamp_plateau\",",
+                        "\"flatten_spline\",\"stamp_plateau\",\"overhang_cliff\",\"carve_arch\",\"carve_cave\",",
                         "\"mask_height\",\"mask_slope\",\"mask_curvature\",\"mask_flow\",\"mask_cavity\",\"mask_combine\",\"mask_blur\",\"apply_hardness\",",
                         "\"erode_sw\",\"erode_drop\",\"thermal\",\"erode_glacial\",\"erode_coastal\",\"erode_wind\",\"hydro\",\"biome\",\"scatter\"]}}"
                     ),
@@ -223,6 +226,28 @@ impl McpServer {
                 let diag_path = dir.join("diagnostic.png");
 
                 let mut acfg = AerialConfig::for_theme(pkg.theme, rw, rh);
+                if let Some(l_name) = args.and_then(|a| a.get("lighting")).and_then(JsonVal::as_str) {
+                    let preset = LightingPreset::from_name(l_name).ok_or_else(|| {
+                        format!(
+                            "unknown lighting preset `{l_name}` (expected: golden_hour, noon, alpenglow, overcast)"
+                        )
+                    })?;
+                    acfg.apply_lighting_preset(preset);
+                }
+                if let Some(az) = args.and_then(|a| a.get("sun_az")).and_then(JsonVal::as_f64) {
+                    acfg.sun_azimuth_deg = az as f32;
+                }
+                if let Some(el) = args.and_then(|a| a.get("sun_el")).and_then(JsonVal::as_f64) {
+                    acfg.sun_elev_deg = (el as f32).clamp(4.0, 85.0);
+                }
+                if let Some(fog) = args.and_then(|a| a.get("fog")).and_then(JsonVal::as_f64) {
+                    let f = (fog as f32).clamp(0.0, 2.0);
+                    acfg.haze_density = f;
+                    acfg.valley_mist = (f * 0.65).clamp(0.0, 1.0);
+                }
+                if let Some(cl) = args.and_then(|a| a.get("clouds")).and_then(JsonVal::as_f64) {
+                    acfg.cloud_coverage = (cl as f32).clamp(0.0, 1.0);
+                }
                 acfg.aa_samples = aa;
                 let aerial = render_aerial(&pkg.field, &pkg.biomes, acfg);
                 write_rgb8_png(&aerial_path, rw, rh, &aerial).map_err(|e| e.to_string())?;
@@ -323,10 +348,35 @@ impl McpServer {
                         .map_err(|e| e.to_string())?;
                 }
 
+                let mut vol_tris = 0usize;
+                if !pkg.volumetric_features.is_empty()
+                    || args
+                        .and_then(|a| a.get("volumetric_mesh"))
+                        .and_then(JsonVal::as_bool)
+                        .unwrap_or(false)
+                {
+                    let vcfg = VolumetricMeshConfig::default();
+                    let vmesh = export_volumetric_glb(
+                        &dir.join("terrain_volumetric.glb"),
+                        &pkg.field,
+                        &pkg.volumetric_features,
+                        vcfg,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    export_volumetric_obj(
+                        &dir.join("terrain_volumetric.obj"),
+                        &pkg.field,
+                        &pkg.volumetric_features,
+                        vcfg,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    vol_tris = vmesh.triangle_count();
+                }
+
                 Ok(format!(
                     concat!(
                         "{{\"out_dir\":\"{}\",\"lod_vertices\":{},\"lod_triangles\":{},",
-                        "\"lod_pyramid_triangles\":[{},{},{},{}],\"named_masks\":{},",
+                        "\"lod_pyramid_triangles\":[{},{},{},{}],\"named_masks\":{},\"volumetric_triangles\":{},",
                         "\"files\":[\"height16.png\",\"height16.r16\",\"height16_unity.raw\",\"height32.exr\",\"height32.tif\",\"normal.png\",",
                         "\"albedo.png\",\"orm.png\",\"erosion_masks.png\",",
                         "\"splat0.png\",\"splat1.png\",\"scatter.csv\",\"rivers.geojson\",",
@@ -339,7 +389,8 @@ impl McpServer {
                     mesh1.triangle_count(),
                     mesh2.triangle_count(),
                     mesh3.triangle_count(),
-                    pkg.masks.len()
+                    pkg.masks.len(),
+                    vol_tris
                 ))
             }
             other => Err(format!("unknown tool `{other}`")),
@@ -376,10 +427,10 @@ const TOOLS_SCHEMA_JSON: &str = concat!(
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"preset\":{\"type\":\"string\",\"enum\":[\"alpine\",\"canyon\",\"volcanic\",\"highland\"]},\"dsl\":{\"type\":\"string\"},\"resolution\":{\"type\":\"integer\",\"default\":512},\"seed\":{\"type\":\"integer\"},\"cpu\":{\"type\":\"boolean\",\"default\":false}}}},",
     "{\"name\":\"strath_eval\",\"description\":\"Audit slope distribution, spikes, NaNs, tileable seams, open-world walkability & hydrology connectivity; optionally autofix defects.\",",
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"autofix\":{\"type\":\"boolean\",\"default\":false}}}},",
-    "{\"name\":\"strath_render\",\"description\":\"Render cinematic 3D aerial view, satellite orthographic map, and 4-quadrant hydrology/erosion diagnostic PNGs.\",",
-    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out_dir\":{\"type\":\"string\",\"default\":\"out\"},\"width\":{\"type\":\"integer\",\"default\":960},\"height\":{\"type\":\"integer\",\"default\":540},\"aa\":{\"type\":\"integer\",\"default\":1}}}},",
-    "{\"name\":\"strath_export\",\"description\":\"Export 16-bit PNG, RAW .r16, Unity .raw, Float32 EXR & GeoTIFF .tif, normals, PBR albedo/ORM/masks, 8-channel biome splatmaps, named masks, scatter CSV, river GeoJSON, watertight LOD0-LOD3 .glb/.obj/.usda, and optional zero-CDN HTML5 inspector.\",",
-    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out_dir\":{\"type\":\"string\",\"default\":\"out\"},\"lod_error_m\":{\"type\":\"number\",\"default\":5.0},\"html\":{\"type\":\"boolean\",\"default\":false}}}}",
+    "{\"name\":\"strath_render\",\"description\":\"Render cinematic 3D aerial view (with time-of-day lighting, sun angles, fog, 2-layer volumetric clouds & optional 4x RGSS SSAA), satellite orthographic map, and 4-quadrant diagnostic PNGs.\",",
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out_dir\":{\"type\":\"string\",\"default\":\"out\"},\"width\":{\"type\":\"integer\",\"default\":960},\"height\":{\"type\":\"integer\",\"default\":540},\"aa\":{\"type\":\"integer\",\"default\":1},\"lighting\":{\"type\":\"string\",\"enum\":[\"golden_hour\",\"noon\",\"alpenglow\",\"overcast\"]},\"sun_az\":{\"type\":\"number\"},\"sun_el\":{\"type\":\"number\"},\"fog\":{\"type\":\"number\"},\"clouds\":{\"type\":\"number\"}}}},",
+    "{\"name\":\"strath_export\",\"description\":\"Export 16-bit PNG, RAW .r16, Unity .raw, Float32 EXR & GeoTIFF .tif, normals, PBR albedo/ORM/masks, 8-channel biome splatmaps, named masks, scatter CSV, river GeoJSON, watertight LOD0-LOD3 .glb/.obj/.usda, optional 3D volumetric overhang/arch/cave .glb/.obj, and optional zero-CDN HTML5 inspector.\",",
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out_dir\":{\"type\":\"string\",\"default\":\"out\"},\"lod_error_m\":{\"type\":\"number\",\"default\":5.0},\"volumetric_mesh\":{\"type\":\"boolean\",\"default\":false},\"html\":{\"type\":\"boolean\",\"default\":false}}}}",
     "]"
 );
 

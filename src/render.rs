@@ -10,6 +10,40 @@ use crate::field::HeightField;
 use crate::noise::{FractalParams, fbm, gradient_noise_2d_deriv};
 use crate::parallel::par_for_each_row_mut;
 
+/// Time-of-day physical atmosphere & sky lighting preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LightingPreset {
+    /// Warm low-angle golden hour sunlight against crisp deep cobalt sky fill.
+    GoldenHour,
+    /// High-altitude midday sun, vivid bright azure sky, neutral crisp light.
+    Noon,
+    /// Dramatic rosy-magenta & crimson twilight alpenglow grazing high peaks.
+    Alpenglow,
+    /// Soft diffused moody overcast cloud deck with elevated valley mist.
+    Overcast,
+}
+
+impl LightingPreset {
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "golden_hour" | "golden" | "default" => Some(Self::GoldenHour),
+            "noon" | "midday" | "day" => Some(Self::Noon),
+            "alpenglow" | "sunset" | "dusk" | "twilight" => Some(Self::Alpenglow),
+            "overcast" | "cloudy" | "moody" => Some(Self::Overcast),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::GoldenHour => "golden_hour",
+            Self::Noon => "noon",
+            Self::Alpenglow => "alpenglow",
+            Self::Overcast => "overcast",
+        }
+    }
+}
+
 /// Camera and atmosphere configuration for 3D aerial rendering.
 #[derive(Debug, Clone, Copy)]
 pub struct AerialConfig {
@@ -31,10 +65,14 @@ pub struct AerialConfig {
     pub sun_elev_deg: f32,
     /// Sun azimuth angle in degrees.
     pub sun_azimuth_deg: f32,
-    /// Atmospheric aerial perspective haze density (`0.2..0.8` — kept crisp & clear).
+    /// Atmospheric aerial perspective haze density (`0.0..2.0`).
     pub haze_density: f32,
-    /// Low valley mist intensity (`0.0..0.4`).
+    /// Low valley mist intensity (`0.0..1.0`).
     pub valley_mist: f32,
+    /// Volumetric 2-layer sky cloud coverage in `[0.0, 1.0]`.
+    pub cloud_coverage: f32,
+    /// Time-of-day physical atmosphere lighting preset.
+    pub lighting: LightingPreset,
     /// Exposure multiplier before ACES filmic tone mapping.
     pub exposure: f32,
     /// Supersampling factor per axis (`1` = fast 1 spp, `2` = rotated-grid 4x SSAA cinema quality).
@@ -44,6 +82,35 @@ pub struct AerialConfig {
 }
 
 impl AerialConfig {
+    /// Applies a time-of-day lighting preset to sun elevation, haze, mist, and cloud cover.
+    pub fn apply_lighting_preset(&mut self, preset: LightingPreset) {
+        self.lighting = preset;
+        match preset {
+            LightingPreset::GoldenHour => {}
+            LightingPreset::Noon => {
+                self.sun_elev_deg = 56.0;
+                self.haze_density = (self.haze_density * 0.65).clamp(0.12, 0.35);
+                self.valley_mist = (self.valley_mist * 0.35).clamp(0.0, 0.12);
+                self.cloud_coverage = 0.28;
+                self.exposure = 1.12;
+            }
+            LightingPreset::Alpenglow => {
+                self.sun_elev_deg = 8.5;
+                self.haze_density = (self.haze_density * 1.15).clamp(0.28, 0.65);
+                self.valley_mist = (self.valley_mist * 1.25).clamp(0.12, 0.48);
+                self.cloud_coverage = 0.50;
+                self.exposure = 1.04;
+            }
+            LightingPreset::Overcast => {
+                self.sun_elev_deg = 32.0;
+                self.haze_density = (self.haze_density * 1.45).clamp(0.45, 0.85);
+                self.valley_mist = (self.valley_mist * 1.65).clamp(0.28, 0.65);
+                self.cloud_coverage = 0.86;
+                self.exposure = 1.06;
+            }
+        }
+    }
+
     pub fn for_theme(theme: BiomeTheme, width: usize, height: usize) -> Self {
         match theme {
             BiomeTheme::Alpine => Self {
@@ -60,6 +127,8 @@ impl AerialConfig {
                 sun_azimuth_deg: 112.0,
                 haze_density: 0.36,
                 valley_mist: 0.22,
+                cloud_coverage: 0.42,
+                lighting: LightingPreset::GoldenHour,
                 exposure: 1.08,
                 aa_samples: 1,
                 water_reflections: true,
@@ -78,6 +147,8 @@ impl AerialConfig {
                 sun_azimuth_deg: 228.0,
                 haze_density: 0.28,
                 valley_mist: 0.06,
+                cloud_coverage: 0.26,
+                lighting: LightingPreset::GoldenHour,
                 exposure: 1.06,
                 aa_samples: 1,
                 water_reflections: true,
@@ -96,6 +167,8 @@ impl AerialConfig {
                 sun_azimuth_deg: 138.0,
                 haze_density: 0.26,
                 valley_mist: 0.08,
+                cloud_coverage: 0.42,
+                lighting: LightingPreset::GoldenHour,
                 exposure: 1.08,
                 aa_samples: 1,
                 water_reflections: true,
@@ -114,6 +187,8 @@ impl AerialConfig {
                 sun_azimuth_deg: 108.0,
                 haze_density: 0.42,
                 valley_mist: 0.26,
+                cloud_coverage: 0.62,
+                lighting: LightingPreset::GoldenHour,
                 exposure: 1.08,
                 aa_samples: 1,
                 water_reflections: true,
@@ -187,11 +262,17 @@ fn sun_direction(elev_deg: f32, az_deg: f32) -> Vec3 {
     Vec3(el.cos() * az.cos(), el.sin(), el.cos() * az.sin()).norm()
 }
 
-/// Crisp physical Rayleigh + Mie sky radiance with rich deep-blue upper sky, warm golden horizon band,
-/// and subtle high-altitude cirrus clouds (never washed-out milky white!).
-fn sky_radiance(dir: Vec3, sun: Vec3, theme: BiomeTheme) -> Vec3 {
+/// Crisp physical Rayleigh + Mie sky radiance with time-of-day scattering tinting and
+/// 2-layer volumetric FBM clouds (cumulus + high cirrus) with sun silver-lining forward scattering.
+fn sky_radiance(
+    dir: Vec3,
+    sun: Vec3,
+    theme: BiomeTheme,
+    lighting: LightingPreset,
+    cloud_coverage: f32,
+) -> Vec3 {
     let y = dir.1.clamp(0.0, 1.0);
-    let (zenith, mid_sky, horizon, sun_tint) = match theme {
+    let (mut zenith, mut mid_sky, mut horizon, mut sun_tint) = match theme {
         BiomeTheme::Alpine => (
             Vec3(0.032, 0.115, 0.36),
             Vec3(0.11, 0.27, 0.56),
@@ -218,21 +299,71 @@ fn sky_radiance(dir: Vec3, sun: Vec3, theme: BiomeTheme) -> Vec3 {
         ),
     };
 
+    // Time-of-day Rayleigh/Mie atmospheric tinting
+    match lighting {
+        LightingPreset::GoldenHour => {}
+        LightingPreset::Noon => {
+            zenith = Vec3(0.045, 0.21, 0.62);
+            mid_sky = Vec3(0.16, 0.45, 0.86);
+            horizon = Vec3(0.56, 0.78, 0.96);
+            sun_tint = Vec3(1.0, 0.97, 0.90);
+        }
+        LightingPreset::Alpenglow => {
+            zenith = Vec3(0.042, 0.048, 0.19);
+            mid_sky = Vec3(0.28, 0.14, 0.32);
+            horizon = Vec3(0.95, 0.36, 0.26);
+            sun_tint = Vec3(1.18, 0.48, 0.26);
+        }
+        LightingPreset::Overcast => {
+            zenith = Vec3(0.22, 0.25, 0.30);
+            mid_sky = Vec3(0.36, 0.40, 0.45);
+            horizon = Vec3(0.54, 0.57, 0.60);
+            sun_tint = Vec3(0.76, 0.78, 0.82);
+        }
+    }
+
     // Sharp realistic horizon decay so blue sky is richly visible even at shallow aerial camera pitch
     let low_band = (1.0 - y).powf(6.5);
     let mid_band = (1.0 - y).powf(2.0);
     let mut col = zenith.lerp(mid_sky, mid_band).lerp(horizon, low_band);
 
-    // Mie forward scattering solar glow & sun disk
+    // Mie forward scattering solar glow & sun disk (attenuated under thick overcast)
     let cos_theta = dir.dot(sun).clamp(-1.0, 1.0);
-    let mie_wide = ((cos_theta * 0.5 + 0.5).max(0.0)).powf(8.0) * 0.24 * (0.4 + 0.6 * low_band);
-    let mie_tight = cos_theta.max(0.0).powf(96.0) * 0.85;
-    let sun_disk = smoothstep(0.9990, 0.9998, cos_theta) * 5.5;
+    let clear_sun = if lighting == LightingPreset::Overcast {
+        0.18
+    } else {
+        1.0
+    };
+    let mie_wide =
+        ((cos_theta * 0.5 + 0.5).max(0.0)).powf(8.0) * 0.26 * (0.4 + 0.6 * low_band) * clear_sun;
+    let mie_tight = cos_theta.max(0.0).powf(96.0) * 0.85 * clear_sun;
+    let sun_disk = smoothstep(0.9990, 0.9998, cos_theta) * 5.5 * clear_sun;
     col = col.add(sun_tint.mul(mie_wide + mie_tight + sun_disk));
 
-    // Procedural sculpted sunlit high clouds
-    if y > 0.025 {
-        let cp = FractalParams {
+    // Procedural 2-layer volumetric sky clouds (sculpted cumulus + wispy cirrus) with sun silver-lining
+    let cov = cloud_coverage.clamp(0.0, 1.0);
+    if y > 0.02 && cov > 0.01 {
+        let fade = smoothstep(0.02, 0.15, y);
+        let silver = cos_theta.max(0.0).powf(12.0) * (1.0 - 0.65 * (1.0 - clear_sun));
+
+        // Layer 1: High wispy cirrus veil
+        let p_cirrus = FractalParams {
+            freq: 4.8,
+            octaves: 4,
+            lacunarity: 2.25,
+            gain: 0.48,
+            seed: 409,
+            tileable: false,
+        };
+        let cu1 = dir.0 / (y + 0.18) * 0.42;
+        let cv1 = dir.2 / (y + 0.18) * 0.24;
+        let c1 = fbm(cu1, cv1, p_cirrus) * 0.5 + 0.5;
+        let c1_alpha = smoothstep(0.58 - cov * 0.22, 0.86, c1) * (0.28 * cov) * fade;
+        let c1_col = Vec3(0.76, 0.80, 0.88).lerp(sun_tint.mul(1.12), 0.35 + 0.55 * silver);
+        col = col.lerp(c1_col, c1_alpha);
+
+        // Layer 2: Lower sculpted volumetric cumulus deck with directional self-shadow & silver rim
+        let p_cumulus = FractalParams {
             freq: 2.6,
             octaves: 5,
             lacunarity: 2.15,
@@ -240,19 +371,23 @@ fn sky_radiance(dir: Vec3, sun: Vec3, theme: BiomeTheme) -> Vec3 {
             seed: 777,
             tileable: false,
         };
-        let cu = dir.0 / (y + 0.12) * 0.30;
-        let cv = dir.2 / (y + 0.12) * 0.30;
-        let cloud_n = fbm(cu, cv, cp) * 0.5 + 0.5;
-        let cloud_cov = match theme {
-            BiomeTheme::Highland => smoothstep(0.47, 0.74, cloud_n) * 0.62,
-            BiomeTheme::Canyon => smoothstep(0.64, 0.86, cloud_n) * 0.26,
-            _ => smoothstep(0.56, 0.82, cloud_n) * 0.42,
+        let cu2 = dir.0 / (y + 0.12) * 0.30;
+        let cv2 = dir.2 / (y + 0.12) * 0.30;
+        let c2 = fbm(cu2, cv2, p_cumulus) * 0.5 + 0.5;
+        let c2_sun = fbm(cu2 + sun.0 * 0.06, cv2 + sun.2 * 0.06, p_cumulus) * 0.5 + 0.5;
+        let c2_thresh = (0.72 - cov * 0.44).clamp(0.18, 0.72);
+        let c2_alpha = smoothstep(c2_thresh, c2_thresh + 0.26, c2) * (0.45 + 0.52 * cov) * fade;
+        let self_lit = (0.55 + (c2 - c2_sun) * 1.8).clamp(0.0, 1.0);
+        let cloud_shadow = match lighting {
+            LightingPreset::Alpenglow => Vec3(0.22, 0.14, 0.24),
+            LightingPreset::Overcast => Vec3(0.28, 0.31, 0.35),
+            _ => Vec3(0.32, 0.38, 0.48),
         };
-        let fade = smoothstep(0.025, 0.16, y);
-        let cloud_shadow = Vec3(0.32, 0.38, 0.48);
-        let cloud_lit = Vec3(0.85, 0.86, 0.88).lerp(sun_tint.mul(1.05), 0.35 + 0.45 * cos_theta.max(0.0));
-        let cloud_col = cloud_shadow.lerp(cloud_lit, smoothstep(0.45, 0.78, cloud_n));
-        col = col.lerp(cloud_col, cloud_cov * fade);
+        let cloud_lit = Vec3(0.86, 0.87, 0.90)
+            .lerp(sun_tint.mul(1.12), 0.32 + 0.50 * cos_theta.max(0.0))
+            .add(sun_tint.mul(silver * 0.85));
+        let cloud_col = cloud_shadow.lerp(cloud_lit, self_lit);
+        col = col.lerp(cloud_col, c2_alpha.clamp(0.0, 0.95));
     }
     col
 }
@@ -603,11 +738,21 @@ impl<'a> RenderScene<'a> {
 
     /// Traces a secondary reflection ray off water surfaces to reflect real surrounding
     /// mountains, red-rock canyon walls, snow peaks, and waterfalls into lakes & rivers!
-    fn trace_water_reflection(&self, origin: Vec3, refl_dir: Vec3, sun: Vec3, theme: BiomeTheme) -> Vec3 {
+    fn trace_water_reflection(
+        &self,
+        origin: Vec3,
+        refl_dir: Vec3,
+        sun: Vec3,
+        theme: BiomeTheme,
+        lighting: LightingPreset,
+        cloud_coverage: f32,
+    ) -> Vec3 {
         let sky = sky_radiance(
             Vec3(refl_dir.0, refl_dir.1.abs().max(0.03), refl_dir.2).norm(),
             sun,
             theme,
+            lighting,
+            cloud_coverage,
         );
         if refl_dir.1 > 0.62 {
             return sky;
@@ -645,7 +790,8 @@ impl<'a> RenderScene<'a> {
                     }
                 }
                 let hit = origin.add(refl_dir.mul(hi));
-                let mut col = self.shade_hit_inner(hit, refl_dir, sun, theme, false);
+                let mut col =
+                    self.shade_hit_inner(hit, refl_dir, sun, theme, lighting, cloud_coverage, false);
                 let fade = (1.0 - (-hi / (world * 0.55)).exp()).clamp(0.0, 0.72);
                 col = col.lerp(sky, fade);
                 return col;
@@ -659,23 +805,29 @@ impl<'a> RenderScene<'a> {
     }
 
     /// Evaluates rich geological PBR shading with continuous bilinear interpolation & analytical micro-normals.
+    #[allow(clippy::too_many_arguments)]
     fn shade_hit(
         &self,
         hit: Vec3,
         ray_dir: Vec3,
         sun: Vec3,
         theme: BiomeTheme,
+        lighting: LightingPreset,
+        cloud_coverage: f32,
         allow_reflections: bool,
     ) -> Vec3 {
-        self.shade_hit_inner(hit, ray_dir, sun, theme, allow_reflections)
+        self.shade_hit_inner(hit, ray_dir, sun, theme, lighting, cloud_coverage, allow_reflections)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn shade_hit_inner(
         &self,
         hit: Vec3,
         ray_dir: Vec3,
         sun: Vec3,
         theme: BiomeTheme,
+        lighting: LightingPreset,
+        cloud_coverage: f32,
         allow_reflections: bool,
     ) -> Vec3 {
         let world = self.hf.scale.world_size_m;
@@ -837,8 +989,8 @@ impl<'a> RenderScene<'a> {
             (0.25 + 0.75 * smoothstep(-0.05, 0.35, nrm.dot(sun))) * cloud_shadow
         };
 
-        // Golden-hour high-contrast lighting: warm crisp direct sunlight vs cool deep sky fill
-        let (sun_col, sky_fill, bounce_col) = match theme {
+        // Time-of-day physical direct sun key vs cool sky hemisphere fill vs ground bounce
+        let (mut sun_col, mut sky_fill, bounce_col) = match theme {
             BiomeTheme::Alpine => (
                 Vec3(2.15, 1.82, 1.42),
                 Vec3(0.18, 0.34, 0.68),
@@ -860,6 +1012,21 @@ impl<'a> RenderScene<'a> {
                 Vec3(0.07, 0.09, 0.06),
             ),
         };
+        match lighting {
+            LightingPreset::GoldenHour => {}
+            LightingPreset::Noon => {
+                sun_col = Vec3(2.45, 2.40, 2.32);
+                sky_fill = Vec3(0.26, 0.48, 0.82);
+            }
+            LightingPreset::Alpenglow => {
+                sun_col = Vec3(2.35, 1.02, 0.66);
+                sky_fill = Vec3(0.24, 0.17, 0.42);
+            }
+            LightingPreset::Overcast => {
+                sun_col = Vec3(0.75, 0.78, 0.84);
+                sky_fill = Vec3(0.58, 0.62, 0.68);
+            }
+        }
 
         // --- Water shading (Ocean, Turquoise Coral Lagoon, Alpine Tarn, Scottish Loch, Canyon River) ---
         if water_depth > 0.10 {
@@ -884,9 +1051,16 @@ impl<'a> RenderScene<'a> {
             let refl_raw = ray_dir.sub(wn.mul(2.0 * ray_dir.dot(wn))).norm();
             let refl_dir = Vec3(refl_raw.0, refl_raw.1.abs().max(0.015), refl_raw.2).norm();
             let refl_env = if allow_reflections {
-                self.trace_water_reflection(hit.add(Vec3(0.0, 1.6, 0.0)), refl_dir, sun, theme)
+                self.trace_water_reflection(
+                    hit.add(Vec3(0.0, 1.6, 0.0)),
+                    refl_dir,
+                    sun,
+                    theme,
+                    lighting,
+                    cloud_coverage,
+                )
             } else {
-                sky_radiance(refl_dir, sun, theme)
+                sky_radiance(refl_dir, sun, theme, lighting, cloud_coverage)
             }
             .mul(0.58 + 0.42 * shadow);
 
@@ -999,7 +1173,13 @@ impl<'a> RenderScene<'a> {
                 BiomeTheme::Volcanic => Vec3(0.020, 0.18, 0.21),
             };
             let r_spec = nrm.dot(half_v).max(0.0).powf(120.0) * shadow * 1.4;
-            let refl_sky = sky_radiance(Vec3(ray_dir.0, 0.28, ray_dir.2).norm(), sun, theme);
+            let refl_sky = sky_radiance(
+                Vec3(ray_dir.0, 0.28, ray_dir.2).norm(),
+                sun,
+                theme,
+                lighting,
+                cloud_coverage,
+            );
             let river_lit = r_col
                 .mul(0.45 + 0.85 * shadow)
                 .lerp(refl_sky, 0.26)
@@ -1156,7 +1336,7 @@ pub fn render_aerial(hf: &HeightField, biomes: &BiomeMap, cfg: AerialConfig) -> 
                     }
                 }
 
-                let mut radiance = sky_radiance(ray_dir, sun, theme);
+                let mut radiance = sky_radiance(ray_dir, sun, theme, cfg.lighting, cfg.cloud_coverage);
                 let mut hit_ocean_bg = false;
                 if theme == BiomeTheme::Volcanic && ray_dir.1 < -1e-4 {
                     let t_sea = (sea - cam_pos.1) / ray_dir.1;
@@ -1172,24 +1352,37 @@ pub fn render_aerial(hf: &HeightField, biomes: &BiomeMap, cfg: AerialConfig) -> 
 
                 if hit_t > 0.0 {
                     let hit_p = cam_pos.add(ray_dir.mul(hit_t));
-                    let mut col = scene_ref.shade_hit(hit_p, ray_dir, sun, theme, cfg.water_reflections);
+                    let mut col = scene_ref.shade_hit(
+                        hit_p,
+                        ray_dir,
+                        sun,
+                        theme,
+                        cfg.lighting,
+                        cfg.cloud_coverage,
+                        cfg.water_reflections,
+                    );
 
                     let dist_norm = (hit_t / world).max(0.0);
-                    let aerial = (1.0 - (-dist_norm * 0.34 * cfg.haze_density).exp()).clamp(0.0, 0.58);
+                    let aerial = (1.0 - (-dist_norm * 0.34 * cfg.haze_density).exp()).clamp(0.0, 0.65);
                     let alt_norm = ((hit_p.1 - sea) / relief).clamp(0.0, 1.0);
-                    let valley_fog = (1.0 - smoothstep(0.02, 0.38, alt_norm))
+                    let valley_fog = (1.0 - smoothstep(0.02, 0.42, alt_norm))
                         * (1.0 - (-dist_norm * 0.95 * cfg.valley_mist).exp())
                         * cfg.valley_mist
-                        * 0.36;
+                        * 0.42;
 
-                    let haze_col = match theme {
-                        BiomeTheme::Canyon => Vec3(0.56, 0.46, 0.39),
-                        BiomeTheme::Highland => Vec3(0.32, 0.40, 0.50),
-                        BiomeTheme::Volcanic => Vec3(0.28, 0.50, 0.68),
-                        BiomeTheme::Alpine => Vec3(0.28, 0.42, 0.64),
+                    let haze_col = match cfg.lighting {
+                        LightingPreset::Alpenglow => Vec3(0.62, 0.30, 0.32),
+                        LightingPreset::Overcast => Vec3(0.46, 0.49, 0.53),
+                        LightingPreset::Noon => Vec3(0.40, 0.62, 0.86),
+                        LightingPreset::GoldenHour => match theme {
+                            BiomeTheme::Canyon => Vec3(0.56, 0.46, 0.39),
+                            BiomeTheme::Highland => Vec3(0.32, 0.40, 0.50),
+                            BiomeTheme::Volcanic => Vec3(0.28, 0.50, 0.68),
+                            BiomeTheme::Alpine => Vec3(0.28, 0.42, 0.64),
+                        },
                     };
-                    let mist_col = haze_col.lerp(Vec3(0.68, 0.74, 0.82), 0.38);
-                    col = col.lerp(mist_col, valley_fog.clamp(0.0, 0.38));
+                    let mist_col = haze_col.lerp(Vec3(0.72, 0.76, 0.84), 0.38);
+                    col = col.lerp(mist_col, valley_fog.clamp(0.0, 0.48));
                     col = col.lerp(haze_col, aerial);
                     radiance = col;
                 } else if hit_ocean_bg {
@@ -1197,7 +1390,13 @@ pub fn render_aerial(hf: &HeightField, biomes: &BiomeMap, cfg: AerialConfig) -> 
                     let dist_norm = (t_sea / world).max(0.0);
                     let view = ray_dir.mul(-1.0).norm();
                     let fresnel = 0.045 + 0.955 * (1.0 - view.1.clamp(0.0, 1.0)).powf(4.4);
-                    let refl_sky = sky_radiance(Vec3(ray_dir.0, (-ray_dir.1).max(0.05), ray_dir.2).norm(), sun, theme);
+                    let refl_sky = sky_radiance(
+                        Vec3(ray_dir.0, (-ray_dir.1).max(0.05), ray_dir.2).norm(),
+                        sun,
+                        theme,
+                        cfg.lighting,
+                        cfg.cloud_coverage,
+                    );
                     let deep_sea = Vec3(0.006, 0.042, 0.15).mul(0.32 + 0.95 * sun.1.max(0.25));
                     let half_v = sun.add(view).norm();
                     let spec = half_v.1.max(0.0).powf(240.0) * 2.2;
@@ -1207,7 +1406,16 @@ pub fn render_aerial(hf: &HeightField, biomes: &BiomeMap, cfg: AerialConfig) -> 
                     let aerial = (1.0 - (-dist_norm * 0.34 * cfg.haze_density).exp()).clamp(0.0, 0.94);
                     let haze_col = Vec3(0.28, 0.50, 0.68);
                     let hor_blend = smoothstep(2.2, 8.0, dist_norm);
-                    let far_col = haze_col.lerp(sky_radiance(Vec3(ray_dir.0, 0.03, ray_dir.2).norm(), sun, theme), hor_blend);
+                    let far_col = haze_col.lerp(
+                        sky_radiance(
+                            Vec3(ray_dir.0, 0.03, ray_dir.2).norm(),
+                            sun,
+                            theme,
+                            cfg.lighting,
+                            cfg.cloud_coverage,
+                        ),
+                        hor_blend,
+                    );
                     radiance = ocean_col.lerp(far_col, aerial);
                 }
                 accum = accum.add(radiance);
@@ -1249,7 +1457,15 @@ pub fn render_satellite(
             let wx = (u - 0.5) * world;
             let (hs, hw) = scene_ref.sample_surface(wx, wz);
             let hit = Vec3(wx, hs.max(hw), wz);
-            let lit = scene_ref.shade_hit(hit, ray_down, sun, theme, false);
+            let lit = scene_ref.shade_hit(
+                hit,
+                ray_down,
+                sun,
+                theme,
+                LightingPreset::GoldenHour,
+                0.35,
+                false,
+            );
             let pix = aces_to_srgb(lit, 1.06);
             row[px * 3] = pix[0];
             row[px * 3 + 1] = pix[1];
@@ -1518,5 +1734,55 @@ mod tests {
             match_ratio > 0.995,
             "too many grazing mismatches: {exact_matches}/{hit_count} ({match_ratio:.4})"
         );
+    }
+
+    #[test]
+    fn lighting_presets_produce_distinct_color_temperature_and_luminance_without_nans() {
+        use crate::biome::{BiomeConfig, compute_biomes};
+        use crate::field::WorldScale;
+        use crate::tectonics::{BlendMode, apply_ridged};
+
+        let mut hf = HeightField::new(64, 64, WorldScale::default());
+        apply_ridged(&mut hf, FractalParams::default(), 2.2, 2000.0, BlendMode::Replace);
+        let bm = compute_biomes(&hf, BiomeConfig::for_theme(BiomeTheme::Alpine));
+
+        let stats = |preset: LightingPreset| -> (f64, f64, f64) {
+            let mut cfg = AerialConfig::for_theme(BiomeTheme::Alpine, 96, 54);
+            cfg.apply_lighting_preset(preset);
+            let rgb = render_aerial(&hf, &bm, cfg);
+            assert_eq!(rgb.len(), 96 * 54 * 3);
+            let mut sum_r = 0.0f64;
+            let mut sum_g = 0.0f64;
+            let mut sum_b = 0.0f64;
+            let mut lum = 0.0f64;
+            for px in rgb.chunks_exact(3) {
+                let (r, g, b) = (px[0] as f64, px[1] as f64, px[2] as f64);
+                sum_r += r;
+                sum_g += g;
+                sum_b += b;
+                lum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            }
+            let n = (96 * 54) as f64;
+            (lum / n, sum_r / sum_b.max(1.0), (sum_r + sum_g + sum_b) / (3.0 * n))
+        };
+
+        let (lum_gold, rb_gold, _) = stats(LightingPreset::GoldenHour);
+        let (lum_noon, rb_noon, _) = stats(LightingPreset::Noon);
+        let (lum_alp, rb_alp, _) = stats(LightingPreset::Alpenglow);
+        let (lum_ovc, rb_ovc, _) = stats(LightingPreset::Overcast);
+
+        // Noon is brighter than dramatic low-angle twilight Alpenglow
+        assert!(
+            lum_noon > lum_alp + 5.0,
+            "expected Noon ({lum_noon:.1}) brighter than Alpenglow ({lum_alp:.1})"
+        );
+        // Alpenglow has significantly warmer R/B color temperature than Noon and Overcast
+        assert!(
+            rb_alp > rb_noon + 0.12 && rb_alp > rb_ovc + 0.12,
+            "expected Alpenglow warmer R/B ({rb_alp:.3}) than Noon ({rb_noon:.3}) and Overcast ({rb_ovc:.3})"
+        );
+        // All 4 presets produce distinct renderings
+        assert!((lum_gold - lum_noon).abs() > 2.0 || (rb_gold - rb_noon).abs() > 0.05);
+        assert!(lum_ovc > 20.0 && lum_gold > 20.0);
     }
 }

@@ -17,3 +17,4 @@ pub mod parallel;
 pub mod render;
 pub mod tectonics;
 pub mod tiling;
+pub mod volumetric;

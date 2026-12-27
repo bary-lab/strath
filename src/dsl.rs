@@ -30,6 +30,7 @@ use crate::tectonics::{
     apply_river_or_loch_basin, apply_strata_terrace, apply_swiss, apply_tectonic_voronoi,
     apply_volcano_caldera,
 };
+use crate::volumetric::{ArchConfig, CaveConfig, OverhangCliffConfig, VolumetricFeature};
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -55,6 +56,8 @@ pub struct TerrainPackage {
     pub hydrology: HydrologyResult,
     pub scatter: Vec<ScatterInstance>,
     pub masks: MaskRegister,
+    /// True 3D volumetric SDF features (overhangs, natural arches, caves) breaking the 2.5D ceiling.
+    pub volumetric_features: Vec<VolumetricFeature>,
     pub theme: BiomeTheme,
     pub backend_name: String,
     pub used_gpu: bool,
@@ -367,6 +370,7 @@ pub fn execute_pipeline(
     let mut scatter_cfg: Option<ScatterConfig> = None;
     let mut scatter_mask_spec: Option<String> = None;
     let mut masks = MaskRegister::new();
+    let mut volumetric_features: Vec<VolumetricFeature> = Vec::new();
     let mut used_gpu = false;
     let mut stage_timings_ms = Vec::new();
 
@@ -892,6 +896,53 @@ pub fn execute_pipeline(
                 };
                 apply_stamp_plateau(&mut hf, &cfg);
             }
+            "overhang_cliff" => {
+                volumetric_features.push(VolumetricFeature::OverhangCliff(OverhangCliffConfig {
+                    cx: get_f32(&st.args, "cx", 0.5),
+                    cz: get_opt_f32(&st.args, "cz")
+                        .or_else(|| get_opt_f32(&st.args, "cy"))
+                        .unwrap_or(0.5),
+                    radius_m: get_f32(&st.args, "radius", 140.0),
+                    depth_m: get_f32(&st.args, "depth", 95.0),
+                    azimuth_deg: get_f32(&st.args, "azimuth", 0.0),
+                    elev_m: get_opt_f32(&st.args, "elev"),
+                    notch_height_m: get_f32(&st.args, "height", 90.0),
+                    roughness: get_f32(&st.args, "roughness", 0.25),
+                    seed: stage_seed,
+                }));
+            }
+            "carve_arch" => {
+                volumetric_features.push(VolumetricFeature::Arch(ArchConfig {
+                    cx: get_f32(&st.args, "cx", 0.5),
+                    cz: get_opt_f32(&st.args, "cz")
+                        .or_else(|| get_opt_f32(&st.args, "cy"))
+                        .unwrap_or(0.5),
+                    azimuth_deg: get_f32(&st.args, "azimuth", 0.0),
+                    span_m: get_f32(&st.args, "span", 150.0),
+                    height_m: get_f32(&st.args, "height", 110.0),
+                    length_m: get_f32(&st.args, "length", 130.0),
+                    roof_thickness_m: get_f32(&st.args, "roof", 55.0),
+                    base_elev_m: get_opt_f32(&st.args, "elev"),
+                    build_bridge: get_bool(&st.args, "bridge", true),
+                    roughness: get_f32(&st.args, "roughness", 0.22),
+                    seed: stage_seed,
+                }));
+            }
+            "carve_cave" => {
+                volumetric_features.push(VolumetricFeature::Cave(CaveConfig {
+                    cx: get_f32(&st.args, "cx", 0.45),
+                    cz: get_opt_f32(&st.args, "cz")
+                        .or_else(|| get_opt_f32(&st.args, "cy"))
+                        .unwrap_or(0.50),
+                    azimuth_deg: get_f32(&st.args, "azimuth", 25.0),
+                    length_m: get_f32(&st.args, "length", 320.0),
+                    radius_m: get_f32(&st.args, "radius", 48.0),
+                    elev_m: get_opt_f32(&st.args, "elev"),
+                    bend_m: get_f32(&st.args, "bend", 65.0),
+                    roughness: get_f32(&st.args, "roughness", 0.30),
+                    seed: stage_seed,
+                }));
+            }
             "hydro" => {
                 let hr = solve_hydrology(
                     &mut hf,
@@ -970,6 +1021,7 @@ pub fn execute_pipeline(
         hydrology,
         scatter,
         masks,
+        volumetric_features,
         theme,
         backend_name: format!("{} ({})", dev.name, dev.backend),
         used_gpu,
@@ -1075,5 +1127,33 @@ NODATA_value -9999
         assert_eq!(pkg.masks.len(), 7);
         assert!(pkg.masks.get("cliff_soft").is_some());
         assert!(pkg.masks.get("river_mask").is_some());
+    }
+
+    #[test]
+    fn dsl_volumetric_features_extract_true_3d_overhang_arch_mesh() {
+        use crate::volumetric::{
+            VolumetricMeshConfig, count_max_column_intersections, extract_volumetric_mesh,
+            verify_closed_manifold,
+        };
+
+        let dsl = "world res=64 size=1024 max_h=600 sea=0 seed=5 \
+            | fbm freq=1.6 oct=4 amp=220 mode=replace \
+            | carve_arch cx=0.5 cy=0.5 span=180 height=120 length=140 roof=55 \
+            | overhang_cliff cx=0.72 cy=0.68 radius=100 depth=80 height=70 \
+            | carve_cave cx=0.25 cy=0.30 length=220 radius=42";
+        let pipe = parse_dsl(dsl).unwrap();
+        let pkg = execute_pipeline(&pipe, ComputeBackend::Cpu, Some(64)).unwrap();
+        assert_eq!(pkg.volumetric_features.len(), 3);
+        let mesh = extract_volumetric_mesh(
+            &pkg.field,
+            &pkg.volumetric_features,
+            VolumetricMeshConfig {
+                grid_xz: 36,
+                grid_y: 26,
+                base_depth_m: 150.0,
+            },
+        );
+        verify_closed_manifold(&mesh).unwrap();
+        assert!(count_max_column_intersections(&mesh, 20) >= 4);
     }
 }

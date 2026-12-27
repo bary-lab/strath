@@ -265,3 +265,18 @@
   - `RUSTFLAGS="-D warnings" cargo clippy --all-targets -- -D warnings`（`full` & `lite` 双模式）：**0 警告**。
   - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**59/59**（51 单元测试 + 8 集成测试）全绿。
   - 双档 `release-lite` 体积：`lite` = **653.8 KB (`669,504 B`, `<= 700 KB`)**、`full` = **2.10 MiB (`2,205,040 B`, `<= 2.35 MiB`)**。
+
+## `v3.3.0` — 突破 2.5D 高度场天花板（真 3D 体积悬崖/石拱/洞穴）、物理时辰大气双层体积云与零 Panic CLI 加固
+- **零 Panic CLI 与生产级错误处理加固 ([`src/main.rs`](./src/main.rs))**：
+  - 彻底重构 CLI 参数解析器与全部子命令（`info / presets / build / tile / eval / bench / mcp`）为严格 `Result<(), String>` 返回路径，清零 `src/main.rs` 中全部 `.unwrap()` / `.expect()` 调用。
+  - 对缺失参数值、非法数字、越界尺寸、未知子命令/标志及不存在的 DSL 文件返回清晰可操作的 `error:` 提示且零 panic 崩溃，并在 [`tests/integration.rs`](./tests/integration.rs) 新增 10 类异常输入端到端子进程回归测试。
+- **真 3D 体积悬崖倒挂、天然石拱桥与洞穴 ([`src/volumetric.rs`](./src/volumetric.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs))**：
+  - 新增 3D 体积 SDF 特征层（`overhang_cliff`、`carve_arch`、`carve_cave` 接入 DSL 与 `TerrainPackage`，总计 38 个算子），在 `sdf(x,y,z) = y - height(x,z)` 基础上通过平滑 CSG 布尔运算生成真实悬崖倒挂凹槽、上下悬空天然石拱桥与蜿蜒山体溶洞。
+  - 实现纯 Rust **Kuhn 6-四面体 Marching Tetrahedra 水密 3D 网格提取器**（零面歧义、解析 3D SDF 梯度法线、`export_volumetric_glb` / `export_volumetric_obj`、`--volumetric-mesh`），并内置严格闭合流形校验（`verify_closed_manifold`，每条边严格共享 2 个三角形）与竖直射线多重交点校验（`count_max_column_intersections >= 4`，从几何拓扑上严格证明超越 2.5D 高度场）。
+- **物理时辰大气与双层体积云天空控制 ([`src/render.rs`](./src/render.rs), [`src/main.rs`](./src/main.rs), [`src/mcp.rs`](./src/mcp.rs))**：
+  - 新增 `LightingPreset`（`golden_hour`、`noon`、`alpenglow`、`overcast`）及 `--lighting` / `--sun-az` / `--sun-el` / `--fog` / `--clouds` CLI 与 MCP `strath_render` 控制参数。
+  - 升级物理 Rayleigh/Mie 霞光散射、低层积云+高层卷云双层程序化体积云（含自阴影与太阳银边前向散射）与海拔感知谷雾，并新增色温/亮度差异与无 NaN 单元测试。
+- **全栈双模式验证与体积核验**：
+  - `RUSTFLAGS="-D warnings" cargo clippy --all-targets -- -D warnings`（`full` & `lite` 双模式）：**0 警告**。
+  - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**63/63**（54 单元测试 + 9 集成测试）全绿。
+  - 双档 `release-lite` 体积：`lite` = **702.3 KiB (`719,184 B`, `<= 720 KB`)**、`full` = **2.12 MiB (`2,221,728 B`, `<= 2.38 MiB`)**。
