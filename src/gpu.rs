@@ -2,8 +2,9 @@
 //! automatic transparent fallback to the multi-core CPU reference solvers.
 
 use crate::erosion::{
-    DropletConfig, ShallowWaterConfig, ThermalConfig, erode_droplets_cpu, erode_shallow_water_cpu,
-    erode_thermal_cpu,
+    CoastalConfig, DropletConfig, GlacialConfig, ShallowWaterConfig, ThermalConfig, WindConfig,
+    erode_coastal_cpu, erode_droplets_cpu, erode_glacial_cpu, erode_shallow_water_cpu,
+    erode_thermal_cpu, erode_wind_cpu,
 };
 use crate::field::HeightField;
 
@@ -26,11 +27,15 @@ pub struct DeviceInfo {
 
 /// A sequence of consecutive GPU-accelerable erosion operations executed in a single
 /// VRAM-resident session (1 upload + N chained WGSL passes + 1 readback, zero intermediate host copies).
+/// Covers 100% of `strath`'s 6 multi-physics erosion kernels.
 #[derive(Debug, Clone, Copy)]
 pub enum GpuErosionOp {
     ShallowWater(ShallowWaterConfig),
     Droplets(DropletConfig),
     Thermal(ThermalConfig),
+    Wind(WindConfig),
+    Glacial(GlacialConfig),
+    Coastal(CoastalConfig),
 }
 
 #[cfg(feature = "gpu")]
@@ -54,6 +59,18 @@ mod wgpu_impl {
         dr_bgl: wgpu::BindGroupLayout,
         dr_p_sim: wgpu::ComputePipeline,
         dr_p_resolve: wgpu::ComputePipeline,
+        wi_bgl: wgpu::BindGroupLayout,
+        wi_p_compute: wgpu::ComputePipeline,
+        wi_p_apply: wgpu::ComputePipeline,
+        gl_bgl: wgpu::BindGroupLayout,
+        gl_p_init: wgpu::ComputePipeline,
+        gl_p_accum: wgpu::ComputePipeline,
+        gl_p_flow: wgpu::ComputePipeline,
+        gl_p_resolve: wgpu::ComputePipeline,
+        gl_p_settle: wgpu::ComputePipeline,
+        co_bgl: wgpu::BindGroupLayout,
+        co_p_erode: wgpu::ComputePipeline,
+        co_p_apply: wgpu::ComputePipeline,
     }
 
     static GPU_CTX: OnceLock<Option<GpuContext>> = OnceLock::new();
@@ -119,6 +136,49 @@ mod wgpu_impl {
         batch_offset: u32,
         _pad0: u32,
         _pad1: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct WindUniforms {
+        width: u32,
+        height: u32,
+        tileable: u32,
+        _pad0: u32,
+        wx: f32,
+        wy: f32,
+        step_cells: f32,
+        max_lift: f32,
+        cell_m: f32,
+        sea_level: f32,
+        upwind_dx: i32,
+        upwind_dy: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct GlacialUniforms {
+        width: u32,
+        height: u32,
+        tileable: u32,
+        _pad0: u32,
+        cell_m: f32,
+        snowline_m: f32,
+        strength: f32,
+        _pad1: f32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CoastalUniforms {
+        width: u32,
+        height: u32,
+        _pad0: u32,
+        _pad1: u32,
+        sea_level: f32,
+        wave_band_m: f32,
+        strength: f32,
+        _pad2: f32,
     }
 
     fn as_bytes<T: Copy>(val: &T) -> &[u8] {
@@ -803,6 +863,457 @@ fn droplet_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+    const WIND_WGSL: &str = r#"
+struct WindParams {
+    width: u32,
+    height: u32,
+    tileable: u32,
+    _pad0: u32,
+    wx: f32,
+    wy: f32,
+    step_cells: f32,
+    max_lift: f32,
+    cell_m: f32,
+    sea_level: f32,
+    upwind_dx: i32,
+    upwind_dy: i32,
+};
+
+@group(0) @binding(0) var<uniform> p: WindParams;
+// state_a: (bedrock, sediment, water, susp)
+@group(0) @binding(1) var<storage, read_write> state_a: array<vec4<f32>>;
+// state_b: (hardness, wear, deposition, avg_water)
+@group(0) @binding(2) var<storage, read_write> state_b: array<vec4<f32>>;
+// state_c: (glacial, lake, ice, debris)
+@group(0) @binding(3) var<storage, read_write> state_c: array<vec4<f32>>;
+// Strictly mass-conserving fixed-point deltas (65536 = 1 meter, ~0.015 mm precision)
+@group(0) @binding(4) var<storage, read_write> delta_out: array<atomic<i32>>;
+@group(0) @binding(5) var<storage, read_write> delta_in: array<atomic<i32>>;
+
+const WIND_FP_SCALE: f32 = 65536.0;
+const WIND_INV_FP_SCALE: f32 = 0.0000152587890625;
+
+fn coord_u(v: i32, n: u32) -> u32 {
+    if (p.tileable != 0u) {
+        let ni = i32(n);
+        var r = v % ni;
+        if (r < 0) { r = r + ni; }
+        return u32(r);
+    }
+    return u32(clamp(v, 0, i32(n) - 1));
+}
+
+fn elev_at(x: i32, y: i32) -> f32 {
+    let ux = coord_u(x, p.width);
+    let uy = coord_u(y, p.height);
+    let s = state_a[uy * p.width + ux];
+    return s.x + s.y;
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn wind_compute(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= p.width || gid.y >= p.height) { return; }
+    let idx = gid.y * p.width + gid.x;
+    let s = state_a[idx];
+    let z = s.x + s.y;
+    let lake = state_c[idx].y;
+    if (z <= p.sea_level + 1.0 || lake > 0.3) { return; }
+
+    let xi = i32(gid.x);
+    let yi = i32(gid.y);
+    let dx_span = select(2.0 * p.cell_m, p.cell_m, p.tileable == 0u && (gid.x == 0u || gid.x == p.width - 1u));
+    let dy_span = select(2.0 * p.cell_m, p.cell_m, p.tileable == 0u && (gid.y == 0u || gid.y == p.height - 1u));
+    let dhdx = (elev_at(xi + 1, yi) - elev_at(xi - 1, yi)) / max(dx_span, 1e-4);
+    let dhdz = (elev_at(xi, yi + 1) - elev_at(xi, yi - 1)) / max(dy_span, 1e-4);
+    let n_len = max(sqrt(dhdx * dhdx + 1.0 + dhdz * dhdz), 1e-8);
+    let nx = -dhdx / n_len;
+    let nz = -dhdz / n_len;
+
+    let windward = -(nx * p.wx + nz * p.wy);
+    if (windward <= 0.04) { return; }
+
+    let h_up = elev_at(xi + p.upwind_dx, yi + p.upwind_dy);
+    let shelter = clamp((h_up - z) / (3.0 * p.cell_m), 0.0, 1.0);
+    let exposure = (1.0 - shelter) * windward;
+    if (exposure <= 0.02) { return; }
+
+    let hard = clamp(state_b[idx].x, 0.08, 0.98);
+    let lift = min(exposure * p.max_lift * (1.0 - 0.55 * hard), p.max_lift);
+    if (lift <= 1e-5) { return; }
+
+    let dx_f = f32(gid.x) + p.wx * p.step_cells;
+    let dy_f = f32(gid.y) + p.wy * p.step_cells;
+    let wf = f32(p.width);
+    let hf = f32(p.height);
+    if (p.tileable == 0u && (dx_f < 0.0 || dx_f >= wf - 1.0 || dy_f < 0.0 || dy_f >= hf - 1.0)) {
+        return;
+    }
+
+    var x0: u32; var x1: u32; var tx: f32;
+    var y0: u32; var y1: u32; var ty: f32;
+    if (p.tileable != 0u) {
+        let rx = dx_f - floor(dx_f / wf) * wf;
+        x0 = u32(floor(rx)) % p.width;
+        x1 = (x0 + 1u) % p.width;
+        tx = rx - floor(rx);
+        let ry = dy_f - floor(dy_f / hf) * hf;
+        y0 = u32(floor(ry)) % p.height;
+        y1 = (y0 + 1u) % p.height;
+        ty = ry - floor(ry);
+    } else {
+        x0 = u32(floor(dx_f));
+        x1 = min(x0 + 1u, p.width - 1u);
+        tx = dx_f - floor(dx_f);
+        y0 = u32(floor(dy_f));
+        y1 = min(y0 + 1u, p.height - 1u);
+        ty = dy_f - floor(dy_f);
+    }
+
+    let q00 = i32(round(lift * (1.0 - tx) * (1.0 - ty) * WIND_FP_SCALE));
+    let q10 = i32(round(lift * tx * (1.0 - ty) * WIND_FP_SCALE));
+    let q01 = i32(round(lift * (1.0 - tx) * ty * WIND_FP_SCALE));
+    let q11 = i32(round(lift * tx * ty * WIND_FP_SCALE));
+    let q_tot = q00 + q10 + q01 + q11;
+    if (q_tot > 0) {
+        atomicAdd(&delta_out[idx], q_tot);
+        if (q00 != 0) { atomicAdd(&delta_in[y0 * p.width + x0], q00); }
+        if (q10 != 0) { atomicAdd(&delta_in[y0 * p.width + x1], q10); }
+        if (q01 != 0) { atomicAdd(&delta_in[y1 * p.width + x0], q01); }
+        if (q11 != 0) { atomicAdd(&delta_in[y1 * p.width + x1], q11); }
+    }
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn wind_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= p.width || gid.y >= p.height) { return; }
+    let idx = gid.y * p.width + gid.x;
+    let out_q = atomicLoad(&delta_out[idx]);
+    let in_q = atomicLoad(&delta_in[idx]);
+    atomicStore(&delta_out[idx], 0);
+    atomicStore(&delta_in[idx], 0);
+
+    if (out_q == 0 && in_q == 0) { return; }
+    var s = state_a[idx];
+    var b = state_b[idx];
+    let out_m = f32(out_q) * WIND_INV_FP_SCALE;
+    if (out_m > 0.0) {
+        let from_sed = min(out_m, s.y);
+        s.y = s.y - from_sed;
+        s.x = s.x - (out_m - from_sed);
+        b.y = b.y + out_m;
+    }
+    let in_m = f32(in_q) * WIND_INV_FP_SCALE;
+    if (in_m > 0.0) {
+        s.y = s.y + in_m;
+        b.z = b.z + in_m;
+    }
+    state_a[idx] = s;
+    state_b[idx] = b;
+}
+"#;
+
+    const GLACIAL_WGSL: &str = r#"
+struct GlacialParams {
+    width: u32,
+    height: u32,
+    tileable: u32,
+    _pad0: u32,
+    cell_m: f32,
+    snowline_m: f32,
+    strength: f32,
+    _pad1: f32,
+};
+
+@group(0) @binding(0) var<uniform> p: GlacialParams;
+// state_a: (bedrock, sediment, water, susp)
+@group(0) @binding(1) var<storage, read_write> state_a: array<vec4<f32>>;
+// state_b: (hardness, wear, deposition, avg_water)
+@group(0) @binding(2) var<storage, read_write> state_b: array<vec4<f32>>;
+// state_c: (glacial, lake, ice, debris)
+@group(0) @binding(3) var<storage, read_write> state_c: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> delta_ice: array<atomic<i32>>;
+@group(0) @binding(5) var<storage, read_write> delta_deb: array<atomic<i32>>;
+@group(0) @binding(6) var<storage, read_write> delta_cut: array<atomic<i32>>;
+
+const GL_FP_SCALE: f32 = 8192.0;
+const GL_INV_FP_SCALE: f32 = 0.0001220703125;
+
+fn wrap_u(v: i32, n: u32) -> u32 {
+    let ni = i32(n);
+    var r = v % ni;
+    if (r < 0) { r = r + ni; }
+    return u32(r);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn glacial_init(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= p.width || gid.y >= p.height) { return; }
+    let idx = gid.y * p.width + gid.x;
+    var c = state_c[idx];
+    c.z = 0.0;
+    c.w = 0.0;
+    state_c[idx] = c;
+    atomicStore(&delta_ice[idx], 0);
+    atomicStore(&delta_deb[idx], 0);
+    atomicStore(&delta_cut[idx], 0);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn glacial_accum(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= p.width || gid.y >= p.height) { return; }
+    let idx = gid.y * p.width + gid.x;
+    var s = state_a[idx];
+    var b = state_b[idx];
+    var c = state_c[idx];
+    let elev = s.x + s.y;
+
+    if (elev > p.snowline_m) {
+        let acc = clamp((elev - p.snowline_m) / 600.0, 0.0, 1.5) * 0.45;
+        c.z = min(c.z + acc, 65.0);
+    } else {
+        let melt = clamp((p.snowline_m - elev) / 450.0, 0.05, 1.8) * 0.55;
+        let prev = c.z;
+        c.z = max(c.z - melt, 0.0);
+        if (prev > 0.01 && c.w > 0.0) {
+            let drop = c.w * clamp((prev - c.z) / prev, 0.0, 1.0);
+            c.w = c.w - drop;
+            s.y = s.y + drop;
+            b.z = b.z + drop;
+            state_a[idx] = s;
+            state_b[idx] = b;
+        }
+    }
+    state_c[idx] = c;
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn glacial_flow(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= p.width || gid.y >= p.height) { return; }
+    let idx = gid.y * p.width + gid.x;
+    let c = state_c[idx];
+    let ice = c.z;
+    if (ice < 0.05) { return; }
+
+    let s = state_a[idx];
+    let h_ice = s.x + s.y + ice;
+    let xi = i32(gid.x);
+    let yi = i32(gid.y);
+    let w_i = i32(p.width);
+    let h_i = i32(p.height);
+
+    let oxs = array<i32, 8>(-1, 1, 0, 0, -1, 1, -1, 1);
+    let oys = array<i32, 8>(0, 0, -1, 1, -1, -1, 1, 1);
+    let dists = array<f32, 8>(1.0, 1.0, 1.0, 1.0, 1.41421356, 1.41421356, 1.41421356, 1.41421356);
+
+    var best_ni: u32 = idx;
+    var best_slope: f32 = 0.0;
+    var found: bool = false;
+
+    for (var k = 0u; k < 8u; k = k + 1u) {
+        let nx = xi + oxs[k];
+        let ny = yi + oys[k];
+        if (p.tileable == 0u && (nx < 0 || nx >= w_i || ny < 0 || ny >= h_i)) {
+            continue;
+        }
+        let ux = select(u32(nx), wrap_u(nx, p.width), p.tileable != 0u);
+        let uy = select(u32(ny), wrap_u(ny, p.height), p.tileable != 0u);
+        let ni = uy * p.width + ux;
+        let ns = state_a[ni];
+        let nc = state_c[ni];
+        let slope = (h_ice - (ns.x + ns.y + nc.z)) / (p.cell_m * dists[k]);
+        if (slope > best_slope) {
+            best_slope = slope;
+            best_ni = ni;
+            found = true;
+        }
+    }
+
+    if (!found) { return; }
+
+    let flow_frac = clamp(best_slope * 0.35, 0.0, 0.35);
+    let q_ice = i32(round(ice * flow_frac * GL_FP_SCALE));
+    let q_deb = i32(round(c.w * flow_frac * GL_FP_SCALE));
+
+    let abrade = min(ice * 0.008 * min(best_slope, 1.2) * p.strength, 1.2);
+    let from_sed = min(abrade, s.y);
+    let hard = clamp(state_b[idx].x, 0.05, 0.98);
+    let from_rock = (abrade - from_sed) * (1.0 - 0.78 * hard);
+    let cut = from_sed + from_rock;
+    let q_cut = i32(round(abrade * GL_FP_SCALE));
+    let q_deb_cut = i32(round(cut * 0.85 * GL_FP_SCALE));
+
+    if (q_ice != 0) {
+        atomicAdd(&delta_ice[idx], -q_ice);
+        atomicAdd(&delta_ice[best_ni], q_ice);
+    }
+    if (q_deb != 0) {
+        atomicAdd(&delta_deb[idx], -q_deb);
+        atomicAdd(&delta_deb[best_ni], q_deb);
+    }
+    if (q_deb_cut != 0) {
+        atomicAdd(&delta_deb[best_ni], q_deb_cut);
+    }
+    if (q_cut > 0) {
+        atomicStore(&delta_cut[idx], q_cut);
+    }
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn glacial_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= p.width || gid.y >= p.height) { return; }
+    let idx = gid.y * p.width + gid.x;
+    let d_ice = f32(atomicLoad(&delta_ice[idx])) * GL_INV_FP_SCALE;
+    let d_deb = f32(atomicLoad(&delta_deb[idx])) * GL_INV_FP_SCALE;
+    let abrade = f32(atomicLoad(&delta_cut[idx])) * GL_INV_FP_SCALE;
+    atomicStore(&delta_ice[idx], 0);
+    atomicStore(&delta_deb[idx], 0);
+    atomicStore(&delta_cut[idx], 0);
+
+    var c = state_c[idx];
+    c.z = max(0.0, c.z + d_ice);
+    c.w = max(0.0, c.w + d_deb);
+
+    if (abrade > 0.0) {
+        var s = state_a[idx];
+        var b = state_b[idx];
+        let from_sed = min(abrade, s.y);
+        s.y = s.y - from_sed;
+        let hard = clamp(b.x, 0.05, 0.98);
+        let from_rock = (abrade - from_sed) * (1.0 - 0.78 * hard);
+        s.x = s.x - from_rock;
+        let actual = from_sed + from_rock;
+        b.y = b.y + actual;
+        c.x = c.x + actual;
+        state_a[idx] = s;
+        state_b[idx] = b;
+    }
+    state_c[idx] = c;
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn glacial_settle(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= p.width || gid.y >= p.height) { return; }
+    let idx = gid.y * p.width + gid.x;
+    var c = state_c[idx];
+    if (c.w > 1e-5) {
+        var s = state_a[idx];
+        var b = state_b[idx];
+        s.y = s.y + c.w;
+        b.z = b.z + c.w;
+        state_a[idx] = s;
+        state_b[idx] = b;
+    }
+    c.z = 0.0;
+    c.w = 0.0;
+    state_c[idx] = c;
+}
+"#;
+
+    const COASTAL_WGSL: &str = r#"
+struct CoastalParams {
+    width: u32,
+    height: u32,
+    _pad0: u32,
+    _pad1: u32,
+    sea_level: f32,
+    wave_band_m: f32,
+    strength: f32,
+    _pad2: f32,
+};
+
+@group(0) @binding(0) var<uniform> p: CoastalParams;
+@group(0) @binding(1) var<storage, read_write> state_a: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> state_b: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> delta_cut: array<atomic<i32>>;
+@group(0) @binding(4) var<storage, read_write> delta_dep: array<atomic<i32>>;
+
+const CO_FP_SCALE: f32 = 32768.0;
+const CO_INV_FP_SCALE: f32 = 0.000030517578125;
+
+@compute @workgroup_size(16, 16, 1)
+fn coastal_erode(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x == 0u || gid.x >= p.width - 1u || gid.y == 0u || gid.y >= p.height - 1u) {
+        return;
+    }
+    let idx = gid.y * p.width + gid.x;
+    let s = state_a[idx];
+    let z = s.x + s.y;
+    if (z < p.sea_level - p.wave_band_m * 1.2 || z > p.sea_level + p.wave_band_m * 1.4) {
+        return;
+    }
+
+    let xi = i32(gid.x);
+    let yi = i32(gid.y);
+    let oxs = array<i32, 8>(-1, 1, 0, 0, -1, 1, -1, 1);
+    let oys = array<i32, 8>(0, 0, -1, 1, -1, -1, 1, 1);
+
+    var wet_neighbors: u32 = 0u;
+    var lowest_ni: u32 = idx;
+    var lowest_z: f32 = z;
+
+    for (var k = 0u; k < 8u; k = k + 1u) {
+        let ni = u32(yi + oys[k]) * p.width + u32(xi + oxs[k]);
+        let ns = state_a[ni];
+        let nz = ns.x + ns.y;
+        if (nz < p.sea_level) {
+            wet_neighbors = wet_neighbors + 1u;
+        }
+        if (nz < lowest_z) {
+            lowest_z = nz;
+            lowest_ni = ni;
+        }
+    }
+
+    if (wet_neighbors == 0u) { return; }
+    if (z > p.sea_level && z < p.sea_level + p.wave_band_m) {
+        let exposure = f32(wet_neighbors) / 8.0;
+        let cut = min((z - p.sea_level) * 0.14 * exposure * p.strength, 1.5);
+        let from_sed = min(cut, s.y);
+        let hard = clamp(state_b[idx].x, 0.05, 0.98);
+        let from_rock = (cut - from_sed) * (1.0 - 0.78 * hard);
+        let actual = from_sed + from_rock;
+        let q_cut = i32(round(cut * CO_FP_SCALE));
+        let q_dep = i32(round(actual * 0.85 * CO_FP_SCALE));
+        if (q_cut > 0) {
+            atomicStore(&delta_cut[idx], q_cut);
+        }
+        if (q_dep > 0) {
+            atomicAdd(&delta_dep[lowest_ni], q_dep);
+        }
+    }
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn coastal_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= p.width || gid.y >= p.height) { return; }
+    let idx = gid.y * p.width + gid.x;
+    let q_cut = atomicLoad(&delta_cut[idx]);
+    let q_dep = atomicLoad(&delta_dep[idx]);
+    atomicStore(&delta_cut[idx], 0);
+    atomicStore(&delta_dep[idx], 0);
+
+    if (q_cut == 0 && q_dep == 0) { return; }
+    var s = state_a[idx];
+    var b = state_b[idx];
+    let cut = f32(q_cut) * CO_INV_FP_SCALE;
+    if (cut > 0.0) {
+        let from_sed = min(cut, s.y);
+        s.y = s.y - from_sed;
+        let hard = clamp(b.x, 0.05, 0.98);
+        let from_rock = (cut - from_sed) * (1.0 - 0.78 * hard);
+        s.x = s.x - from_rock;
+        b.y = b.y + from_sed + from_rock;
+    }
+    let dep = f32(q_dep) * CO_INV_FP_SCALE;
+    if (dep > 0.0) {
+        s.y = s.y + dep;
+        b.z = b.z + dep;
+    }
+    state_a[idx] = s;
+    state_b[idx] = b;
+}
+"#;
+
     fn storage_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
         wgpu::BindGroupLayoutEntry {
             binding,
@@ -930,6 +1441,78 @@ fn droplet_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
         let dr_p_sim = make_cp(&dr_pl, &dr_mod, "droplet_sim");
         let dr_p_resolve = make_cp(&dr_pl, &dr_mod, "droplet_resolve");
 
+        let wi_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("strath-wi-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(WIND_WGSL.into()),
+        });
+        let wi_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("wi-bgl"),
+            entries: &[
+                uniform_entry(0),
+                storage_entry(1),
+                storage_entry(2),
+                storage_entry(3),
+                storage_entry(4),
+                storage_entry(5),
+            ],
+        });
+        let wi_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("wi-pl"),
+            bind_group_layouts: &[Some(&wi_bgl)],
+            immediate_size: 0,
+        });
+        let wi_p_compute = make_cp(&wi_pl, &wi_mod, "wind_compute");
+        let wi_p_apply = make_cp(&wi_pl, &wi_mod, "wind_apply");
+
+        let gl_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("strath-gl-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(GLACIAL_WGSL.into()),
+        });
+        let gl_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("gl-bgl"),
+            entries: &[
+                uniform_entry(0),
+                storage_entry(1),
+                storage_entry(2),
+                storage_entry(3),
+                storage_entry(4),
+                storage_entry(5),
+                storage_entry(6),
+            ],
+        });
+        let gl_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("gl-pl"),
+            bind_group_layouts: &[Some(&gl_bgl)],
+            immediate_size: 0,
+        });
+        let gl_p_init = make_cp(&gl_pl, &gl_mod, "glacial_init");
+        let gl_p_accum = make_cp(&gl_pl, &gl_mod, "glacial_accum");
+        let gl_p_flow = make_cp(&gl_pl, &gl_mod, "glacial_flow");
+        let gl_p_resolve = make_cp(&gl_pl, &gl_mod, "glacial_resolve");
+        let gl_p_settle = make_cp(&gl_pl, &gl_mod, "glacial_settle");
+
+        let co_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("strath-co-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(COASTAL_WGSL.into()),
+        });
+        let co_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("co-bgl"),
+            entries: &[
+                uniform_entry(0),
+                storage_entry(1),
+                storage_entry(2),
+                storage_entry(3),
+                storage_entry(4),
+            ],
+        });
+        let co_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("co-pl"),
+            bind_group_layouts: &[Some(&co_bgl)],
+            immediate_size: 0,
+        });
+        let co_p_erode = make_cp(&co_pl, &co_mod, "coastal_erode");
+        let co_p_apply = make_cp(&co_pl, &co_mod, "coastal_apply");
+
         let info = DeviceInfo {
             is_gpu: true,
             name: a_info.name,
@@ -952,6 +1535,18 @@ fn droplet_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
             dr_bgl,
             dr_p_sim,
             dr_p_resolve,
+            wi_bgl,
+            wi_p_compute,
+            wi_p_apply,
+            gl_bgl,
+            gl_p_init,
+            gl_p_accum,
+            gl_p_flow,
+            gl_p_resolve,
+            gl_p_settle,
+            co_bgl,
+            co_p_erode,
+            co_p_apply,
         })
     }
 
@@ -974,6 +1569,15 @@ fn droplet_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
         (sa, sb)
     }
 
+    fn pack_state_c(hf: &HeightField) -> Vec<[f32; 4]> {
+        let n = hf.len();
+        let mut sc = Vec::with_capacity(n);
+        for i in 0..n {
+            sc.push([hf.glacial[i], hf.lake[i], 0.0, 0.0]);
+        }
+        sc
+    }
+
     fn unpack_state(hf: &mut HeightField, sa: &[[f32; 4]], sb: &[[f32; 4]]) {
         for i in 0..hf.len() {
             hf.bedrock[i] = sa[i][0];
@@ -981,6 +1585,12 @@ fn droplet_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
             hf.wear[i] = sb[i][1].max(0.0);
             hf.deposition[i] = sb[i][2].max(0.0);
             hf.water[i] = sb[i][3].max(0.0);
+        }
+    }
+
+    fn unpack_glacial(hf: &mut HeightField, sc: &[[f32; 4]]) {
+        for (dst, src) in hf.glacial.iter_mut().zip(sc.iter()) {
+            *dst = src[0].max(0.0);
         }
     }
 
@@ -1023,345 +1633,47 @@ fn droplet_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     pub fn try_erode_shallow_water_gpu(hf: &mut HeightField, cfg: ShallowWaterConfig) -> bool {
-        let Some(ctx) = get_ctx() else { return false };
-        let n = hf.len();
-        let vec4_bytes = (n * 16) as u64;
-        if vec4_bytes > ctx.info.max_storage_buffer_bytes {
-            return false;
-        }
-        if cfg.iterations == 0 {
-            return true;
-        }
-
-        let (sa, sb) = pack_state(hf);
-        let cell_m = hf.cell_size_m().max(0.25);
-        let (elev_lo, elev_hi) = hf.elevation_range();
-        let dt = cfg.dt.clamp(0.005, 0.12);
-
-        let uniforms = SwUniforms {
-            width: hf.width as u32,
-            height: hf.height as u32,
-            tileable: u32::from(hf.scale.tileable),
-            orographic: u32::from(cfg.orographic_rain),
-            dt,
-            rain_rate: cfg.rain_rate,
-            evaporation: cfg.evaporation,
-            pipe_accel: dt * cfg.gravity / cell_m.max(1.0),
-            cell_m,
-            sea_level: hf.scale.sea_level_m,
-            elev_lo,
-            elev_span: (elev_hi - elev_lo).max(1.0),
-            capacity: cfg.capacity,
-            erosion_rate: cfg.erosion_rate,
-            deposition_rate: cfg.deposition_rate,
-            min_slope: cfg.min_slope,
-            max_step_cut: (cell_m * 0.12).max(0.25),
-            _pad0: 0.0,
-            _pad1: 0.0,
-            _pad2: 0.0,
-        };
-
-        let u_buf = ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("sw-u"),
-            contents: as_bytes(&uniforms),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let sa_buf = ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("sw-sa"),
-            contents: slice_as_bytes(&sa),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        });
-        let sb_buf = ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("sw-sb"),
-            contents: slice_as_bytes(&sb),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        });
-        let zero_storage = |label: &str| {
-            ctx.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: vec4_bytes,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            })
-        };
-        let fc_buf = zero_storage("sw-fc");
-        let fd_buf = zero_storage("sw-fd");
-        let vt_buf = zero_storage("sw-vt");
-
-        let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("sw-bg"),
-            layout: &ctx.sw_bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: u_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: sa_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: sb_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: fc_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: fd_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: vt_buf.as_entire_binding() },
-            ],
-        });
-
-        let gx = (hf.width as u32).div_ceil(16);
-        let gy = (hf.height as u32).div_ceil(16);
-        // Batch up to 64 iterations per CommandEncoder submission for peak 2K/4K GPU throughput
-        let batch = 64u32;
-        let mut done = 0u32;
-        while done < cfg.iterations {
-            let chunk = (cfg.iterations - done).min(batch);
-            let mut enc = ctx
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("sw-batch"),
-                });
-            for _ in 0..chunk {
-                for pipe in [&ctx.sw_p_rain_flux, &ctx.sw_p_erode, &ctx.sw_p_advect] {
-                    let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: None,
-                        timestamp_writes: None,
-                    });
-                    pass.set_pipeline(pipe);
-                    pass.set_bind_group(0, &bg, &[]);
-                    pass.dispatch_workgroups(gx, gy, 1);
-                }
-            }
-            if done + chunk >= cfg.iterations {
-                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("sw-settle"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&ctx.sw_p_settle);
-                pass.set_bind_group(0, &bg, &[]);
-                pass.dispatch_workgroups(gx, gy, 1);
-            }
-            ctx.queue.submit(Some(enc.finish()));
-            done += chunk;
-        }
-
-        let (Some(out_a), Some(out_b)) = (readback_vec4(ctx, &sa_buf, n), readback_vec4(ctx, &sb_buf, n)) else {
-            return false;
-        };
-        unpack_state(hf, &out_a, &out_b);
-        true
+        try_erode_fused_gpu(hf, &[GpuErosionOp::ShallowWater(cfg)])
     }
 
     pub fn try_erode_thermal_gpu(hf: &mut HeightField, cfg: ThermalConfig) -> bool {
-        let Some(ctx) = get_ctx() else { return false };
-        let n = hf.len();
-        let vec4_bytes = (n * 16) as u64;
-        if vec4_bytes > ctx.info.max_storage_buffer_bytes {
-            return false;
-        }
-        if cfg.iterations == 0 {
-            return true;
-        }
-
-        let (sa, sb) = pack_state(hf);
-        let uniforms = ThermalUniforms {
-            width: hf.width as u32,
-            height: hf.height as u32,
-            tileable: u32::from(hf.scale.tileable),
-            _pad0: 0,
-            cell_m: hf.cell_size_m().max(0.25),
-            tan_talus: cfg.talus_angle_deg.clamp(12.0, 75.0).to_radians().tan(),
-            tan_rock: cfg.bedrock_angle_deg.clamp(20.0, 82.0).to_radians().tan(),
-            rate: cfg.rate.clamp(0.02, 0.45),
-        };
-        let u_buf = ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("th-u"),
-            contents: as_bytes(&uniforms),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let sa_buf = ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("th-sa"),
-            contents: slice_as_bytes(&sa),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        });
-        let sb_buf = ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("th-sb"),
-            contents: slice_as_bytes(&sb),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        });
-        let fc_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("th-fc"),
-            size: vec4_bytes,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
-        let fd_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("th-fd"),
-            size: vec4_bytes,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
-
-        let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("th-bg"),
-            layout: &ctx.th_bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: u_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: sa_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: sb_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: fc_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: fd_buf.as_entire_binding() },
-            ],
-        });
-
-        let gx = (hf.width as u32).div_ceil(16);
-        let gy = (hf.height as u32).div_ceil(16);
-        let batch = 64u32;
-        let mut done = 0u32;
-        while done < cfg.iterations {
-            let chunk = (cfg.iterations - done).min(batch);
-            let mut enc = ctx
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("th-batch"),
-                });
-            for _ in 0..chunk {
-                for pipe in [&ctx.th_p_flux, &ctx.th_p_apply] {
-                    let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: None,
-                        timestamp_writes: None,
-                    });
-                    pass.set_pipeline(pipe);
-                    pass.set_bind_group(0, &bg, &[]);
-                    pass.dispatch_workgroups(gx, gy, 1);
-                }
-            }
-            ctx.queue.submit(Some(enc.finish()));
-            done += chunk;
-        }
-
-        let (Some(out_a), Some(out_b)) = (readback_vec4(ctx, &sa_buf, n), readback_vec4(ctx, &sb_buf, n)) else {
-            return false;
-        };
-        unpack_state(hf, &out_a, &out_b);
-        true
+        try_erode_fused_gpu(hf, &[GpuErosionOp::Thermal(cfg)])
     }
 
     pub fn try_erode_droplets_gpu(hf: &mut HeightField, cfg: DropletConfig) -> bool {
-        let Some(ctx) = get_ctx() else { return false };
-        let n = hf.len();
-        let vec4_bytes = (n * 16) as u64;
-        let i32_bytes = (n * 4) as u64;
-        if vec4_bytes > ctx.info.max_storage_buffer_bytes {
-            return false;
-        }
-        if cfg.droplets == 0 {
-            return true;
-        }
-
-        let (sa, sb) = pack_state(hf);
-        let sa_buf = ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("dr-sa"),
-            contents: slice_as_bytes(&sa),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        });
-        let sb_buf = ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("dr-sb"),
-            contents: slice_as_bytes(&sb),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        });
-        let make_atomic = |label: &str| {
-            ctx.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: i32_bytes,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            })
-        };
-        let dh_buf = make_atomic("dr-dh");
-        let dw_buf = make_atomic("dr-dw");
-        let dd_buf = make_atomic("dr-dd");
-
-        let gx_res = (hf.width as u32).div_ceil(16);
-        let gy_res = (hf.height as u32).div_ceil(16);
-        // Larger 65,536-droplet waves maximize GPU occupancy at 2K/4K resolutions while keeping sequential gully feedback
-        let wave_size = 65_536u32;
-        let mut launched = 0u32;
-
-        while launched < cfg.droplets {
-            let count = (cfg.droplets - launched).min(wave_size);
-            let uniforms = DropletUniforms {
-                width: hf.width as u32,
-                height: hf.height as u32,
-                tileable: u32::from(hf.scale.tileable),
-                droplet_count: count,
-                max_lifetime: cfg.max_lifetime,
-                radius: cfg.radius.clamp(1, 6) as i32,
-                seed_lo: cfg.seed as u32,
-                seed_hi: (cfg.seed >> 32) as u32,
-                cell_m: hf.cell_size_m().max(0.25),
-                sea_level: hf.scale.sea_level_m,
-                inertia: cfg.inertia,
-                capacity: cfg.capacity,
-                min_slope: cfg.min_slope,
-                erode_speed: cfg.erode_speed,
-                deposit_speed: cfg.deposit_speed,
-                evaporate_speed: cfg.evaporate_speed,
-                gravity: cfg.gravity,
-                batch_offset: launched,
-                _pad0: 0,
-                _pad1: 0,
-            };
-            let u_buf = ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("dr-u"),
-                contents: as_bytes(&uniforms),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-            let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("dr-bg"),
-                layout: &ctx.dr_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: u_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: sa_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: sb_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: dh_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: dw_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 5, resource: dd_buf.as_entire_binding() },
-                ],
-            });
-            let mut enc = ctx
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("dr-wave"),
-                });
-            {
-                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("dr-sim"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&ctx.dr_p_sim);
-                pass.set_bind_group(0, &bg, &[]);
-                pass.dispatch_workgroups(count.div_ceil(256), 1, 1);
-            }
-            {
-                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("dr-resolve"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&ctx.dr_p_resolve);
-                pass.set_bind_group(0, &bg, &[]);
-                pass.dispatch_workgroups(gx_res, gy_res, 1);
-            }
-            ctx.queue.submit(Some(enc.finish()));
-            launched += count;
-        }
-
-        let (Some(out_a), Some(out_b)) = (readback_vec4(ctx, &sa_buf, n), readback_vec4(ctx, &sb_buf, n)) else {
-            return false;
-        };
-        unpack_state(hf, &out_a, &out_b);
-        true
+        try_erode_fused_gpu(hf, &[GpuErosionOp::Droplets(cfg)])
     }
 
-    /// Executes an arbitrary sequence of ShallowWater / Droplets / Thermal ops while keeping
-    /// terrain buffers strictly resident in GPU VRAM (single upload, shared scratch buffers, single readback).
+    pub fn try_erode_wind_gpu(hf: &mut HeightField, cfg: WindConfig) -> bool {
+        try_erode_fused_gpu(hf, &[GpuErosionOp::Wind(cfg)])
+    }
+
+    pub fn try_erode_glacial_gpu(hf: &mut HeightField, cfg: GlacialConfig) -> bool {
+        try_erode_fused_gpu(hf, &[GpuErosionOp::Glacial(cfg)])
+    }
+
+    pub fn try_erode_coastal_gpu(hf: &mut HeightField, cfg: CoastalConfig) -> bool {
+        try_erode_fused_gpu(hf, &[GpuErosionOp::Coastal(cfg)])
+    }
+
+    fn op_is_active(op: GpuErosionOp) -> bool {
+        match op {
+            GpuErosionOp::ShallowWater(c) => c.iterations > 0,
+            GpuErosionOp::Droplets(c) => c.droplets > 0,
+            GpuErosionOp::Thermal(c) => c.iterations > 0,
+            GpuErosionOp::Wind(c) => c.iterations > 0 && c.strength > 0.0,
+            GpuErosionOp::Glacial(c) => c.iterations > 0 && c.strength > 0.0,
+            GpuErosionOp::Coastal(c) => c.iterations > 0 && c.strength > 0.0,
+        }
+    }
+
+    /// Executes an arbitrary sequence of all 6 erosion physics ops while keeping terrain buffers
+    /// strictly resident in GPU VRAM (single upload, shared scratch buffers, single readback).
     pub fn try_erode_fused_gpu(hf: &mut HeightField, ops: &[GpuErosionOp]) -> bool {
-        if ops.is_empty() {
+        let Some(ctx) = get_ctx() else { return false };
+        if !ops.iter().copied().any(op_is_active) {
             return true;
         }
-        let Some(ctx) = get_ctx() else { return false };
         let n = hf.len();
         let vec4_bytes = (n * 16) as u64;
         let i32_bytes = (n * 4) as u64;
@@ -1385,7 +1697,31 @@ fn droplet_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
             .iter()
             .any(|o| matches!(o, GpuErosionOp::ShallowWater(_) | GpuErosionOp::Thermal(_)));
         let needs_sw = ops.iter().any(|o| matches!(o, GpuErosionOp::ShallowWater(_)));
-        let needs_dr = ops.iter().any(|o| matches!(o, GpuErosionOp::Droplets(_)));
+        let needs_atomic2 = ops.iter().any(|o| {
+            matches!(
+                o,
+                GpuErosionOp::Droplets(_)
+                    | GpuErosionOp::Wind(_)
+                    | GpuErosionOp::Glacial(_)
+                    | GpuErosionOp::Coastal(_)
+            )
+        });
+        let needs_atomic3 = ops
+            .iter()
+            .any(|o| matches!(o, GpuErosionOp::Droplets(_) | GpuErosionOp::Glacial(_)));
+        let needs_sc = ops
+            .iter()
+            .any(|o| matches!(o, GpuErosionOp::Wind(_) | GpuErosionOp::Glacial(_)));
+        let writes_glacial = ops.iter().any(|o| matches!(o, GpuErosionOp::Glacial(_)));
+
+        let sc_buf = needs_sc.then(|| {
+            let sc = pack_state_c(hf);
+            ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("fused-sc"),
+                contents: slice_as_bytes(&sc),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            })
+        });
 
         let mk_buf = |label: &str, size: u64| {
             ctx.device.create_buffer(&wgpu::BufferDescriptor {
@@ -1399,9 +1735,9 @@ fn droplet_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
         let fc_buf = needs_flux.then(|| mk_buf("fused-fc", vec4_bytes));
         let fd_buf = needs_flux.then(|| mk_buf("fused-fd", vec4_bytes));
         let vt_buf = needs_sw.then(|| mk_buf("fused-vt", vec4_bytes));
-        let dh_buf = needs_dr.then(|| mk_buf("fused-dh", i32_bytes));
-        let dw_buf = needs_dr.then(|| mk_buf("fused-dw", i32_bytes));
-        let dd_buf = needs_dr.then(|| mk_buf("fused-dd", i32_bytes));
+        let a0_buf = needs_atomic2.then(|| mk_buf("fused-a0", i32_bytes));
+        let a1_buf = needs_atomic2.then(|| mk_buf("fused-a1", i32_bytes));
+        let a2_buf = needs_atomic3.then(|| mk_buf("fused-a2", i32_bytes));
 
         let cell_m = hf.cell_size_m().max(0.25);
         let (elev_lo, elev_hi) = hf.elevation_range();
@@ -1417,7 +1753,6 @@ fn droplet_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let (Some(fc), Some(fd), Some(vt)) = (&fc_buf, &fd_buf, &vt_buf) else {
                         return false;
                     };
-                    // Zero reusable flux buffers before starting a shallow-water stage
                     let mut z_enc = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                         label: Some("fused-sw-zero"),
                     });
@@ -1501,9 +1836,17 @@ fn droplet_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
                     if cfg.droplets == 0 {
                         continue;
                     }
-                    let (Some(dh), Some(dw), Some(dd)) = (&dh_buf, &dw_buf, &dd_buf) else {
+                    let (Some(dh), Some(dw), Some(dd)) = (&a0_buf, &a1_buf, &a2_buf) else {
                         return false;
                     };
+                    let mut z_enc = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("fused-dr-zero"),
+                    });
+                    z_enc.clear_buffer(dh, 0, None);
+                    z_enc.clear_buffer(dw, 0, None);
+                    z_enc.clear_buffer(dd, 0, None);
+                    ctx.queue.submit(Some(z_enc.finish()));
+
                     let wave_size = 65_536u32;
                     let mut launched = 0u32;
                     while launched < cfg.droplets {
@@ -1627,6 +1970,216 @@ fn droplet_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
                         done += chunk;
                     }
                 }
+                GpuErosionOp::Wind(cfg) => {
+                    if cfg.iterations == 0 || cfg.strength <= 0.0 {
+                        continue;
+                    }
+                    let (Some(sc), Some(d_out), Some(d_in)) = (&sc_buf, &a0_buf, &a1_buf) else {
+                        return false;
+                    };
+                    let mut z_enc = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("fused-wi-zero"),
+                    });
+                    z_enc.clear_buffer(d_out, 0, None);
+                    z_enc.clear_buffer(d_in, 0, None);
+                    ctx.queue.submit(Some(z_enc.finish()));
+
+                    let rad = cfg.azimuth_deg.to_radians();
+                    let wx = rad.cos();
+                    let wy = rad.sin();
+                    let str_c = cfg.strength.clamp(0.02, 1.0);
+                    let uniforms = WindUniforms {
+                        width: hf.width as u32,
+                        height: hf.height as u32,
+                        tileable: u32::from(hf.scale.tileable),
+                        _pad0: 0,
+                        wx,
+                        wy,
+                        step_cells: cfg.carry_cells.clamp(0.8, 3.5),
+                        max_lift: (cell_m * 0.08 * str_c).max(0.05),
+                        cell_m,
+                        sea_level: hf.scale.sea_level_m,
+                        upwind_dx: -(wx * 3.0).round() as i32,
+                        upwind_dy: -(wy * 3.0).round() as i32,
+                    };
+                    let u_buf = ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("fused-wi-u"),
+                        contents: as_bytes(&uniforms),
+                        usage: wgpu::BufferUsages::UNIFORM,
+                    });
+                    let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("fused-wi-bg"),
+                        layout: &ctx.wi_bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: u_buf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 1, resource: sa_buf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 2, resource: sb_buf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 3, resource: sc.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 4, resource: d_out.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 5, resource: d_in.as_entire_binding() },
+                        ],
+                    });
+                    let batch = 64u32;
+                    let mut done = 0u32;
+                    while done < cfg.iterations {
+                        let chunk = (cfg.iterations - done).min(batch);
+                        let mut enc = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("fused-wi-batch"),
+                        });
+                        for _ in 0..chunk {
+                            for pipe in [&ctx.wi_p_compute, &ctx.wi_p_apply] {
+                                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                    label: None,
+                                    timestamp_writes: None,
+                                });
+                                pass.set_pipeline(pipe);
+                                pass.set_bind_group(0, &bg, &[]);
+                                pass.dispatch_workgroups(gx, gy, 1);
+                            }
+                        }
+                        ctx.queue.submit(Some(enc.finish()));
+                        done += chunk;
+                    }
+                }
+                GpuErosionOp::Glacial(cfg) => {
+                    if cfg.iterations == 0 || cfg.strength <= 0.0 {
+                        continue;
+                    }
+                    let (Some(sc), Some(d_ice), Some(d_deb), Some(d_cut)) =
+                        (&sc_buf, &a0_buf, &a1_buf, &a2_buf)
+                    else {
+                        return false;
+                    };
+                    let uniforms = GlacialUniforms {
+                        width: hf.width as u32,
+                        height: hf.height as u32,
+                        tileable: u32::from(hf.scale.tileable),
+                        _pad0: 0,
+                        cell_m,
+                        snowline_m: cfg.snowline_m,
+                        strength: cfg.strength,
+                        _pad1: 0.0,
+                    };
+                    let u_buf = ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("fused-gl-u"),
+                        contents: as_bytes(&uniforms),
+                        usage: wgpu::BufferUsages::UNIFORM,
+                    });
+                    let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("fused-gl-bg"),
+                        layout: &ctx.gl_bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: u_buf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 1, resource: sa_buf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 2, resource: sb_buf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 3, resource: sc.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 4, resource: d_ice.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 5, resource: d_deb.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 6, resource: d_cut.as_entire_binding() },
+                        ],
+                    });
+                    let batch = 64u32;
+                    let mut done = 0u32;
+                    while done < cfg.iterations {
+                        let chunk = (cfg.iterations - done).min(batch);
+                        let mut enc = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("fused-gl-batch"),
+                        });
+                        if done == 0 {
+                            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                label: Some("fused-gl-init"),
+                                timestamp_writes: None,
+                            });
+                            pass.set_pipeline(&ctx.gl_p_init);
+                            pass.set_bind_group(0, &bg, &[]);
+                            pass.dispatch_workgroups(gx, gy, 1);
+                        }
+                        for _ in 0..chunk {
+                            for pipe in [&ctx.gl_p_accum, &ctx.gl_p_flow, &ctx.gl_p_resolve] {
+                                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                    label: None,
+                                    timestamp_writes: None,
+                                });
+                                pass.set_pipeline(pipe);
+                                pass.set_bind_group(0, &bg, &[]);
+                                pass.dispatch_workgroups(gx, gy, 1);
+                            }
+                        }
+                        if done + chunk >= cfg.iterations {
+                            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                label: Some("fused-gl-settle"),
+                                timestamp_writes: None,
+                            });
+                            pass.set_pipeline(&ctx.gl_p_settle);
+                            pass.set_bind_group(0, &bg, &[]);
+                            pass.dispatch_workgroups(gx, gy, 1);
+                        }
+                        ctx.queue.submit(Some(enc.finish()));
+                        done += chunk;
+                    }
+                }
+                GpuErosionOp::Coastal(cfg) => {
+                    if cfg.iterations == 0 || cfg.strength <= 0.0 {
+                        continue;
+                    }
+                    let (Some(d_cut), Some(d_dep)) = (&a0_buf, &a1_buf) else {
+                        return false;
+                    };
+                    let mut z_enc = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("fused-co-zero"),
+                    });
+                    z_enc.clear_buffer(d_cut, 0, None);
+                    z_enc.clear_buffer(d_dep, 0, None);
+                    ctx.queue.submit(Some(z_enc.finish()));
+
+                    let uniforms = CoastalUniforms {
+                        width: hf.width as u32,
+                        height: hf.height as u32,
+                        _pad0: 0,
+                        _pad1: 0,
+                        sea_level: hf.scale.sea_level_m,
+                        wave_band_m: cfg.wave_band_m.max(2.0),
+                        strength: cfg.strength.clamp(0.05, 1.0),
+                        _pad2: 0.0,
+                    };
+                    let u_buf = ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("fused-co-u"),
+                        contents: as_bytes(&uniforms),
+                        usage: wgpu::BufferUsages::UNIFORM,
+                    });
+                    let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("fused-co-bg"),
+                        layout: &ctx.co_bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: u_buf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 1, resource: sa_buf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 2, resource: sb_buf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 3, resource: d_cut.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 4, resource: d_dep.as_entire_binding() },
+                        ],
+                    });
+                    let batch = 64u32;
+                    let mut done = 0u32;
+                    while done < cfg.iterations {
+                        let chunk = (cfg.iterations - done).min(batch);
+                        let mut enc = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("fused-co-batch"),
+                        });
+                        for _ in 0..chunk {
+                            for pipe in [&ctx.co_p_erode, &ctx.co_p_apply] {
+                                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                    label: None,
+                                    timestamp_writes: None,
+                                });
+                                pass.set_pipeline(pipe);
+                                pass.set_bind_group(0, &bg, &[]);
+                                pass.dispatch_workgroups(gx, gy, 1);
+                            }
+                        }
+                        ctx.queue.submit(Some(enc.finish()));
+                        done += chunk;
+                    }
+                }
             }
         }
 
@@ -1634,6 +2187,12 @@ fn droplet_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
             return false;
         };
         unpack_state(hf, &out_a, &out_b);
+        if writes_glacial && let Some(sc) = &sc_buf {
+            let Some(out_c) = readback_vec4(ctx, sc, n) else {
+                return false;
+            };
+            unpack_glacial(hf, &out_c);
+        }
         true
     }
 }
@@ -1693,6 +2252,39 @@ pub fn erode_droplets(hf: &mut HeightField, cfg: DropletConfig, pref: ComputeBac
     false
 }
 
+/// Executes directional Aeolian (wind) erosion using GPU when available & permitted, falling back to CPU.
+pub fn erode_wind(hf: &mut HeightField, cfg: WindConfig, pref: ComputeBackend) -> bool {
+    #[cfg(feature = "gpu")]
+    if pref != ComputeBackend::Cpu && wgpu_impl::try_erode_wind_gpu(hf, cfg) {
+        return true;
+    }
+    let _ = pref;
+    erode_wind_cpu(hf, cfg);
+    false
+}
+
+/// Executes Glacial U-valley abrasion & moraine deposition using GPU when available & permitted, falling back to CPU.
+pub fn erode_glacial(hf: &mut HeightField, cfg: GlacialConfig, pref: ComputeBackend) -> bool {
+    #[cfg(feature = "gpu")]
+    if pref != ComputeBackend::Cpu && wgpu_impl::try_erode_glacial_gpu(hf, cfg) {
+        return true;
+    }
+    let _ = pref;
+    erode_glacial_cpu(hf, cfg.snowline_m, cfg.strength, cfg.iterations);
+    false
+}
+
+/// Executes Coastal wave cliff undercutting & beach deposition using GPU when available & permitted, falling back to CPU.
+pub fn erode_coastal(hf: &mut HeightField, cfg: CoastalConfig, pref: ComputeBackend) -> bool {
+    #[cfg(feature = "gpu")]
+    if pref != ComputeBackend::Cpu && wgpu_impl::try_erode_coastal_gpu(hf, cfg) {
+        return true;
+    }
+    let _ = pref;
+    erode_coastal_cpu(hf, cfg.wave_band_m, cfg.strength, cfg.iterations);
+    false
+}
+
 /// Executes a fused chain of consecutive GPU erosion ops in a single VRAM-resident session
 /// (eliminating redundant host-device uploads/readbacks between stages), with CPU fallback.
 pub fn erode_fused_sequence(
@@ -1710,6 +2302,9 @@ pub fn erode_fused_sequence(
             GpuErosionOp::ShallowWater(c) => erode_shallow_water_cpu(hf, c),
             GpuErosionOp::Droplets(c) => erode_droplets_cpu(hf, c),
             GpuErosionOp::Thermal(c) => erode_thermal_cpu(hf, c),
+            GpuErosionOp::Wind(c) => erode_wind_cpu(hf, c),
+            GpuErosionOp::Glacial(c) => erode_glacial_cpu(hf, c.snowline_m, c.strength, c.iterations),
+            GpuErosionOp::Coastal(c) => erode_coastal_cpu(hf, c.wave_band_m, c.strength, c.iterations),
         }
     }
     false
@@ -1761,6 +2356,144 @@ mod tests {
     }
 
     #[test]
+    fn gpu_and_cpu_wind_parity_determinism_and_mass_conservation() {
+        let scale = WorldScale {
+            world_size_m: 1024.0,
+            max_elevation_m: 1200.0,
+            sea_level_m: -100.0,
+            tileable: true,
+        };
+        let mut base = HeightField::new(64, 64, scale);
+        apply_ridged(&mut base, FractalParams::default(), 2.2, 950.0, BlendMode::Replace);
+        let vol0 = base.total_solid_volume_m3();
+
+        let cfg = WindConfig {
+            iterations: 24,
+            azimuth_deg: 305.0,
+            strength: 0.55,
+            carry_cells: 1.7,
+        };
+        let mut hf_cpu = base.clone();
+        let mut hf_gpu1 = base.clone();
+        let mut hf_gpu2 = base;
+
+        erode_wind(&mut hf_cpu, cfg, ComputeBackend::Cpu);
+        let used1 = erode_wind(&mut hf_gpu1, cfg, ComputeBackend::Auto);
+        let used2 = erode_wind(&mut hf_gpu2, cfg, ComputeBackend::Auto);
+        assert_eq!(used1, used2);
+        assert_eq!(hf_gpu1.count_non_finite(), 0);
+
+        let vol_gpu = hf_gpu1.total_solid_volume_m3();
+        let rel = (vol_gpu - vol0).abs() / vol0.abs().max(1.0);
+        assert!(rel < 1e-5, "GPU wind mass drift too large: {rel}");
+        assert!(hf_gpu1.deposition.iter().copied().sum::<f32>() > 1.0);
+
+        // Determinism check: identical runs produce bit-identical results
+        assert_eq!(hf_gpu1.combined_heights(), hf_gpu2.combined_heights());
+
+        if used1 {
+            let max_diff = hf_cpu
+                .combined_heights()
+                .iter()
+                .zip(hf_gpu1.combined_heights().iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_diff < 5e-2, "GPU vs CPU wind max diff too large: {max_diff}");
+        }
+    }
+
+    #[test]
+    fn gpu_and_cpu_glacial_parity_and_determinism() {
+        let scale = WorldScale {
+            world_size_m: 2048.0,
+            max_elevation_m: 2400.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let mut base = HeightField::new(64, 64, scale);
+        apply_ridged(&mut base, FractalParams::default(), 2.1, 2200.0, BlendMode::Replace);
+
+        let cfg = GlacialConfig {
+            snowline_m: 1200.0,
+            strength: 0.8,
+            iterations: 22,
+        };
+        let mut hf_cpu = base.clone();
+        let mut hf_gpu1 = base.clone();
+        let mut hf_gpu2 = base;
+
+        erode_glacial(&mut hf_cpu, cfg, ComputeBackend::Cpu);
+        let used1 = erode_glacial(&mut hf_gpu1, cfg, ComputeBackend::Auto);
+        let used2 = erode_glacial(&mut hf_gpu2, cfg, ComputeBackend::Auto);
+        assert_eq!(used1, used2);
+        assert_eq!(hf_gpu1.count_non_finite(), 0);
+        assert!(hf_gpu1.glacial.iter().copied().sum::<f32>() > 1.0);
+        assert_eq!(hf_gpu1.combined_heights(), hf_gpu2.combined_heights());
+        assert_eq!(hf_gpu1.glacial, hf_gpu2.glacial);
+
+        if used1 {
+            let mean_abs_diff = hf_cpu
+                .combined_heights()
+                .iter()
+                .zip(hf_gpu1.combined_heights().iter())
+                .map(|(a, b)| (a - b).abs())
+                .sum::<f32>()
+                / hf_cpu.len() as f32;
+            assert!(
+                mean_abs_diff < 0.25,
+                "GPU vs CPU glacial mean diff too large: {mean_abs_diff}"
+            );
+            let cpu_gl_sum: f32 = hf_cpu.glacial.iter().copied().sum();
+            let gpu_gl_sum: f32 = hf_gpu1.glacial.iter().copied().sum();
+            let rel_gl = (cpu_gl_sum - gpu_gl_sum).abs() / cpu_gl_sum.max(1.0);
+            assert!(
+                rel_gl < 0.15,
+                "GPU vs CPU total glacial wear diverged: cpu={cpu_gl_sum} gpu={gpu_gl_sum}"
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_and_cpu_coastal_parity_and_determinism() {
+        let scale = WorldScale {
+            world_size_m: 2048.0,
+            max_elevation_m: 1200.0,
+            sea_level_m: 380.0,
+            tileable: false,
+        };
+        let mut base = HeightField::new(64, 64, scale);
+        apply_ridged(&mut base, FractalParams::default(), 2.0, 1000.0, BlendMode::Replace);
+
+        let cfg = CoastalConfig {
+            wave_band_m: 45.0,
+            strength: 0.72,
+            iterations: 18,
+        };
+        let mut hf_cpu = base.clone();
+        let mut hf_gpu1 = base.clone();
+        let mut hf_gpu2 = base;
+
+        erode_coastal(&mut hf_cpu, cfg, ComputeBackend::Cpu);
+        let used1 = erode_coastal(&mut hf_gpu1, cfg, ComputeBackend::Auto);
+        let used2 = erode_coastal(&mut hf_gpu2, cfg, ComputeBackend::Auto);
+        assert_eq!(used1, used2);
+        assert_eq!(hf_gpu1.count_non_finite(), 0);
+        assert!(hf_gpu1.wear.iter().copied().sum::<f32>() > 1.0);
+        assert!(hf_gpu1.deposition.iter().copied().sum::<f32>() > 0.5);
+        assert_eq!(hf_gpu1.combined_heights(), hf_gpu2.combined_heights());
+
+        if used1 {
+            let max_diff = hf_cpu
+                .combined_heights()
+                .iter()
+                .zip(hf_gpu1.combined_heights().iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_diff < 5e-2, "GPU vs CPU coastal max diff too large: {max_diff}");
+        }
+    }
+
+    #[test]
     fn gpu_shallow_water_and_droplets_run_cleanly() {
         let mut hf = HeightField::new(128, 128, WorldScale::default());
         apply_ridged(&mut hf, FractalParams::default(), 2.2, 1800.0, BlendMode::Replace);
@@ -1796,26 +2529,53 @@ mod tests {
     }
 
     #[test]
-    fn fused_gpu_session_matches_staged_and_preserves_finiteness() {
-        let mut hf = HeightField::new(96, 96, WorldScale::default());
-        apply_ridged(&mut hf, FractalParams::default(), 2.2, 1800.0, BlendMode::Replace);
+    fn fused_gpu_session_runs_all_six_physics_ops_without_roundtrips() {
+        let mut hf = HeightField::new(
+            96,
+            96,
+            WorldScale {
+                world_size_m: 2048.0,
+                max_elevation_m: 2200.0,
+                sea_level_m: 350.0,
+                tileable: false,
+            },
+        );
+        apply_ridged(&mut hf, FractalParams::default(), 2.2, 2000.0, BlendMode::Replace);
         let ops = [
+            GpuErosionOp::Glacial(GlacialConfig {
+                snowline_m: 1200.0,
+                strength: 0.75,
+                iterations: 16,
+            }),
             GpuErosionOp::ShallowWater(ShallowWaterConfig {
-                iterations: 40,
+                iterations: 35,
                 ..ShallowWaterConfig::default()
             }),
             GpuErosionOp::Droplets(DropletConfig {
-                droplets: 32_768,
+                droplets: 24_576,
                 ..DropletConfig::default()
             }),
+            GpuErosionOp::Coastal(CoastalConfig {
+                wave_band_m: 40.0,
+                strength: 0.65,
+                iterations: 12,
+            }),
+            GpuErosionOp::Wind(WindConfig {
+                iterations: 16,
+                azimuth_deg: 310.0,
+                strength: 0.45,
+                carry_cells: 1.6,
+            }),
             GpuErosionOp::Thermal(ThermalConfig {
-                iterations: 25,
+                iterations: 20,
                 ..ThermalConfig::default()
             }),
         ];
         let used = erode_fused_sequence(&mut hf, &ops, ComputeBackend::Auto);
         assert_eq!(hf.count_non_finite(), 0);
         assert!(hf.wear.iter().copied().sum::<f32>() > 5.0);
+        assert!(hf.glacial.iter().copied().sum::<f32>() > 0.5);
+        assert!(hf.deposition.iter().copied().sum::<f32>() > 1.0);
         #[cfg(feature = "gpu")]
         if active_device_info(ComputeBackend::Auto).is_gpu {
             assert!(used);

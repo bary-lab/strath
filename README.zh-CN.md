@@ -2,7 +2,7 @@
 
 [English](./README.md) | [简体中文](./README.zh-CN.md)
 
-**`strath`**（*苏格兰盖尔语 / 地质学术语：被河流与冰川深切基岩形成的宽阔岩阶河谷*）是一款**仅 2.01 MiB 单文件、全平台原生、零运行时依赖的纯 Rust GPU 物理侵蚀地形引擎**，正面替代数 GB 体积的 SideFX Houdini HeightFields、仅限 Windows 且收费的 QuadSpinner Gaea 2、World Machine 与 World Creator。
+**`strath`**（*苏格兰盖尔语 / 地质学术语：被河流与冰川深切基岩形成的宽阔岩阶河谷*）是一款**仅 2.06 MiB 单文件、全平台原生、零运行时依赖的纯 Rust GPU 物理侵蚀地形引擎**，正面替代数 GB 体积的 SideFX Houdini HeightFields、仅限 Windows 且收费的 QuadSpinner Gaea 2、World Machine 与 World Creator。
 
 ---
 
@@ -26,14 +26,14 @@
 
 ## 核心优势与竞品对比
 
-| 维度 | SideFX Houdini HeightFields | QuadSpinner Gaea 2 | World Machine | **`strath` (`v3.0.0`)** |
+| 维度 | SideFX Houdini HeightFields | QuadSpinner Gaea 2 | World Machine | **`strath` (`v3.1.0`)** |
 | :--- | :--- | :--- | :--- | :--- |
-| **安装体量** | 3–5 GB+ | ~10 GB | 数百 MB | **`572.7 KB` (`lite` 纯 CPU) / `2.01 MiB` (`full` GPU)** |
+| **安装体量** | 3–5 GB+ | ~10 GB | 数百 MB | **`605.2 KB` (`lite` 纯 CPU) / `2.06 MiB` (`full` GPU)** |
 | **跨平台支持** | Win / macOS / Linux | **仅限 Windows** | Win 主力 | **全平台单文件：macOS Metal · Linux Vulkan · Win DX12/Vulkan** |
 | **授权定价** | 订阅制（\$269–\$4,495/年） | 免费限 1K / \$99–\$299 | 免费限 1K / \$119–\$1,999 | **MIT / Apache-2.0 开源免费，无分辨率锁、无核数锁** |
-| **物理侵蚀核心** | OpenCL（搭建复杂） | 闭源 GPU | CPU 为主 | **`wgpu 31` 显存融合零往返 `GpuSession`（8 邻域浅水方程 + 原子百万雨滴 + 质量守恒热力）+ 风成/冰川/海岸侵蚀 + 多核 CPU 精确回退** |
-| **开放世界分块与 PBR** | 重型 DCC 管线 | PNG16 / RAW / EXR / Mesh | 分块需高阶付费版 | **UE5 World Partition 无缝分块（`strath tile`，`0.000m` 共享边 + UE5 Z-Scale）+ 一键直出 14 项工业资产（PNG16 / `.r16` / Float32 `.exr` / 法线 / PBR Albedo / ORM / 四通道侵蚀遮罩 / 8 通道 Splatmap / 植被 CSV / 河道 GeoJSON / 水密 RTIN `.glb`/`.obj`/`.usda`）** |
-| **AI 原生闭环** | 依赖外部桥接开启数 GB 软件 | 无 | 无 | **`< 250` tokens 管道式 DSL（24 算子）+ Slim 5 stdio MCP Server + `eval --autofix` 审计修复** |
+| **物理侵蚀核心** | OpenCL（搭建复杂） | 闭源 GPU | CPU 为主 | **100% GPU 全算子覆盖 `wgpu 31` 显存融合零往返 `GpuSession`（6 大物理核心全部上 GPU：8 邻域浅水方程 + 原子百万雨滴 + 热力崩塌 + 风成盐跃 + 冰川 U 形谷 + 海岸波浪）+ 多核 CPU 精确回退** |
+| **真实 GIS DEM 与关卡工具** | 重型 DCC 管线 | PNG16 / RAW / EXR / Mesh | 分块需高阶付费版 | **真实卫星 DEM 导入（`import_dem`：16-bit PNG / `.r16` / ESRI ASCII `.asc` 含 `NODATA` 修复与双线性重采样）+ Hermite 样条道路整平（`flatten_spline`）+ 基地台地整平（`stamp_plateau`）+ UE5 无缝分块（`strath tile`）+ 14 项资产直出** |
+| **AI 原生闭环** | 依赖外部桥接开启数 GB 软件 | 无 | 无 | **`< 250` tokens 管道式 DSL（27 算子）+ RFC 8259 JSON Slim 5 stdio MCP Server + `eval --autofix` 审计修复** |
 
 完整竞品调研报告见 [`COMPETITOR_ANALYSIS.md`](./COMPETITOR_ANALYSIS.md)。
 
@@ -44,12 +44,12 @@
 1. **双层地质构造引擎 (`src/field.rs` / `src/tectonics.rs` / `src/noise.rs`)**
    - 真实物理米制双层模型（坚硬 `bedrock` + 松散 `sediment` + 空间分层岩性抗侵蚀 `hardness` + 真实三维河流水深 `river_depth`）。
    - 解析导数梯度噪声、Musgrave 锐利 Ridged Multifractal、Swiss Turbulence、多级域扭曲、弧形 Voronoi 板块隆起、倾斜褶皱沉积岩层（Strata/Terrace）、不对称锯齿黑玄武岩破火山口、马蹄湾蜿蜒峡谷与翡翠河床、冰川 U 形谷、环礁群岛与格伦科高地冰碛湖。
-2. **显存融合多物理场 GPU/CPU 侵蚀引擎 (`src/gpu.rs` / `src/erosion.rs`)**
-   - **显存驻留零往返融合 `GpuSession`**：连续的浅水、雨滴与热力阶段在单次显存会话中完成（零中间 CPU↔GPU 回读，1K/2K/4K 端到端再提速 6.0%–8.2%）。
-   - **8 邻域各向同性浅水方程 Pipe-Model**：4 正交 + 4 对角虚拟管道消除十字轴向伪影，严格流量守恒、半拉格朗日输沙、深潭防锅穴衰减，64 步单 CommandEncoder 批提交。
-   - **GPU 定点原子 (`atomic<i32>`) 粒子雨滴侵蚀**：65,536 颗雨滴并发波次，旋转对称刷核无毛刺。
-   - **严格质量守恒 8 邻域热力崩塌 + 方向性风成侵蚀 (`erode_wind`)** + **冰川 U 形谷磨损** + **海岸波浪侵蚀**。
-3. **水文网络、生态群落、UE5 无缝分块与 PBR 资产直出 (`src/hydrology.rs` / `src/biome.rs` / `src/tiling.rs` / `src/io/`)**
+2. **100% GPU 融合多物理场侵蚀引擎 (`src/gpu.rs` 6 套 WGSL + `src/erosion.rs`)**
+   - **显存驻留零往返融合 `GpuSession`**：全部 6 大侵蚀核心（浅水方程、原子粒子雨滴、热力崩塌、方向性风成侵蚀、冰川 U 形谷磨损、海岸波浪崖蚀）均已原生移植至 WGSL Compute Shader 并接入单次显存融合会话，彻底消除 2K/4K 场景中连续侵蚀算子之间的 GPU↔CPU 回读瓶颈。
+   - **8 邻域各向同性浅水方程 Pipe-Model** + **定点原子 (`atomic<i32>`) 百万雨滴** + **严格质量守恒 8 邻域热力/风蚀** + **冰川冰碛与海岸浅滩沉积**。
+3. **真实 GIS DEM 导入、开放世界关卡整平、水文与 UE5 无缝分块 (`src/io/dem.rs` / `src/level.rs` / `src/hydrology.rs` / `src/tiling.rs`)**
+   - **真实世界卫星 DEM 导入 (`import_dem`)**：纯 Rust 零新依赖解析 16-bit 灰度 PNG、RAW `.r16` 与 ESRI ASCII Grid `.asc`（自动修复 `NODATA_value` 孔洞并双线性重采样至目标分辨率与物理高程量程），真实地形可直接进入 GPU 侵蚀与 UE5 导出管线。
+   - **开放世界关卡设计工具 (`flatten_spline` & `stamp_plateau`)**：Catmull-Rom / 五次 $C^2$ Hermite 平滑样条道路整平（支持最大纵坡约束与真实挖方岩壁/填方路基边坡）与平顶营地/据点/Boss 竞技场台地整平。
    - Barnes (2014) Priority-Flood 连通盆地平镜面湖泊（杜绝空心甜甜圈湖）+ 混合 MFD/D8 汇流 + 真实水力几何河道水深 + 陡崖瀑布检测与河道矢量中心线。
    - 8 通道严格归一化 Biome Splatmap + $O(N)$ Bridson 泊松盘植被/岩石点云散布。
    - **UE5 World Partition 无缝分块 (`strath tile`)**：严格 1 像素共享边界行/列 + 统一全局 16-bit 量化量程 + 官方 `ue5_landscape_z_scale` 清单 + 逐块水密 RTIN `.glb`。
@@ -72,11 +72,11 @@
 | **4096 × 4096** | **21.53 s** *(1.56 亿单元/秒)* | — | 32.79 s → **30.83 s** *(-6.0%)* | **24.7 ms** *(30.6 万面)* | **3.05 GiB** |
 
 ### 两档极致体量编译（`--profile release-lite`）
-- **`lite` 档**（纯 CPU 多核，零 GPU 依赖）：**`572.7 KB`**（`586,448 bytes`，远低于 `<= 1.2 MB` 门槛）
+- **`lite` 档**（纯 CPU 多核，零 GPU 依赖）：**`605.2 KB`**（`619,744 bytes`，远低于 `<= 700 KB` 门槛）
   ```bash
   cargo build --profile release-lite --no-default-features
   ```
-- **`full` 正式版**（`wgpu 31` Metal/Vulkan/DX12 Compute + CPU 自动回退）：**`2.01 MiB`**（`2,105,536 bytes`，远低于 `<= 4.0 MB` 门槛）
+- **`full` 正式版**（`wgpu 31` Metal/Vulkan/DX12 Compute + CPU 自动回退）：**`2.06 MiB`**（`2,155,312 bytes`，远低于 `<= 2.3 MiB` 门槛）
   ```bash
   cargo build --profile release-lite
   ```
@@ -106,7 +106,7 @@ strath mcp
 ```
 
 ### Slim 5 MCP 工具清单
-1. `strath_list` — 查询全部 24 个 DSL 地质算子、4 大预设与当前 GPU/CPU 设备
+1. `strath_list` — 查询全部 27 个 DSL 地质算子、4 大预设与当前 GPU/CPU 设备
 2. `strath_generate` — 从预设或 `< 1,000` tokens 管道式 DSL 执行融合 GPU/CPU 物理地形模拟
 3. `strath_eval` — 审计坡度、尖刺、NaN、无缝边界、开放世界可通行性与水体连通性（支持 `autofix`）
 4. `strath_render` — 渲染高清 3D 航拍透视图（支持 `aa=2` 4× RGSS SSAA 与真水面倒影）、卫星正射图与四联诊断图
@@ -114,10 +114,10 @@ strath mcp
 
 ---
 
-## 30 版本演进与双模式零警告验证
+## 31 版本演进与双模式零警告验证
 
-- 双模式全量零警告校验：`RUSTFLAGS="-D warnings" cargo test`（`full` GPU 与 `lite` `--no-default-features` 纯 CPU 双模式共 **39/39** 项单元与集成测试全绿）及双模式 `cargo clippy --all-targets -- -D warnings`。
-- 完整 30 个本地版本迭代日志（`v0.1.0` → `v3.0.0`）与 6 轮肉眼审片精修过程见 [`ITERATION_LOG.md`](./ITERATION_LOG.md)。
+- 双模式全量零警告校验：`RUSTFLAGS="-D warnings" cargo test`（`full` GPU 与 `lite` `--no-default-features` 纯 CPU 双模式共 **52/52** 项单元与集成测试全绿，含热力/风成/冰川/海岸 CPU↔GPU 数值一致性与 6 算子融合会话验证）及双模式 `cargo clippy --all-targets -- -D warnings`。
+- 完整 31 个版本迭代日志（`v0.1.0` → `v3.1.0`）与 6 轮肉眼审片精修过程见 [`ITERATION_LOG.md`](./ITERATION_LOG.md)。
 
 ## 开源协议
 

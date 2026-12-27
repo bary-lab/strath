@@ -226,3 +226,24 @@
   - `full` (GPU) 与 `lite` (CPU) 双模式 `cargo clippy --all-targets -- -D warnings`：零警告。
   - 双档 `release-lite` 单文件体量最终核验：`lite` **572.7 KB** (`<= 1.2 MB`)、`full (wgpu Metal)` **2.01 MiB** (`<= 4.0 MB`)。
   - 严守红线：30 个本地提交与标签（`v0.1.0` → `v3.0.0`）全部保留在本地，无任何远程仓库配置。
+
+## `v3.1.0` — 100% GPU 融合侵蚀齐平、真实 GIS DEM 导入、开放世界关卡整平与架构加固
+- **GitHub Actions CI & Rust 1.101 Clippy 修复**：
+  - 移除 [`Cargo.toml`](./Cargo.toml) 中与 `repository` 重复的 `homepage` 字段（消除 `cargo::redundant_homepage` 警告）。
+  - 修复 [`src/io/raster.rs`](./src/io/raster.rs)、[`src/io/png.rs`](./src/io/png.rs) 与 [`src/erosion.rs`](./src/erosion.rs) 中潜在 `clippy::needless_range_loop` 警告并全仓审计清零。
+- **100% GPU 侵蚀齐平与 6 算子零往返融合 `GpuSession` ([`src/gpu.rs`](./src/gpu.rs), [`src/erosion.rs`](./src/erosion.rs), [`src/dsl.rs`](./src/dsl.rs))**：
+  - 新增 3 套全确定性 WGSL Compute Shaders：`WIND_WGSL`（定点数精确整数质量守恒风成盐跃）、`GLACIAL_WGSL`（3 阶段无竞争冰川积消/蠕变/冰碛磨损）与 `COASTAL_WGSL`（无竞争海蚀崖波浪冲蚀与浅滩沉积）。
+  - 统一接入 `GpuErosionOp`、`try_erode_fused_gpu` 与 DSL 融合执行器——`alpine`、`canyon`、`volcanic`、`highland` 全部侵蚀算子实现 100% VRAM 常驻执行，彻底消除 2K/4K 连续侵蚀的 GPU↔CPU 往返停顿；单算子 GPU 入口统一复用到融合管线以精简代码体积。
+  - 新增 `Wind`、`Glacial`、`Coastal` 及 6 算子全融合 CPU↔GPU 数值一致性、质量守恒与比特确定性测试（在无 GPU 的 Linux CI 上优雅跳过 GPU-only 断言，本机 Metal 全量实测通过）。
+- **真实世界 GIS DEM 导入 ([`src/io/png.rs`](./src/io/png.rs), [`src/io/dem.rs`](./src/io/dem.rs))**：
+  - 零新依赖新增纯 Rust 全 5 种滤波 PNG 解码器（原生无损 16-bit 灰度 + 8-bit / RGB / RGBA 回退）。
+  - 新增 `import_dem` DSL 算子与库 API：支持 16-bit 灰度 `.png`、RAW `.r16`（自动方阵推导或显式尺寸/字节序）与 ESRI ASCII Grid `.asc`（保留真实米制海拔并迭代修复 `NODATA_value` 孔洞），自动双线性重采样至目标分辨率并支持高程缩放与混合模式。
+- **开放世界关卡设计整平工具 ([`src/level.rs`](./src/level.rs))**：
+  - 新增 `flatten_spline`（Catmull-Rom 样条 + 五次 $C^2$ Hermite 平滑道路/河道走廊整平，支持自动贴地平滑、最大纵坡 `max_grade` 迭代约束及物理挖方/填方边坡）。
+  - 新增 `stamp_plateau`（平顶营地/据点/Boss 竞技场台地整平，支持自动局部均值高程、有机边界扰动与挖方/填方边坡过渡）。
+- **架构加固：独立 RFC 8259 JSON 模块 ([`src/json.rs`](./src/json.rs), [`src/mcp.rs`](./src/mcp.rs))**：
+  - 将 `src/mcp.rs` 内嵌的临时 JSON 解析/序列化器抽离至独立 [`src/json.rs`](./src/json.rs)，完整支持 RFC 8259 转义、UTF-16 代理对解码、严格数字语法、确定性排序键序列化、尾随垃圾拒绝与 128 层深度防爆栈加固。
+- **全栈双模式验证与体积核验**：
+  - `RUSTFLAGS="-D warnings" cargo clippy --all-targets -- -D warnings`（`full` & `lite` 双模式）：**0 警告**。
+  - `RUSTFLAGS="-D warnings" cargo test`（`full` GPU & `lite` `--no-default-features` 双模式）：**52/52**（45 单元测试 + 7 集成测试）全绿。
+  - 双档 `release-lite` 体积：`lite` = **605.2 KB (`619,744 B`, `<= 700 KB`)**、`full` = **2.06 MiB (`2,155,312 B`, `<= 2.3 MiB`)**。

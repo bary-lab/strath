@@ -236,3 +236,56 @@ fn cli_binary_subcommands_and_stdio_mcp_pipe_work() {
     assert!(lines[1].contains("strath_export"));
     assert!(lines[2].contains("\"isError\":false"));
 }
+
+#[test]
+fn real_world_dem_import_level_design_and_6op_fused_gpu_pipeline() {
+    let dir = std::env::temp_dir().join("strath_integration_v31_dem");
+    std::fs::create_dir_all(&dir).unwrap();
+    let asc_path = dir.join("ridge_tile.asc");
+    let mut asc = String::from(
+        "ncols 8\nnrows 8\nxllcorner 0\nyllcorner 0\ncellsize 250\nNODATA_value -9999\n",
+    );
+    for y in 0..8 {
+        for x in 0..8 {
+            if x == 3 && y == 3 {
+                asc.push_str("-9999 ");
+            } else {
+                let elev = 200.0 + ((x as f32 - 3.5).abs() + (y as f32 - 3.5).abs()) * 240.0;
+                asc.push_str(&format!("{elev:.1} "));
+            }
+        }
+        asc.push('\n');
+    }
+    std::fs::write(&asc_path, &asc).unwrap();
+
+    let dsl = format!(
+        "world res=64 size=2048 max_h=2000 sea=350 seed=11 \
+        | import_dem path=\"{}\" \
+        | erode_glacial snowline=1100 strength=0.7 iters=12 \
+        | erode_sw iters=25 rain=0.02 evap=0.015 \
+        | erode_drop count=8192 radius=3 \
+        | erode_coastal band=30 strength=0.6 iters=10 \
+        | erode_wind iters=12 azimuth=300 strength=0.35 \
+        | thermal iters=15 talus=32 rock=50 \
+        | hydro fill_lakes=false carve=8 \
+        | stamp_plateau cx=0.5 cy=0.5 radius=160 falloff=100 elev=750 \
+        | flatten_spline points=0.1,0.5;0.5,0.5;0.9,0.5 width=44 falloff=80 elev=750",
+        asc_path.display()
+    );
+    let pipe = parse_dsl(&dsl).unwrap();
+    let pkg = execute_pipeline(&pipe, ComputeBackend::Auto, Some(64)).unwrap();
+    assert_eq!(pkg.field.count_non_finite(), 0);
+    // All 6 consecutive erosion ops must coalesce into a single fused GPU pass!
+    assert!(
+        pkg.stage_timings_ms
+            .iter()
+            .any(|(name, _)| name == "gpu_fused(6ops)"),
+        "expected gpu_fused(6ops), got {:?}",
+        pkg.stage_timings_ms
+    );
+    // Plateau & roadbed center must be graded cleanly to ~750m
+    assert!((pkg.field.elevation(32, 32) - 750.0).abs() < 1.0);
+    let lod = build_rtin_lod_mesh(&pkg.field, 4.0, 65);
+    lod.verify_watertight().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

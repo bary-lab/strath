@@ -9,14 +9,15 @@ use crate::biome::{
     scatter_vegetation,
 };
 use crate::erosion::{
-    DropletConfig, ShallowWaterConfig, ThermalConfig, WindConfig, erode_coastal_cpu,
-    erode_glacial_cpu, erode_wind_cpu,
+    CoastalConfig, DropletConfig, GlacialConfig, ShallowWaterConfig, ThermalConfig, WindConfig,
 };
 use crate::field::{HeightField, WorldScale};
 use crate::gpu::{
     ComputeBackend, GpuErosionOp, active_device_info, erode_fused_sequence,
 };
 use crate::hydrology::{HydrologyConfig, HydrologyResult, solve_hydrology};
+use crate::io::dem::{DemFormat, DemImportConfig, import_dem_file};
+use crate::level::{PlateauConfig, SplineFlattenConfig, apply_flatten_spline, apply_stamp_plateau};
 use crate::noise::FractalParams;
 use crate::tectonics::{
     BlendMode, CanyonMeanderConfig, LochConfig, StrataConfig, TectonicConfig, VolcanoConfig,
@@ -161,6 +162,38 @@ pub fn preset_names() -> &'static [&'static str] {
     &["alpine", "canyon", "volcanic", "highland"]
 }
 
+fn split_stage_tokens(seg: &str) -> Result<Vec<String>, String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = seg.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+            }
+            '\\' if in_quotes => {
+                if let Some(esc) = chars.next() {
+                    cur.push(esc);
+                }
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if in_quotes {
+        return Err(format!("unterminated quoted string in stage `{seg}`"));
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    Ok(tokens)
+}
+
 /// Parses a pipe-delimited terrain DSL script into a `Pipeline`.
 pub fn parse_dsl(src: &str) -> Result<Pipeline, String> {
     // Strip `#` line comments and join lines, splitting on `|` or newlines starting a command
@@ -187,7 +220,8 @@ pub fn parse_dsl(src: &str) -> Result<Pipeline, String> {
         if seg.is_empty() {
             continue;
         }
-        let mut tokens = seg.split_whitespace();
+        let toks = split_stage_tokens(seg)?;
+        let mut tokens = toks.into_iter();
         let Some(op) = tokens.next() else {
             continue;
         };
@@ -198,7 +232,7 @@ pub fn parse_dsl(src: &str) -> Result<Pipeline, String> {
             } else {
                 // Allow bare positional integer for `world 1024` shorthand
                 if op.eq_ignore_ascii_case("world") && !args.contains_key("res") {
-                    args.insert("res".to_string(), tok.to_string());
+                    args.insert("res".to_string(), tok);
                 } else {
                     return Err(format!("invalid token `{tok}` in stage `{op}` (expected key=value)"));
                 }
@@ -217,6 +251,41 @@ pub fn parse_dsl(src: &str) -> Result<Pipeline, String> {
         stages,
         raw_source: src.to_string(),
     })
+}
+
+fn get_opt_f32(args: &HashMap<String, String>, key: &str) -> Option<f32> {
+    args.get(key)
+        .and_then(|s| s.trim_end_matches(['m', 'd', 'e', 'g']).parse::<f32>().ok())
+}
+
+fn get_opt_usize(args: &HashMap<String, String>, key: &str) -> Option<usize> {
+    args.get(key).and_then(|s| s.parse::<usize>().ok())
+}
+
+fn parse_spline_points(spec: &str) -> Result<Vec<[f32; 2]>, String> {
+    let mut pts = Vec::new();
+    for pair in spec.split(';') {
+        let p = pair.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let (us, vs) = p
+            .split_once(',')
+            .ok_or_else(|| format!("invalid spline point `{p}` (expected u,v)"))?;
+        let u = us
+            .trim()
+            .parse::<f32>()
+            .map_err(|e| format!("invalid spline u `{us}`: {e}"))?;
+        let v = vs
+            .trim()
+            .parse::<f32>()
+            .map_err(|e| format!("invalid spline v `{vs}`: {e}"))?;
+        pts.push([u, v]);
+    }
+    if pts.len() < 2 {
+        return Err("flatten_spline requires at least 2 `u,v` points separated by `;`".into());
+    }
+    Ok(pts)
 }
 
 fn get_f32(args: &HashMap<String, String>, key: &str, default: f32) -> f32 {
@@ -349,6 +418,31 @@ pub fn execute_pipeline(
                 }));
                 continue;
             }
+            "erode_glacial" => {
+                pending_gpu_ops.push(GpuErosionOp::Glacial(GlacialConfig {
+                    snowline_m: get_f32(&st.args, "snowline", 1600.0),
+                    strength: get_f32(&st.args, "strength", 0.8),
+                    iterations: get_u32(&st.args, "iters", 25),
+                }));
+                continue;
+            }
+            "erode_coastal" => {
+                pending_gpu_ops.push(GpuErosionOp::Coastal(CoastalConfig {
+                    wave_band_m: get_f32(&st.args, "band", 32.0),
+                    strength: get_f32(&st.args, "strength", 0.7),
+                    iterations: get_u32(&st.args, "iters", 20),
+                }));
+                continue;
+            }
+            "erode_wind" => {
+                pending_gpu_ops.push(GpuErosionOp::Wind(WindConfig {
+                    iterations: get_u32(&st.args, "iters", 30),
+                    azimuth_deg: get_f32(&st.args, "azimuth", 315.0),
+                    strength: get_f32(&st.args, "strength", 0.38),
+                    carry_cells: get_f32(&st.args, "carry", 1.6),
+                }));
+                continue;
+            }
             _ => {
                 flush_gpu_ops(&mut hf, &mut pending_gpu_ops, &mut used_gpu, &mut stage_timings_ms);
             }
@@ -356,6 +450,35 @@ pub fn execute_pipeline(
         let t0 = Instant::now();
         match st.op.as_str() {
             "world" => {}
+            "import_dem" => {
+                let path_str = st
+                    .args
+                    .get("path")
+                    .ok_or_else(|| "import_dem requires `path=<file>`".to_string())?;
+                let format = match st
+                    .args
+                    .get("format")
+                    .map(|s| s.to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("png") => DemFormat::Png,
+                    Some("r16") | Some("raw") => DemFormat::Raw16,
+                    Some("asc") | Some("ascii") | Some("esri") => DemFormat::EsriAscii,
+                    _ => DemFormat::Auto,
+                };
+                let cfg = DemImportConfig {
+                    format,
+                    min_elevation_m: get_opt_f32(&st.args, "min"),
+                    max_elevation_m: get_opt_f32(&st.args, "max"),
+                    z_scale: get_f32(&st.args, "scale", 1.0),
+                    z_offset_m: get_f32(&st.args, "offset", 0.0),
+                    src_width: get_opt_usize(&st.args, "src_w"),
+                    src_height: get_opt_usize(&st.args, "src_h"),
+                    big_endian: get_bool(&st.args, "be", false),
+                    blend: get_blend(&st.args, BlendMode::Replace),
+                };
+                import_dem_file(&mut hf, std::path::Path::new(path_str), &cfg)?;
+            }
             "ridged" => {
                 let p = FractalParams {
                     freq: get_f32(&st.args, "freq", 1.8),
@@ -528,32 +651,36 @@ pub fn execute_pipeline(
                     get_f32(&st.args, "max", default_max),
                 );
             }
-            "erode_glacial" => {
-                erode_glacial_cpu(
-                    &mut hf,
-                    get_f32(&st.args, "snowline", 1600.0),
-                    get_f32(&st.args, "strength", 0.8),
-                    get_u32(&st.args, "iters", 25),
-                );
+            "flatten_spline" => {
+                let pts_spec = st
+                    .args
+                    .get("points")
+                    .ok_or_else(|| "flatten_spline requires `points=u0,v0;u1,v1;...`".to_string())?;
+                let points = parse_spline_points(pts_spec)?;
+                let cfg = SplineFlattenConfig {
+                    points,
+                    width_m: get_f32(&st.args, "width", 28.0),
+                    falloff_m: get_f32(&st.args, "falloff", 75.0),
+                    elevation_m: get_opt_f32(&st.args, "elev"),
+                    max_grade: get_f32(&st.args, "max_grade", 0.14),
+                    cut_slope: get_f32(&st.args, "cut_slope", 0.85),
+                    fill_slope: get_f32(&st.args, "fill_slope", 0.55),
+                };
+                apply_flatten_spline(&mut hf, &cfg)?;
             }
-            "erode_coastal" => {
-                erode_coastal_cpu(
-                    &mut hf,
-                    get_f32(&st.args, "band", 32.0),
-                    get_f32(&st.args, "strength", 0.7),
-                    get_u32(&st.args, "iters", 20),
-                );
-            }
-            "erode_wind" => {
-                erode_wind_cpu(
-                    &mut hf,
-                    WindConfig {
-                        iterations: get_u32(&st.args, "iters", 30),
-                        azimuth_deg: get_f32(&st.args, "azimuth", 315.0),
-                        strength: get_f32(&st.args, "strength", 0.38),
-                        carry_cells: get_f32(&st.args, "carry", 1.6),
-                    },
-                );
+            "stamp_plateau" => {
+                let cfg = PlateauConfig {
+                    cx: get_f32(&st.args, "cx", 0.5),
+                    cy: get_f32(&st.args, "cy", 0.5),
+                    radius_m: get_f32(&st.args, "radius", 160.0),
+                    falloff_m: get_f32(&st.args, "falloff", 120.0),
+                    elevation_m: get_opt_f32(&st.args, "elev"),
+                    cut_slope: get_f32(&st.args, "cut_slope", 0.90),
+                    fill_slope: get_f32(&st.args, "fill_slope", 0.55),
+                    irregularity: get_f32(&st.args, "irregularity", 0.0),
+                    seed: stage_seed,
+                };
+                apply_stamp_plateau(&mut hf, &cfg);
             }
             "hydro" => {
                 let hr = solve_hydrology(
@@ -657,5 +784,47 @@ mod tests {
         assert_eq!(rep.non_finite_count, 0);
         assert!(rep.seam_max_diff_m < 1e-3, "seam error too high: {}", rep.seam_max_diff_m);
         assert!(rep.score >= 85, "unexpectedly low tileable score: {} issues={:?}", rep.score, rep.issues);
+    }
+
+    #[test]
+    fn dsl_import_dem_flatten_spline_and_stamp_plateau_execute_cleanly() {
+        let dir = std::env::temp_dir().join("strath_dsl_v31_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let asc_path = dir.join("sample_dem.asc");
+        let asc = "\
+ncols 4
+nrows 4
+xllcorner 0
+yllcorner 0
+cellsize 100
+NODATA_value -9999
+200 300 400 500
+300 450 550 650
+400 550 700 800
+500 650 800 950
+";
+        std::fs::write(&asc_path, asc).unwrap();
+
+        let dsl = format!(
+            "world res=64 size=2048 max_h=1200 sea=0 seed=7 \
+            | import_dem path=\"{}\" scale=1.0 \
+            | stamp_plateau cx=0.5 cy=0.5 radius=160 falloff=120 elev=600 \
+            | flatten_spline points=0.1,0.5;0.5,0.5;0.9,0.5 width=48 falloff=90 elev=600 \
+            | erode_wind iters=12 azimuth=300 strength=0.3 \
+            | thermal iters=12 talus=32 rock=50",
+            asc_path.display()
+        );
+        let pipe = parse_dsl(&dsl).unwrap();
+        let pkg = execute_pipeline(&pipe, ComputeBackend::Auto, Some(64)).unwrap();
+        assert_eq!(pkg.field.count_non_finite(), 0);
+        // Verify all 2 erosion ops (erode_wind + thermal) coalesced into a single fused GPU batch
+        assert!(
+            pkg.stage_timings_ms
+                .iter()
+                .any(|(name, _)| name == "gpu_fused(2ops)"),
+            "expected fused 2-op erosion stage, got {:?}",
+            pkg.stage_timings_ms
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -664,8 +664,8 @@ pub fn erode_thermal_cpu(hf: &mut HeightField, cfg: ThermalConfig) {
 
                 if sum_excess > 1e-6 {
                     let move_total = 0.5 * rate * max_excess;
-                    for k in 0..8 {
-                        out[k] = move_total * (excesses[k] / sum_excess);
+                    for (dst, &ex) in out.iter_mut().zip(excesses.iter()) {
+                        *dst = move_total * (ex / sum_excess);
                     }
                 } else {
                     *out = [0.0; 8];
@@ -707,6 +707,27 @@ pub fn erode_thermal_cpu(hf: &mut HeightField, cfg: ThermalConfig) {
                     hf.deposit_cell(i, in_sum);
                 }
             }
+        }
+    }
+}
+
+/// Configuration for Glacial Ice-Flow Abrasion & Moraine Deposition.
+#[derive(Debug, Clone, Copy)]
+pub struct GlacialConfig {
+    /// Elevation threshold above which snow accumulates into glacial ice (meters).
+    pub snowline_m: f32,
+    /// Abrasion & plucking strength multiplier.
+    pub strength: f32,
+    /// Number of glacial creep & abrasion iterations.
+    pub iterations: u32,
+}
+
+impl Default for GlacialConfig {
+    fn default() -> Self {
+        Self {
+            snowline_m: 1500.0,
+            strength: 0.78,
+            iterations: 24,
         }
     }
 }
@@ -799,6 +820,27 @@ pub fn erode_glacial_cpu(hf: &mut HeightField, snowline_m: f32, strength: f32, i
     for (i, &d) in debris.iter().enumerate() {
         if d > 1e-5 {
             hf.deposit_cell(i, d);
+        }
+    }
+}
+
+/// Configuration for Coastal Wave Cliff Undercutting & Beach Shoal Deposition.
+#[derive(Debug, Clone, Copy)]
+pub struct CoastalConfig {
+    /// Vertical surf-zone band thickness above/below sea level in meters.
+    pub wave_band_m: f32,
+    /// Wave abrasion strength in `[0.05, 1.0]`.
+    pub strength: f32,
+    /// Number of shoreline abrasion passes.
+    pub iterations: u32,
+}
+
+impl Default for CoastalConfig {
+    fn default() -> Self {
+        Self {
+            wave_band_m: 26.0,
+            strength: 0.72,
+            iterations: 20,
         }
     }
 }

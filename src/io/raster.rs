@@ -298,10 +298,10 @@ pub fn write_albedo_png(path: &Path, hf: &HeightField, biomes: &BiomeMap) -> io:
 
             let cols = [c_snow, c_cliff, c_meadow, c_forest, c_sand, c_wet, c_strata, c_water];
             let mut acc = [0.0f32; 3];
-            for k in 0..8 {
-                acc[0] += cols[k][0] * bw[k];
-                acc[1] += cols[k][1] * bw[k];
-                acc[2] += cols[k][2] * bw[k];
+            for (col, &w_ch) in cols.iter().zip(bw.iter()) {
+                acc[0] += col[0] * w_ch;
+                acc[1] += col[1] * w_ch;
+                acc[2] += col[2] * w_ch;
             }
             let wear_mul = 1.0 - wear_n * 0.22 * (1.0 - bw[0]);
             acc = [acc[0] * wear_mul, acc[1] * wear_mul, acc[2] * wear_mul];
@@ -368,8 +368,8 @@ pub fn write_orm_png(path: &Path, hf: &HeightField, biomes: &BiomeMap) -> io::Re
             // Per-biome physical roughness: [snow, cliff, meadow, forest, sand, wetland, strata, water]
             let rough_ch = [0.46f32, 0.78, 0.88, 0.92, 0.84, 0.56, 0.74, 0.08];
             let mut rough = 0.0f32;
-            for k in 0..8 {
-                rough += bw[k] * rough_ch[k];
+            for (&w_ch, &r_ch) in bw.iter().zip(rough_ch.iter()) {
+                rough += w_ch * r_ch;
             }
             let water_cov = if hc < sea || hf.lake[idx] > 0.25 || hf.river_depth[idx] > 0.12 {
                 1.0f32
@@ -501,8 +501,8 @@ mod tests {
     #[test]
     fn r16_roundtrip_has_16bit_precision() {
         let mut hf = HeightField::new(16, 16, WorldScale::default());
-        for i in 0..hf.len() {
-            hf.bedrock[i] = i as f32 * 5.0;
+        for (i, b) in hf.bedrock.iter_mut().enumerate() {
+            *b = i as f32 * 5.0;
         }
         let tmp = std::env::temp_dir().join("strath_test_v07.r16");
         write_r16(&tmp, &hf).unwrap();

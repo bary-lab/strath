@@ -8,6 +8,8 @@ pub mod field;
 pub mod gpu;
 pub mod hydrology;
 pub mod io;
+pub mod json;
+pub mod level;
 pub mod mcp;
 pub mod noise;
 pub mod parallel;

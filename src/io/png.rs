@@ -70,8 +70,8 @@ pub fn encode_gray16_png(width: usize, height: usize, samples: &[u16]) -> Vec<u8
         }
         // Filter type 2 (Up) works exceptionally well on smooth 16-bit heightfields
         raw.push(2);
-        for i in 0..stride {
-            raw.push(cur_row[i].wrapping_sub(prev_row[i]));
+        for (&cur, &prev) in cur_row.iter().zip(prev_row.iter()) {
+            raw.push(cur.wrapping_sub(prev));
         }
         std::mem::swap(&mut prev_row, &mut cur_row);
     }
@@ -147,6 +147,188 @@ pub fn write_rgba8_png(path: &Path, width: usize, height: usize, rgba: &[u8]) ->
     f.write_all(&bytes)
 }
 
+/// Decoded heightmap image normalized to `[0.0, 1.0]`.
+#[derive(Debug, Clone)]
+pub struct DecodedGrayImage {
+    pub width: usize,
+    pub height: usize,
+    /// Row-major normalized elevation samples in `[0.0, 1.0]`.
+    pub values: Vec<f32>,
+}
+
+#[inline]
+fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
+    let a = a as i32;
+    let b = b as i32;
+    let c = c as i32;
+    let p = a + b - c;
+    let pa = (p - a).abs();
+    let pb = (p - b).abs();
+    let pc = (p - c).abs();
+    if pa <= pb && pa <= pc {
+        a as u8
+    } else if pb <= pc {
+        b as u8
+    } else {
+        c as u8
+    }
+}
+
+/// Decodes a standard non-interlaced PNG into normalized `[0.0, 1.0]` height values.
+/// Native lossless support for 16-bit grayscale (`color_type=0, bit_depth=16`), plus fallback
+/// support for 8-bit grayscale, 8/16-bit RGB, and 8/16-bit RGBA PNGs.
+pub fn decode_png_heightmap(bytes: &[u8]) -> Result<DecodedGrayImage, String> {
+    if bytes.len() < 33 || bytes[0..8] != PNG_SIG {
+        return Err("invalid PNG signature".into());
+    }
+    let mut pos = 8usize;
+    let mut width = 0usize;
+    let mut height = 0usize;
+    let mut bit_depth = 0u8;
+    let mut color_type = 0u8;
+    let mut saw_ihdr = false;
+    let mut idat = Vec::new();
+
+    while pos + 12 <= bytes.len() {
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+            as usize;
+        let ctype = &bytes[pos + 4..pos + 8];
+        let data_start = pos + 8;
+        let data_end = data_start
+            .checked_add(len)
+            .ok_or_else(|| "PNG chunk length overflow".to_string())?;
+        if data_end + 4 > bytes.len() {
+            return Err("truncated PNG chunk".into());
+        }
+        let payload = &bytes[data_start..data_end];
+        pos = data_end + 4; // skip 4-byte CRC
+
+        match ctype {
+            b"IHDR" => {
+                if payload.len() != 13 {
+                    return Err("invalid PNG IHDR length".into());
+                }
+                width = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+                height = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]) as usize;
+                bit_depth = payload[8];
+                color_type = payload[9];
+                let compression = payload[10];
+                let filter = payload[11];
+                let interlace = payload[12];
+                if width == 0 || height == 0 || width > 16384 || height > 16384 {
+                    return Err(format!("unsupported PNG dimensions {width}x{height}"));
+                }
+                if compression != 0 || filter != 0 {
+                    return Err("unsupported PNG compression or filter method".into());
+                }
+                if interlace != 0 {
+                    return Err("interlaced PNG heightmaps are not supported".into());
+                }
+                saw_ihdr = true;
+            }
+            b"IDAT" => {
+                idat.extend_from_slice(payload);
+            }
+            b"IEND" => break,
+            _ => {}
+        }
+    }
+
+    if !saw_ihdr || idat.is_empty() {
+        return Err("missing IHDR or IDAT chunk in PNG".into());
+    }
+
+    let channels: usize = match color_type {
+        0 => 1, // Grayscale
+        2 => 3, // RGB
+        4 => 2, // Grayscale + Alpha
+        6 => 4, // RGBA
+        _ => return Err(format!("unsupported PNG color_type={color_type} for heightmap")),
+    };
+    let bytes_per_sample: usize = match bit_depth {
+        8 => 1,
+        16 => 2,
+        _ => return Err(format!("unsupported PNG bit_depth={bit_depth} (expected 8 or 16)")),
+    };
+    let bpp = channels * bytes_per_sample;
+    let stride = width * bpp;
+
+    let raw = miniz_oxide::inflate::decompress_to_vec_zlib(&idat)
+        .map_err(|e| format!("PNG zlib inflate failed: {e:?}"))?;
+    let expected = height * (1 + stride);
+    if raw.len() < expected {
+        return Err(format!(
+            "decompressed PNG payload too short: got {} bytes, expected {}",
+            raw.len(),
+            expected
+        ));
+    }
+
+    let mut prev = vec![0u8; stride];
+    let mut cur = vec![0u8; stride];
+    let mut values = Vec::with_capacity(width * height);
+
+    for y in 0..height {
+        let row_off = y * (1 + stride);
+        let filter_type = raw[row_off];
+        let src = &raw[row_off + 1..row_off + 1 + stride];
+
+        for i in 0..stride {
+            let x = src[i];
+            let a = if i >= bpp { cur[i - bpp] } else { 0 };
+            let b = prev[i];
+            let c = if i >= bpp { prev[i - bpp] } else { 0 };
+            cur[i] = match filter_type {
+                0 => x,
+                1 => x.wrapping_add(a),
+                2 => x.wrapping_add(b),
+                3 => x.wrapping_add((((a as u16) + (b as u16)) >> 1) as u8),
+                4 => x.wrapping_add(paeth_predictor(a, b, c)),
+                other => return Err(format!("unknown PNG scanline filter type {other}")),
+            };
+        }
+
+        for px in 0..width {
+            let off = px * bpp;
+            let norm = match (color_type, bit_depth) {
+                (0 | 4, 16) => {
+                    u16::from_be_bytes([cur[off], cur[off + 1]]) as f32 / 65535.0
+                }
+                (0 | 4, 8) => cur[off] as f32 / 255.0,
+                (2 | 6, 16) => {
+                    let r = u16::from_be_bytes([cur[off], cur[off + 1]]) as f32 / 65535.0;
+                    let g = u16::from_be_bytes([cur[off + 2], cur[off + 3]]) as f32 / 65535.0;
+                    let b = u16::from_be_bytes([cur[off + 4], cur[off + 5]]) as f32 / 65535.0;
+                    0.2126 * r + 0.7152 * g + 0.0722 * b
+                }
+                (2 | 6, 8) => {
+                    let r = cur[off] as f32 / 255.0;
+                    let g = cur[off + 1] as f32 / 255.0;
+                    let b = cur[off + 2] as f32 / 255.0;
+                    0.2126 * r + 0.7152 * g + 0.0722 * b
+                }
+                _ => unreachable!(),
+            };
+            values.push(norm);
+        }
+
+        std::mem::swap(&mut prev, &mut cur);
+    }
+
+    Ok(DecodedGrayImage {
+        width,
+        height,
+        values,
+    })
+}
+
+/// Reads a PNG heightmap file from disk and decodes normalized `[0.0, 1.0]` samples.
+pub fn read_heightmap_png(path: &Path) -> Result<DecodedGrayImage, String> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("failed to read PNG `{}`: {e}", path.display()))?;
+    decode_png_heightmap(&bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,11 +354,20 @@ mod tests {
         let raw = miniz_oxide::inflate::decompress_to_vec_zlib(&png[41..41 + idat_len]).unwrap();
         assert_eq!(raw.len(), h * (1 + w * 2));
         // Row 0 has prev_row = 0, so Filter Up directly equals raw BE bytes
-        for x in 0..w {
+        for (x, &expected) in ramp.iter().take(w).enumerate() {
             let hi = raw[1 + x * 2];
             let lo = raw[1 + x * 2 + 1];
             let v = u16::from_be_bytes([hi, lo]);
-            assert_eq!(v, ramp[x]);
+            assert_eq!(v, expected);
+        }
+
+        // Full decoder roundtrip must match every 16-bit sample accurately
+        let dec = decode_png_heightmap(&png).unwrap();
+        assert_eq!(dec.width, w);
+        assert_eq!(dec.height, h);
+        for (&got, &orig) in dec.values.iter().zip(ramp.iter()) {
+            let err = (got * 65535.0 - orig as f32).abs();
+            assert!(err < 1e-3, "16-bit PNG decode mismatch: got={got} orig={orig}");
         }
     }
 }
