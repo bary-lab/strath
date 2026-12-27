@@ -218,3 +218,11 @@
 - **河岸水面物理修复 ([`src/tectonics.rs`](./src/tectonics.rs))**：将 `apply_canyon_river_ribbon` 升级为平滑 U 形河槽 + 渐变砂岩缓滩护岸，严格仅在 `final_z < water_surf` 处写入真实水深，彻底消除大峡谷马蹄湾转弯外侧左岸微弱贴崖水壳；同步微调 [`src/render.rs`](./src/render.rs) `alpine` 机位避开右下底边汇流口，重渲染并通过第 6 轮高清肉眼复核验收。
 - **全场景基准升级 ([`src/main.rs`](./src/main.rs) & [`BENCHMARK_REPORT.md`](./BENCHMARK_REPORT.md))**：`strath bench` 新增融合 `GpuSession` vs 分阶段端到端耗时对比，同机完整复测 1K/2K/4K 融合 GPU（提速 **6.0%–8.2%**，2K 浅水较 8 核 CPU 达 **7.9×**）、2049×2049 UE5 4×4 16 块 `513×513` 瓦片导出（**2.27s**，零接缝全水密）、14 项全资产导出与 1600×900 4× SSAA 峰值 RSS（1K **533 MiB** / 2K **1.15 GiB**），最新双档体量 `lite = 572.7 KB`、`full = 2.01 MiB`。
 - **验证**：39/39 单元测试与集成测试全绿、`clippy --all-targets -- -D warnings` 零警告。
+
+## `v3.0.0` — 终极里程碑发布（第 30 个本地版本）：全栈双模零警告核验与双语文档收官
+- 全面升级英文主文档 [`README.md`](./README.md) 与简体中文镜像文档 [`README.zh-CN.md`](./README.zh-CN.md)，完整呈现 `v0.1.0`–`v3.0.0` 全套世界级能力：显存融合 `GpuSession`、24 算子管道式 DSL、风成侵蚀、三维河流水面水深、两级保守 Max-Height 金字塔 4× RGSS SSAA 真水面倒影渲染、UE5 World Partition 无缝分块（`strath tile`）、14 项引擎开箱即用 PBR 烘焙资产与 4 幅 2K 4× SSAA 电影大片。
+- **终极全量双模式核验**：
+  - `full` (GPU) 与 `lite` (`--no-default-features` 纯 CPU) 双模式 `RUSTFLAGS="-D warnings" cargo test`：**39/39** 单元与集成测试全绿。
+  - `full` (GPU) 与 `lite` (CPU) 双模式 `cargo clippy --all-targets -- -D warnings`：零警告。
+  - 双档 `release-lite` 单文件体量最终核验：`lite` **572.7 KB** (`<= 1.2 MB`)、`full (wgpu Metal)` **2.01 MiB** (`<= 4.0 MB`)。
+  - 严守红线：30 个本地提交与标签（`v0.1.0` → `v3.0.0`）全部保留在本地，无任何远程仓库配置。

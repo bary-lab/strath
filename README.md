@@ -2,23 +2,23 @@
 
 [English](./README.md) | [简体中文](./README.zh-CN.md)
 
-**`strath`** (*n., Scottish Gaelic / geology: a wide, river-carved glaciated bedrock valley*) is a **1.98 MiB single-binary, cross-platform, pure-Rust GPU hydraulic erosion terrain & open-world generator** engineered as an open-source, AI-native alternative to multi-gigabyte commercial DCCs (SideFX Houdini HeightFields, Windows-only QuadSpinner Gaea 2, World Machine, World Creator).
+**`strath`** (*n., Scottish Gaelic / geology: a wide, river-carved glaciated bedrock valley*) is a **2.01 MiB single-binary, cross-platform, pure-Rust GPU hydraulic erosion terrain & open-world generator** engineered as an open-source, AI-native alternative to multi-gigabyte commercial DCCs (SideFX Houdini HeightFields, Windows-only QuadSpinner Gaea 2, World Machine, World Creator).
 
 ---
 
-## Flagship Showcase (2048×2048 GPU Simulation · 1600×900 Built-In Raymarched Aerial Preview)
+## Flagship Showcase (2048×2048 Fused GPU Simulation · 1600×900 4× RGSS SSAA Built-In Aerial Preview)
 
-All four worlds below were synthesized purely from `< 220`-token `strath` DSL pipelines on Apple M1 Metal GPU and rendered directly by `strath`'s built-in physical atmosphere & water raymarcher — **no Blender, no Unreal, no external textures**:
+All four worlds below were synthesized purely from `< 240`-token `strath` DSL pipelines on Apple M1 Metal GPU and rendered directly by `strath`'s built-in pyramid-accelerated 4× RGSS SSAA physical atmosphere & raytraced-reflection water renderer — **no Blender, no Unreal, no external textures**:
 
-| Alpine Glacial Massif (`alpine`) | Grand Canyon Red-Rock Strata (`canyon`) |
+| Alpine Glacial Massif (`alpine`) | Grand Canyon Red-Rock Strata & Emerald River (`canyon`) |
 | :---: | :---: |
-| ![Alpine Peaks & Glacial Valley](./showcase/final/alpine/aerial.png) | ![Grand Canyon Strata & Meander](./showcase/final/canyon/aerial.png) |
-| Sharp granite arêtes, snowpacks, glacial lakes & pine valleys | Stratified sandstone/shale benches, incised Horseshoe meander |
+| ![Alpine Peaks & Glacial Valley](./showcase/final/alpine/aerial.png) | ![Grand Canyon Strata & Horseshoe River](./showcase/final/canyon/aerial.png) |
+| Deep slate-granite arêtes, aeolian snowpacks, sapphire tarns & conifer valleys (`88/100` eval) | Horseshoe-Bend crimson/ochre stepped strata, mirror-reflective emerald Colorado river (`88/100` eval) |
 
 | Volcanic Caldera Archipelago (`volcanic`) | Scottish Highlands Wetlands & Waterfalls (`highland`) |
 | :---: | :---: |
 | ![Volcanic Archipelago & Lagoon](./showcase/final/volcanic/aerial.png) | ![Scottish Highlands Loch & Waterfalls](./showcase/final/highland/aerial.png) |
-| Emergent coral lagoon, rainforest barrancos & sapphire crater lakes | Mirror glacial Loch, twin escarpment waterfalls & heather moors (`100/100` eval) |
+| Asymmetric basalt caldera, deep radial ravines, coral motu & crystal lagoon | Mirror glacial Loch reflecting twin mist-haloed waterfalls & Glencoe ridges (`95/100` eval) |
 
 > Satellite orthographic views, 4-quadrant hydrology/erosion/walkability diagnostic panels, 16-bit heightmaps, and pipeline sources are archived in [`showcase/final/`](./showcase/final/).
 
@@ -26,14 +26,14 @@ All four worlds below were synthesized purely from `< 220`-token `strath` DSL pi
 
 ## Why `strath`?
 
-| Capability | Houdini HeightFields | QuadSpinner Gaea 2 | World Machine | **`strath` (`v2.0.0`)** |
+| Capability | Houdini HeightFields | QuadSpinner Gaea 2 | World Machine | **`strath` (`v3.0.0`)** |
 | :--- | :--- | :--- | :--- | :--- |
-| **Install Footprint** | 3–5 GB+ | ~10 GB | Hundreds of MB | **`556 KB` (`lite` CPU) / `1.98 MiB` (`full` GPU)** |
+| **Install Footprint** | 3–5 GB+ | ~10 GB | Hundreds of MB | **`572.7 KB` (`lite` CPU) / `2.01 MiB` (`full` GPU)** |
 | **Platform** | Win / macOS / Linux | **Windows only** | Win (macOS limited) | **Native macOS Metal · Linux Vulkan · Win DX12/Vulkan** |
 | **Licensing** | Subscription (\$269–\$4,495/yr) | Free 1K / \$99–\$299 | Free 1K / \$119–\$1,999 | **MIT / Apache-2.0, zero resolution or core locks** |
-| **GPU Erosion** | OpenCL (heavy setup) | Proprietary GPU | CPU-focused | **`wgpu 31` WGSL Compute (8-dir SWE + Atomic Droplets + Thermal) + exact CPU fallback** |
-| **Industrial Exports** | Heavy DCC pipeline | PNG16 / RAW / EXR / Mesh | PNG16 / RAW / Mesh | **Zero-bloat 16-bit PNG, `.r16`, Float32 `.exr`, Normals, 8-ch Splatmaps, Poisson Scatter CSV, River GeoJSON, Watertight RTIN LOD (`.glb`/`.obj`/`.usda`)** |
-| **AI Native & MCP** | External bridge needing live Houdini | None | None | **Concise `< 250`-token Pipeline DSL + Slim 5 stdio MCP Server + `eval --autofix`** |
+| **GPU Erosion** | OpenCL (heavy setup) | Proprietary GPU | CPU-focused | **`wgpu 31` Fused Zero-Roundtrip `GpuSession` (8-dir SWE + Atomic Droplets + Thermal) + Wind + Glacial + Coastal + exact CPU fallback** |
+| **Open-World Tiling & PBR** | Heavy DCC pipeline | PNG16 / RAW / EXR / Mesh | Tiled build (paid) | **UE5 World Partition Seamless Tiling (`strath tile`, `0.000m` seam, UE5 Z-Scale) + 14-asset export (PNG16, `.r16`, Float32 `.exr`, Normals, PBR Albedo, ORM, Erosion Masks, 8-ch Splatmaps, Scatter CSV, River GeoJSON, Watertight RTIN `.glb`/`.obj`/`.usda`)** |
+| **AI Native & MCP** | External bridge needing live Houdini | None | None | **Concise `< 250`-token Pipeline DSL (24 ops) + Slim 5 stdio MCP Server + `eval --autofix`** |
 
 See [`COMPETITOR_ANALYSIS.md`](./COMPETITOR_ANALYSIS.md) for the full market & architecture breakdown.
 
@@ -42,33 +42,36 @@ See [`COMPETITOR_ANALYSIS.md`](./COMPETITOR_ANALYSIS.md) for the full market & a
 ## Core Architecture
 
 ```
-Concise Pipeline DSL (< 250 tokens) / CLI / Slim 5 MCP Server
+Concise Pipeline DSL (< 250 tokens, 24 ops) / CLI / Slim 5 MCP Server
    │
    ▼
 1. Geological Tectonics (src/tectonics.rs & src/noise.rs)
-   • Dual-layer bedrock + loose sediment + spatially varying rock hardness
+   • Dual-layer bedrock + loose sediment + spatially varying rock hardness + 3D river_depth
    • Musgrave Ridged Multifractal, Analytical-Derivative Swiss Turbulence, Domain Warping
-   • Organic Voronoi Tectonic Uplift, Tilted Sedimentary Strata/Terraces, Volcano Caldera,
-     Horseshoe Canyon Meander, Glacial U-Valleys, Coral Archipelago & Highland Escarpments
+   • Organic Voronoi Uplift, Tilted Sedimentary Strata/Terraces, Asymmetric Basalt Caldera,
+     Horseshoe Canyon Meander & River Ribbon, Glacial U-Valleys, Coral Archipelago & Highland Lochs
    │
    ▼
-2. Multi-Physics Erosion (src/gpu.rs WGSL Compute + src/erosion.rs Multi-Core CPU)
-   • 8-neighbor isotropic Pipe-Model Shallow Water Equations (zero 4-dir cross artifacts, 64-step batched)
+2. Fused Multi-Physics Erosion (src/gpu.rs WGSL Compute + src/erosion.rs Multi-Core CPU)
+   • VRAM-resident Fused GpuSession: zero intermediate host readbacks across SW -> Droplets -> Thermal
+   • 8-neighbor isotropic Pipe-Model Shallow Water Equations (64-step batched, zero cross artifacts)
    • Fixed-point atomic<i32> Lagrangian Raindrop Erosion (millions of droplets, circular brush kernel)
-   • Strictly mass-conserving 8-neighbor Thermal / Talus Erosion (separate bedrock vs scree repose angles)
+   • Strictly mass-conserving 8-neighbor Thermal / Talus Erosion & Directional Aeolian Wind Erosion
    • Glacial U-valley abrasion & Coastal wave cliff undercutting
    │
    ▼
-3. Hydrology & Ecology (src/hydrology.rs & src/biome.rs)
+3. Hydrology, Ecology & UE5 World Partition Tiling (src/hydrology.rs, src/biome.rs, src/tiling.rs)
    • Barnes (2014) Priority-Flood connected-basin flat mirror lakes (zero hollow rings)
-   • Hybrid Freeman MFD / D8 flow accumulation, adaptive river carving, escarpment waterfalls & splines
+   • Hybrid Freeman MFD / D8 flow accumulation, 3D hydraulic river depth, waterfalls & river splines
    • Normalized 8-channel Biome Splatmaps + O(N) Bridson Poisson-Disk vegetation/boulder scatter
+   • Seamless M×N Open-World Tiling (1px shared border, unified global 16-bit range, watertight tiles)
    │
    ▼
-4. Exports, Rendering & Audit (src/io/, src/render.rs, src/eval.rs)
-   • Lossless 16-bit PNG, UE5/Unity .r16, Float32 OpenEXR .exr, Tangent Normals, Splatmaps
-   • Evans/Martini RTIN watertight adaptive LOD meshes (.glb, .obj, .usda) with topological verification
-   • Physical 3D Aerial Raymarcher (soft shadows, Beer-Lambert water, Rayleigh/Mie sky, cloud shadows, ACES)
+4. PBR Bakers, Watertight LOD, Pyramid Raymarcher & Audit (src/io/, src/render.rs, src/eval.rs)
+   • 14 Engine-Ready Exports: PNG16, .r16, Float32 .exr, Normals, Albedo, ORM (AO/Rough/Wet),
+     4-ch Erosion Masks, Splatmaps, Scatter CSV, River GeoJSON & Watertight RTIN (.glb/.obj/.usda)
+   • Two-level Conservative Max-Height Pyramid Raymarcher: 4× RGSS SSAA, true planar water reflections
+     of surrounding peaks/cliffs/waterfalls, volumetric waterfall mist, soft shadows & ACES Filmic
    • Geomorphology & Open-World Playability Auditor (eval --autofix)
 ```
 
@@ -76,43 +79,47 @@ Concise Pipeline DSL (< 250 tokens) / CLI / Slim 5 MCP Server
 
 ## Hardware Benchmarks (Apple M1 · 8-Core CPU / 8-Core Metal GPU · 16 GB RAM)
 
-Full hardware methodology and OS peak RSS metrics are documented in [`BENCHMARK_REPORT.md`](./BENCHMARK_REPORT.md).
+Full methodology, fused vs staged GPU timings, UE5 tiling speed, and OS peak RSS metrics are documented in [`BENCHMARK_REPORT.md`](./BENCHMARK_REPORT.md).
 
-| Resolution | 8-Dir Shallow Water (200 steps, GPU) | Speedup vs 8-Core CPU | 500k Droplets (GPU) | 8-Dir Thermal (60 steps, GPU) | Watertight RTIN LOD | Full-Pipeline Peak RSS |
-| :--- | ---: | :---: | ---: | ---: | ---: | ---: |
-| **1024 × 1024** | **1.24 s** *(6.2 ms/step)* | **6.3×** | **1.33 s** | **238 ms** *(5.8×)* | **28.4 ms** *(88k tris)* | **505 MiB** |
-| **2048 × 2048** | **5.24 s** *(26.2 ms/step)* | **6.0×** | **4.26 s** | **880 ms** *(6.7×)* | **17.3 ms** *(183k tris)* | **1.05 GiB** |
-| **4096 × 4096** | **20.16 s** *(166M cells/s)* | — | **7.71 s** | **3.45 s** | **24.5 ms** *(306k tris)* | **3.05 GiB** |
+| Resolution | 8-Dir Shallow Water (200 steps, GPU) | Speedup vs 8-Core CPU | Staged vs Fused `GpuSession` (SW+500k Drop+Th) | Watertight RTIN LOD | Full-Pipeline Peak RSS |
+| :--- | ---: | :---: | ---: | ---: | ---: |
+| **1024 × 1024** | **1.40 s** | **6.7×** | 2.93 s → **2.71 s** *(-7.6%)* | **13.2 ms** *(88k tris)* | **533 MiB** *(14 exports + 1600×900 4× SSAA)* |
+| **2048 × 2048** | **5.08 s** | **7.9×** | 11.32 s → **10.39 s** *(-8.2%)* | **25.6 ms** *(183k tris)* | **1.15 GiB** *(14 exports + 1600×900 4× SSAA)* |
+| **2049 × 2049** | *UE5 4×4 Seamless Tiling* | — | **2.27 s export** *(16 × `513×513` tiles)* | **343k tris** *(0.000m seam)* | `ue5_z_scale = 555.41%` |
+| **4096 × 4096** | **21.53 s** *(156M cells/s)* | — | 32.79 s → **30.83 s** *(-6.0%)* | **24.7 ms** *(306k tris)* | **3.05 GiB** |
 
 ### Two Ultra-Compact Single-Binary Tiers (`--profile release-lite`)
-- **`lite` tier** (pure multi-core CPU, zero GPU deps): **`556 KB`** (`569,728 bytes`, target `<= 1.2 MB`)
+- **`lite` tier** (pure multi-core CPU, zero GPU deps): **`572.7 KB`** (`586,448 bytes`, target `<= 1.2 MB`)
   ```bash
   cargo build --profile release-lite --no-default-features
   ```
-- **`full` tier** (`wgpu 31` Metal/Vulkan/DX12 Compute + CPU fallback): **`1.98 MiB`** (`2,072,304 bytes`, target `<= 4.0 MB`)
+- **`full` tier** (`wgpu 31` Metal/Vulkan/DX12 Compute + CPU fallback): **`2.01 MiB`** (`2,105,536 bytes`, target `<= 4.0 MB`)
   ```bash
   cargo build --profile release-lite
   ```
 
 ---
 
-## Quick Start (CLI & Concise Terrain DSL)
+## Quick Start (CLI, UE5 Tiling & Concise Terrain DSL)
 
 ```bash
 # Inspect active GPU/CPU compute device & build tier
 strath info
 
-# Build a 2K Alpine world with autofix, cinematic 1600x900 aerial renders, and all industrial assets
-strath build --preset alpine --res 2048 --autofix --render --render-size 1600x900 --export-all --out out/alpine
+# Build a 2K Alpine world with autofix, 1600x900 4x RGSS SSAA aerial preview & all 14 engine assets
+strath build --preset alpine --res 2048 --autofix --render --render-size 1600x900 --aa 2 --export-all --out out/alpine
+
+# Split a 2049x2049 open world into 16 seamless UE5 World Partition 513x513 tiles (r16 + png + splat + watertight glb + manifest.json)
+strath tile --preset alpine --res 2049 --grid 4x4 --out out/ue5_tiles
 
 # Audit playability, slope distribution, spikes, tileable seams & hydrology connectivity
 strath eval --preset highland --res 1024 --autofix
 
-# Run on-device 1K/2K/4K GPU vs CPU benchmark
+# Run on-device 1K/2K/4K fused GPU vs staged GPU vs CPU benchmark
 strath bench --sizes 1024,2048,4096 --iters 200 --droplets 500000 --cpu-compare
 ```
 
-### Example Concise Pipeline DSL (`~150` tokens)
+### Example Concise Pipeline DSL (`~160` tokens)
 ```text
 world res=1024 size=9600 max_h=3050 sea=0 tileable=false seed=42
 | ridged freq=1.35 oct=8 lac=2.08 gain=0.52 sharp=2.45 amp=1850 mode=replace
@@ -122,9 +129,10 @@ world res=1024 size=9600 max_h=3050 sea=0 tileable=false seed=42
 | erode_glacial snowline=1500 strength=0.78 iters=24
 | erode_sw iters=260 rain=0.022 evap=0.015 kc=5.2 ks=0.42 kd=0.30
 | erode_drop count=800000 radius=3 inertia=0.26 cap=9.2 erode=0.40
+| erode_wind iters=20 azimuth=305 strength=0.30 carry=1.5
 | thermal iters=60 talus=32 rock=56 rate=0.34
 | hydro fill_lakes=true min_lake=6.0 max_lake=95 min_flow=520 carve=16
-| biome theme=alpine snowline=0.42 timberline=0.44 moisture=1.18
+| biome theme=alpine snowline=0.46 timberline=0.56 moisture=1.28
 | scatter min_dist=36 max=14000
 ```
 
@@ -139,18 +147,18 @@ strath mcp
 
 | # | MCP Tool | Purpose |
 | :---: | :--- | :--- |
-| 1 | `strath_list` | Discover all 21 DSL operators, 4 flagship presets, and active GPU/CPU backend |
+| 1 | `strath_list` | Discover all 24 DSL operators, 4 flagship presets, and active GPU/CPU backend |
 | 2 | `strath_generate` | Synthesize a physically eroded terrain from preset or concise `< 1,000`-token DSL |
 | 3 | `strath_eval` | Audit slope histograms, spikes, NaNs, tileable seams, walkability & water connectivity (`autofix`) |
-| 4 | `strath_render` | Render 3D aerial view, orthographic satellite map, and 4-quadrant diagnostic PNGs |
-| 5 | `strath_export` | Export 16-bit PNG, `.r16`, Float32 `.exr`, normals, splatmaps, scatter CSV, river GeoJSON & watertight `.glb`/`.obj`/`.usda` |
+| 4 | `strath_render` | Render 3D aerial view (with optional `aa=2` 4× RGSS SSAA & true reflections), satellite map & 4-quadrant diagnostic |
+| 5 | `strath_export` | Export all 14 engine-ready files (PNG16, `.r16`, Float32 `.exr`, normals, PBR albedo, ORM, erosion masks, splatmaps, scatter CSV, river GeoJSON & watertight `.glb`/`.obj`/`.usda`) |
 
 ---
 
-## Verification & Development History
+## Verification & 30-Version Evolution
 
-- Zero-warning build & lint: `RUSTFLAGS="-D warnings" cargo test` (both GPU & `lite` CPU modes: **33/33** unit + integration tests) and `cargo clippy --all-targets -- -D warnings`.
-- Full 20-version autonomous development chronicle in [`ITERATION_LOG.md`](./ITERATION_LOG.md).
+- Dual-mode zero-warning verification: `RUSTFLAGS="-D warnings" cargo test` (both `full` GPU and `lite` `--no-default-features` CPU modes: **39/39** unit + integration tests) and dual-mode `cargo clippy --all-targets -- -D warnings`.
+- Complete 30-version local autonomous chronicle (`v0.1.0` → `v3.0.0`, 6 rounds of visual inspection) in [`ITERATION_LOG.md`](./ITERATION_LOG.md).
 
 ## License
 
