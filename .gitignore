@@ -1,6 +1,10 @@
 /target
 /out
 /bench_out
+/showcase/v1/
+/showcase/v2/
+/showcase/v3/
+/showcase/v4/
 *.r16
 *.exr
 *.glb
@@ -9,6 +13,6 @@
 *.csv
 *.geojson
 .DS_Store
-!showcase/**/*.png
-!showcase/**/*.strath
-!showcase/**/*.json
+!showcase/final/**/*.png
+!showcase/final/**/*.strath
+!showcase/final/**/*.json
