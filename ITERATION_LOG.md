@@ -213,3 +213,8 @@
   - **苏格兰高地 (`highland`)**：双级丝绸飞瀑体积水雾 + 镜面大 Loch 真实山峰瀑布倒影，审计评分 **`95/100`**。
 - 同步抽检 `canyon` 1K 烘焙 `albedo.png` 与 `erosion_masks.png`，确认马蹄湾等高层理与沟壑/冲积扇遮罩达到 AAA 引擎直用标准。
 - **验证**：39/39 单元测试与集成测试全绿、`clippy --all-targets -- -D warnings` 零警告。
+
+## `v2.9.0` — 第 6 轮河岸物理水面精修与全场景 1K/2K/4K 同机基准复测
+- **河岸水面物理修复 ([`src/tectonics.rs`](./src/tectonics.rs))**：将 `apply_canyon_river_ribbon` 升级为平滑 U 形河槽 + 渐变砂岩缓滩护岸，严格仅在 `final_z < water_surf` 处写入真实水深，彻底消除大峡谷马蹄湾转弯外侧左岸微弱贴崖水壳；同步微调 [`src/render.rs`](./src/render.rs) `alpine` 机位避开右下底边汇流口，重渲染并通过第 6 轮高清肉眼复核验收。
+- **全场景基准升级 ([`src/main.rs`](./src/main.rs) & [`BENCHMARK_REPORT.md`](./BENCHMARK_REPORT.md))**：`strath bench` 新增融合 `GpuSession` vs 分阶段端到端耗时对比，同机完整复测 1K/2K/4K 融合 GPU（提速 **6.0%–8.2%**，2K 浅水较 8 核 CPU 达 **7.9×**）、2049×2049 UE5 4×4 16 块 `513×513` 瓦片导出（**2.27s**，零接缝全水密）、14 项全资产导出与 1600×900 4× SSAA 峰值 RSS（1K **533 MiB** / 2K **1.15 GiB**），最新双档体量 `lite = 572.7 KB`、`full = 2.01 MiB`。
+- **验证**：39/39 单元测试与集成测试全绿、`clippy --all-targets -- -D warnings` 零警告。

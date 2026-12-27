@@ -5,7 +5,8 @@ use strath::erosion::{DropletConfig, ShallowWaterConfig, ThermalConfig};
 use strath::eval::{evaluate_and_autofix, evaluate_terrain};
 use strath::field::{HeightField, WorldScale};
 use strath::gpu::{
-    ComputeBackend, active_device_info, erode_droplets, erode_shallow_water, erode_thermal,
+    ComputeBackend, GpuErosionOp, active_device_info, erode_droplets, erode_fused_sequence,
+    erode_shallow_water, erode_thermal,
 };
 use strath::io::mesh::{build_rtin_lod_mesh, write_glb, write_obj, write_usda};
 use strath::io::png::write_rgb8_png;
@@ -416,8 +417,33 @@ fn cmd_bench(args: &[String]) {
         let mesh = build_rtin_lod_mesh(&hf_gpu, 4.0, 513);
         let mesh_ms = t_mesh.elapsed().as_secs_f64() * 1000.0;
 
+        // Also benchmark fused single-session GPU erosion (zero intermediate host readbacks)
+        let mut hf_fused = base.clone();
+        let t_fused = Instant::now();
+        let fused_gpu = erode_fused_sequence(
+            &mut hf_fused,
+            &[
+                GpuErosionOp::ShallowWater(ShallowWaterConfig {
+                    iterations: sw_iters,
+                    ..ShallowWaterConfig::default()
+                }),
+                GpuErosionOp::Droplets(DropletConfig {
+                    droplets,
+                    ..DropletConfig::default()
+                }),
+                GpuErosionOp::Thermal(ThermalConfig {
+                    iterations: 60,
+                    ..ThermalConfig::default()
+                }),
+            ],
+            ComputeBackend::Auto,
+        );
+        let fused_ms = t_fused.elapsed().as_secs_f64() * 1000.0;
+        let staged_total_ms = sw_ms + dr_ms + th_ms;
+
         println!(
-            "RES={sz}x{sz} | mem~{field_mem_mb:.1}MiB | ridged={init_ms:.1}ms | SW({sw_iters}it,gpu={sw_g})={sw_ms:.1}ms | Drop({droplets},gpu={dr_g})={dr_ms:.1}ms | Thermal(60it,gpu={th_g})={th_ms:.1}ms | RTIN_LOD={mesh_ms:.1}ms ({}tris)",
+            "RES={sz}x{sz} | mem~{field_mem_mb:.1}MiB | ridged={init_ms:.1}ms | SW({sw_iters}it,gpu={sw_g})={sw_ms:.1}ms | Drop({droplets},gpu={dr_g})={dr_ms:.1}ms | Thermal(60it,gpu={th_g})={th_ms:.1}ms | Staged={staged_total_ms:.1}ms vs Fused(gpu={fused_gpu})={fused_ms:.1}ms ({:.1}% faster) | RTIN_LOD={mesh_ms:.1}ms ({}tris)",
+            ((staged_total_ms - fused_ms) / staged_total_ms.max(1.0)) * 100.0,
             mesh.triangle_count()
         );
 

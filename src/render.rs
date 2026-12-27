@@ -50,10 +50,10 @@ impl AerialConfig {
                 width,
                 height,
                 // Low-flying helicopter inside the sweeping green conifer & glacial valley looking up at sunlit knife-edge snow peaks
-                cam_uv: [0.46, 1.06],
+                cam_uv: [0.42, 1.02],
                 cam_alt_m: 0.0,
                 cam_relief_ratio: 0.68,
-                look_uv: [0.50, 0.34],
+                look_uv: [0.49, 0.34],
                 look_alt_bias_m: 260.0,
                 fov_deg: 38.0,
                 sun_elev_deg: 19.0,

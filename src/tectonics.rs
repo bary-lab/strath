@@ -592,15 +592,17 @@ pub fn apply_canyon_river_ribbon(hf: &mut HeightField, cfg: CanyonMeanderConfig,
                     best_idx = idx;
                 }
             }
-            let jitter = fbm(u * 2.0, v * 2.0, noise_p) * 0.004;
+            let jitter = fbm(u * 2.0, v * 2.0, noise_p) * 0.0032;
             let d = (min_d + jitter).max(0.0);
-            if d < half_w * 1.8 {
+            let outer_bank = half_w * 2.1;
+            if d < outer_bank {
                 let i = y * w + x;
                 let water_surf = surf[best_idx];
                 let cur = hf.elevation_idx(i);
-                let bank_t = 1.0 - smoothstep(half_w * 0.75, half_w * 1.8, d);
                 if d < half_w {
-                    let depth_prof = (1.0 - (d / half_w).powi(2)).powf(0.85);
+                    // Smooth U-shaped submerged riverbed profile tapering strictly to 0 at shoreline
+                    let u_r = (d / half_w).clamp(0.0, 1.0);
+                    let depth_prof = (1.0 - u_r * u_r).powf(1.15);
                     let target_bed = water_surf - river_depth_m * depth_prof;
                     if cur > target_bed {
                         let drop = cur - target_bed;
@@ -608,14 +610,24 @@ pub fn apply_canyon_river_ribbon(hf: &mut HeightField, cfg: CanyonMeanderConfig,
                         hf.sediment[i] -= from_sed;
                         hf.bedrock[i] -= drop - from_sed;
                     }
-                    let actual_d = (water_surf - hf.elevation_idx(i)).max(0.0);
-                    hf.river_depth[i] = hf.river_depth[i].max(actual_d);
-                } else if cur > water_surf - 2.0 && cur < water_surf + 28.0 {
-                    // Smooth alluvial sandbar banks tapering naturally into canyon walls
-                    let target_bank = water_surf + (1.0 - bank_t) * 20.0;
-                    let blended = cur * (1.0 - bank_t * 0.65) + target_bank * (bank_t * 0.65);
-                    let delta = blended - cur;
-                    hf.bedrock[i] += delta;
+                } else {
+                    // Gentle tapered red-sandstone riverbank collar preventing harsh vertical cut-ins
+                    let t_bank = smoothstep(half_w, outer_bank, d);
+                    let gentle_shore = water_surf + 0.6 + t_bank.powf(1.35) * 42.0;
+                    let blend = 1.0 - t_bank;
+                    let target = cur * (1.0 - blend * 0.82) + gentle_shore * (blend * 0.82);
+                    if target < cur {
+                        let drop = cur - target;
+                        let from_sed = drop.min(hf.sediment[i]);
+                        hf.sediment[i] -= from_sed;
+                        hf.bedrock[i] -= drop - from_sed;
+                    } else {
+                        hf.bedrock[i] += target - cur;
+                    }
+                }
+                let final_z = hf.elevation_idx(i);
+                if final_z < water_surf {
+                    hf.river_depth[i] = hf.river_depth[i].max(water_surf - final_z);
                 }
             }
         }
