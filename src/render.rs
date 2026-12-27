@@ -2049,9 +2049,7 @@ mod tests {
                 tileable: false,
             },
         );
-        for v in &mut hf.bedrock {
-            *v = 120.0;
-        }
+        hf.bedrock.fill(120.0);
         let bm = compute_biomes(&hf, BiomeConfig::for_theme(BiomeTheme::Canyon));
         let features = [VolumetricFeature::Arch(ArchConfig {
             cx: 0.50,

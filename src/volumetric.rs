@@ -1149,9 +1149,7 @@ mod tests {
                 tileable: false,
             },
         );
-        for v in &mut hf.bedrock {
-            *v = 120.0;
-        }
+        hf.bedrock.fill(120.0);
         let arch = VolumetricFeature::Arch(ArchConfig {
             cx: 0.50,
             cz: 0.50,
