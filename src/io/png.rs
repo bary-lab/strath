@@ -55,6 +55,29 @@ fn encode_png_bytes(
     out
 }
 
+/// Encodes an 8-bit grayscale PNG (`color_type = 0`, `bit_depth = 8`).
+pub fn encode_gray8_png(width: usize, height: usize, samples: &[u8]) -> Vec<u8> {
+    assert_eq!(samples.len(), width * height);
+    let mut raw = Vec::with_capacity(height * (1 + width));
+    let mut prev_row = vec![0u8; width];
+    for y in 0..height {
+        let row = &samples[y * width..(y + 1) * width];
+        raw.push(2); // Filter Up
+        for (&cur, &prev) in row.iter().zip(prev_row.iter()) {
+            raw.push(cur.wrapping_sub(prev));
+        }
+        prev_row.copy_from_slice(row);
+    }
+    encode_png_bytes(width as u32, height as u32, 8, 0, &raw)
+}
+
+/// Writes an 8-bit grayscale PNG to `path`.
+pub fn write_gray8_png(path: &Path, width: usize, height: usize, samples: &[u8]) -> io::Result<()> {
+    let bytes = encode_gray8_png(width, height, samples);
+    let mut f = BufWriter::new(File::create(path)?);
+    f.write_all(&bytes)
+}
+
 /// Encodes a 16-bit big-endian grayscale PNG (`color_type = 0`, `bit_depth = 16`).
 pub fn encode_gray16_png(width: usize, height: usize, samples: &[u16]) -> Vec<u8> {
     assert_eq!(samples.len(), width * height);

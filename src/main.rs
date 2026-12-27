@@ -8,12 +8,13 @@ use strath::gpu::{
     ComputeBackend, GpuErosionOp, active_device_info, erode_droplets, erode_fused_sequence,
     erode_shallow_water, erode_thermal,
 };
-use strath::io::mesh::{build_rtin_lod_mesh, write_glb, write_obj, write_usda};
+use strath::io::html::write_html_inspector;
+use strath::io::mesh::{build_rtin_lod_mesh, build_rtin_lod_pyramid, write_glb, write_obj, write_usda};
 use strath::io::png::write_rgb8_png;
 use strath::io::raster::{
-    write_albedo_png, write_erosion_masks_png, write_exr, write_heightmap_png,
-    write_normal_map_png, write_orm_png, write_r16, write_rivers_geojson, write_scatter_csv,
-    write_splatmaps,
+    write_albedo_png, write_erosion_masks_png, write_exr, write_geotiff, write_heightmap_png,
+    write_mask_png16, write_normal_map_png, write_orm_png, write_r16, write_rivers_geojson,
+    write_scatter_csv, write_splatmaps, write_unity_raw,
 };
 use strath::mcp::McpServer;
 use strath::noise::FractalParams;
@@ -29,9 +30,10 @@ fn print_usage() {
             "  strath info\n",
             "  strath presets [--show <alpine|canyon|volcanic|highland>]\n",
             "  strath build [--preset <name> | --dsl <file>] [--res <N>] [--seed <S>] [--cpu]\n",
-            "               [--autofix] [--out <dir>] [--render] [--render-size <WxH>] [--aa <1|2>] [--export-all] [--lod-error <m>]\n",
+            "               [--autofix] [--out <dir>] [--render] [--render-size <WxH>] [--aa <1|2>]\n",
+            "               [--export-all] [--export-masks] [--html] [--lod-error <m>]\n",
             "  strath tile  [--preset <name> | --dsl <file>] [--res <N>] [--seed <S>] [--cpu]\n",
-            "               [--grid <GxG>] [--out <dir>] [--lod-error <m>] [--no-glb]\n",
+            "               [--grid <GxG>] [--lods <1..4>] [--out <dir>] [--lod-error <m>] [--no-glb]\n",
             "  strath eval  [--preset <name> | --dsl <file>] [--res <N>] [--seed <S>] [--cpu] [--autofix]\n",
             "  strath bench [--sizes 1024,2048,4096] [--iters 200] [--droplets 250000] [--cpu-compare]\n",
             "  strath mcp\n"
@@ -106,6 +108,8 @@ fn cmd_build(args: &[String]) {
     let do_autofix = has_flag(args, "--autofix");
     let do_render = has_flag(args, "--render") || has_flag(args, "--export-all");
     let do_export_all = has_flag(args, "--export-all");
+    let do_export_masks = has_flag(args, "--export-masks") || do_export_all;
+    let do_html = has_flag(args, "--html");
     let lod_err = flag_val(args, "--lod-error")
         .and_then(|s| s.parse::<f32>().ok())
         .unwrap_or(4.5);
@@ -167,7 +171,9 @@ fn cmd_build(args: &[String]) {
     if do_export_all {
         let t_exp = Instant::now();
         write_r16(&dir.join("height16.r16"), &pkg.field).expect("write r16");
+        write_unity_raw(&dir.join("height16_unity.raw"), &pkg.field).expect("write unity raw");
         write_exr(&dir.join("height32.exr"), &pkg.field).expect("write exr");
+        write_geotiff(&dir.join("height32.tif"), &pkg.field).expect("write geotiff");
         write_normal_map_png(&dir.join("normal.png"), &pkg.field).expect("write normal");
         write_albedo_png(&dir.join("albedo.png"), &pkg.field, &pkg.biomes).expect("write albedo");
         write_orm_png(&dir.join("orm.png"), &pkg.field, &pkg.biomes).expect("write orm");
@@ -179,26 +185,41 @@ fn cmd_build(args: &[String]) {
         write_rivers_geojson(&dir.join("rivers.geojson"), &pkg.hydrology.rivers, &pkg.field)
             .expect("write rivers");
 
-        let mesh0 = build_rtin_lod_mesh(&pkg.field, lod_err, 513);
-        let mesh1 = build_rtin_lod_mesh(&pkg.field, lod_err * 3.0, 513);
-        let mesh2 = build_rtin_lod_mesh(&pkg.field, lod_err * 8.0, 513);
-        mesh0.verify_watertight().expect("LOD0 watertight check failed");
-        mesh1.verify_watertight().expect("LOD1 watertight check failed");
-        mesh2.verify_watertight().expect("LOD2 watertight check failed");
-
-        write_glb(&dir.join("terrain_lod0.glb"), &mesh0).expect("write lod0 glb");
-        write_glb(&dir.join("terrain_lod1.glb"), &mesh1).expect("write lod1 glb");
-        write_glb(&dir.join("terrain_lod2.glb"), &mesh2).expect("write lod2 glb");
+        let [mesh0, mesh1, mesh2, mesh3] = build_rtin_lod_pyramid(&pkg.field, lod_err, 513, true);
+        for (lvl, m) in [&mesh0, &mesh1, &mesh2, &mesh3].iter().enumerate() {
+            m.verify_watertight()
+                .unwrap_or_else(|e| panic!("LOD{lvl} watertight check failed: {e}"));
+            write_glb(&dir.join(format!("terrain_lod{lvl}.glb")), m).expect("write lod glb");
+        }
         write_obj(&dir.join("terrain_lod0.obj"), &mesh0).expect("write obj");
         write_usda(&dir.join("terrain_lod0.usda"), &mesh0).expect("write usda");
 
         mesh_summary = format!(
-            " | export={:.1}ms LOD0={}tris LOD1={}tris LOD2={}tris (watertight)",
+            " | export={:.1}ms LOD0={}tris LOD1={}tris LOD2={}tris LOD3={}tris (watertight)",
             t_exp.elapsed().as_secs_f64() * 1000.0,
             mesh0.triangle_count(),
             mesh1.triangle_count(),
-            mesh2.triangle_count()
+            mesh2.triangle_count(),
+            mesh3.triangle_count()
         );
+    }
+
+    if do_export_masks && !pkg.masks.is_empty() {
+        let mask_dir = dir.join("masks");
+        std::fs::create_dir_all(&mask_dir).expect("create masks dir");
+        for (name, mf) in &pkg.masks.masks {
+            let safe_name: String = name
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                .collect();
+            write_mask_png16(&mask_dir.join(format!("{safe_name}.png")), mf)
+                .expect("write named mask png16");
+        }
+    }
+
+    if do_html {
+        write_html_inspector(&dir.join("inspector.html"), &pkg, &report)
+            .expect("write inspector.html");
     }
 
     let mut render_summary = String::new();
@@ -258,6 +279,10 @@ fn cmd_tile(args: &[String]) {
     let lod_err = flag_val(args, "--lod-error")
         .and_then(|s| s.parse::<f32>().ok())
         .unwrap_or(4.5);
+    let lod_levels = flag_val(args, "--lods")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(4)
+        .clamp(1, 4);
     let (gx, gy) = flag_val(args, "--grid")
         .and_then(|s| {
             if let Some((a, b)) = s.split_once('x') {
@@ -292,6 +317,7 @@ fn cmd_tile(args: &[String]) {
         grid_x: gx,
         grid_y: gy,
         lod_error_m: lod_err,
+        lod_levels,
         export_r16: true,
         export_png: true,
         export_glb: !no_glb,

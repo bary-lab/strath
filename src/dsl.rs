@@ -6,7 +6,7 @@
 
 use crate::biome::{
     BiomeConfig, BiomeMap, BiomeTheme, ScatterConfig, ScatterInstance, compute_biomes,
-    scatter_vegetation,
+    scatter_vegetation_masked,
 };
 use crate::erosion::{
     CoastalConfig, DropletConfig, GlacialConfig, ShallowWaterConfig, ThermalConfig, WindConfig,
@@ -18,6 +18,10 @@ use crate::gpu::{
 use crate::hydrology::{HydrologyConfig, HydrologyResult, solve_hydrology};
 use crate::io::dem::{DemFormat, DemImportConfig, import_dem_file};
 use crate::level::{PlateauConfig, SplineFlattenConfig, apply_flatten_spline, apply_stamp_plateau};
+use crate::mask::{
+    CurvatureMode, MaskCombineOp, MaskRegister, apply_hardness_mask, mask_blur, mask_cavity,
+    mask_combine, mask_curvature, mask_flow, mask_height, mask_slope,
+};
 use crate::noise::FractalParams;
 use crate::tectonics::{
     BlendMode, CanyonMeanderConfig, LochConfig, StrataConfig, TectonicConfig, VolcanoConfig,
@@ -50,6 +54,7 @@ pub struct TerrainPackage {
     pub biomes: BiomeMap,
     pub hydrology: HydrologyResult,
     pub scatter: Vec<ScatterInstance>,
+    pub masks: MaskRegister,
     pub theme: BiomeTheme,
     pub backend_name: String,
     pub used_gpu: bool,
@@ -173,8 +178,13 @@ fn split_stage_tokens(seg: &str) -> Result<Vec<String>, String> {
                 in_quotes = !in_quotes;
             }
             '\\' if in_quotes => {
-                if let Some(esc) = chars.next() {
-                    cur.push(esc);
+                // Only escape `\"` and `\\` so Windows file paths like `C:\Users\...\dem.asc` stay intact
+                if matches!(chars.peek(), Some('"' | '\\')) {
+                    if let Some(esc) = chars.next() {
+                        cur.push(esc);
+                    }
+                } else {
+                    cur.push('\\');
                 }
             }
             c if c.is_whitespace() && !in_quotes => {
@@ -355,8 +365,51 @@ pub fn execute_pipeline(
     let mut biome_cfg: Option<BiomeConfig> = None;
     let mut hydro_res: Option<HydrologyResult> = None;
     let mut scatter_cfg: Option<ScatterConfig> = None;
+    let mut scatter_mask_spec: Option<String> = None;
+    let mut masks = MaskRegister::new();
     let mut used_gpu = false;
     let mut stage_timings_ms = Vec::new();
+
+    let resolve_mask = |reg: &MaskRegister, spec: &str| -> Result<Vec<f32>, String> {
+        let (invert, name) = match spec.strip_prefix('!') {
+            Some(n) => (true, n),
+            None => (false, spec),
+        };
+        let mf = reg
+            .get(name)
+            .ok_or_else(|| format!("unknown mask `{name}` (define it with mask_* first)"))?;
+        if invert {
+            Ok(mf.values.iter().map(|&v| (1.0 - v).clamp(0.0, 1.0)).collect())
+        } else {
+            Ok(mf.values.clone())
+        }
+    };
+
+    struct FieldSnapshot {
+        bedrock: Vec<f32>,
+        sediment: Vec<f32>,
+        wear: Vec<f32>,
+        deposition: Vec<f32>,
+        glacial: Vec<f32>,
+    }
+    let take_snapshot = |hf: &HeightField| FieldSnapshot {
+        bedrock: hf.bedrock.clone(),
+        sediment: hf.sediment.clone(),
+        wear: hf.wear.clone(),
+        deposition: hf.deposition.clone(),
+        glacial: hf.glacial.clone(),
+    };
+    let blend_snapshot = |hf: &mut HeightField, snap: FieldSnapshot, w_mask: &[f32]| {
+        for (i, &mv) in w_mask.iter().enumerate().take(hf.len()) {
+            let m = mv.clamp(0.0, 1.0);
+            hf.bedrock[i] = snap.bedrock[i] + (hf.bedrock[i] - snap.bedrock[i]) * m;
+            hf.sediment[i] = (snap.sediment[i] + (hf.sediment[i] - snap.sediment[i]) * m).max(0.0);
+            hf.wear[i] = (snap.wear[i] + (hf.wear[i] - snap.wear[i]) * m).max(0.0);
+            hf.deposition[i] =
+                (snap.deposition[i] + (hf.deposition[i] - snap.deposition[i]) * m).max(0.0);
+            hf.glacial[i] = (snap.glacial[i] + (hf.glacial[i] - snap.glacial[i]) * m).max(0.0);
+        }
+    };
 
     let mut pending_gpu_ops: Vec<GpuErosionOp> = Vec::new();
     let flush_gpu_ops = |hf: &mut HeightField,
@@ -380,76 +433,232 @@ pub fn execute_pipeline(
             "seed",
             base_seed.wrapping_add((stage_idx as u32).wrapping_mul(131)),
         );
-        // Coalesce consecutive GPU-accelerable erosion ops into a single zero-roundtrip VRAM session
-        match st.op.as_str() {
-            "erode_sw" => {
-                pending_gpu_ops.push(GpuErosionOp::ShallowWater(ShallowWaterConfig {
-                    iterations: get_u32(&st.args, "iters", 220),
-                    dt: get_f32(&st.args, "dt", 0.035),
-                    rain_rate: get_f32(&st.args, "rain", 0.018),
-                    evaporation: get_f32(&st.args, "evap", 0.016),
-                    capacity: get_f32(&st.args, "kc", 4.2),
-                    erosion_rate: get_f32(&st.args, "ks", 0.36),
-                    deposition_rate: get_f32(&st.args, "kd", 0.30),
-                    ..ShallowWaterConfig::default()
-                }));
-                continue;
-            }
-            "erode_drop" => {
-                pending_gpu_ops.push(GpuErosionOp::Droplets(DropletConfig {
-                    droplets: get_u32(&st.args, "count", 200_000),
-                    max_lifetime: get_u32(&st.args, "life", 72),
-                    radius: get_usize(&st.args, "radius", 3),
-                    inertia: get_f32(&st.args, "inertia", 0.28),
-                    capacity: get_f32(&st.args, "cap", 6.8),
-                    erode_speed: get_f32(&st.args, "erode", 0.28),
-                    deposit_speed: get_f32(&st.args, "deposit", 0.28),
-                    seed: stage_seed as u64,
-                    ..DropletConfig::default()
-                }));
-                continue;
-            }
-            "thermal" => {
-                pending_gpu_ops.push(GpuErosionOp::Thermal(ThermalConfig {
-                    iterations: get_u32(&st.args, "iters", 75),
-                    talus_angle_deg: get_f32(&st.args, "talus", 33.0),
-                    bedrock_angle_deg: get_f32(&st.args, "rock", 52.0),
-                    rate: get_f32(&st.args, "rate", 0.35),
-                }));
-                continue;
-            }
-            "erode_glacial" => {
-                pending_gpu_ops.push(GpuErosionOp::Glacial(GlacialConfig {
-                    snowline_m: get_f32(&st.args, "snowline", 1600.0),
-                    strength: get_f32(&st.args, "strength", 0.8),
-                    iterations: get_u32(&st.args, "iters", 25),
-                }));
-                continue;
-            }
-            "erode_coastal" => {
-                pending_gpu_ops.push(GpuErosionOp::Coastal(CoastalConfig {
-                    wave_band_m: get_f32(&st.args, "band", 32.0),
-                    strength: get_f32(&st.args, "strength", 0.7),
-                    iterations: get_u32(&st.args, "iters", 20),
-                }));
-                continue;
-            }
-            "erode_wind" => {
-                pending_gpu_ops.push(GpuErosionOp::Wind(WindConfig {
-                    iterations: get_u32(&st.args, "iters", 30),
-                    azimuth_deg: get_f32(&st.args, "azimuth", 315.0),
-                    strength: get_f32(&st.args, "strength", 0.38),
-                    carry_cells: get_f32(&st.args, "carry", 1.6),
-                }));
-                continue;
-            }
-            _ => {
+        let stage_mask_spec = st.args.get("mask").cloned();
+
+        // Coalesce consecutive unmasked GPU-accelerable erosion ops into a single zero-roundtrip VRAM session
+        let parsed_gpu_op = match st.op.as_str() {
+            "erode_sw" => Some(GpuErosionOp::ShallowWater(ShallowWaterConfig {
+                iterations: get_u32(&st.args, "iters", 220),
+                dt: get_f32(&st.args, "dt", 0.035),
+                rain_rate: get_f32(&st.args, "rain", 0.018),
+                evaporation: get_f32(&st.args, "evap", 0.016),
+                capacity: get_f32(&st.args, "kc", 4.2),
+                erosion_rate: get_f32(&st.args, "ks", 0.36),
+                deposition_rate: get_f32(&st.args, "kd", 0.30),
+                ..ShallowWaterConfig::default()
+            })),
+            "erode_drop" => Some(GpuErosionOp::Droplets(DropletConfig {
+                droplets: get_u32(&st.args, "count", 200_000),
+                max_lifetime: get_u32(&st.args, "life", 72),
+                radius: get_usize(&st.args, "radius", 3),
+                inertia: get_f32(&st.args, "inertia", 0.28),
+                capacity: get_f32(&st.args, "cap", 6.8),
+                erode_speed: get_f32(&st.args, "erode", 0.28),
+                deposit_speed: get_f32(&st.args, "deposit", 0.28),
+                seed: stage_seed as u64,
+                ..DropletConfig::default()
+            })),
+            "thermal" => Some(GpuErosionOp::Thermal(ThermalConfig {
+                iterations: get_u32(&st.args, "iters", 75),
+                talus_angle_deg: get_f32(&st.args, "talus", 33.0),
+                bedrock_angle_deg: get_f32(&st.args, "rock", 52.0),
+                rate: get_f32(&st.args, "rate", 0.35),
+            })),
+            "erode_glacial" => Some(GpuErosionOp::Glacial(GlacialConfig {
+                snowline_m: get_f32(&st.args, "snowline", 1600.0),
+                strength: get_f32(&st.args, "strength", 0.8),
+                iterations: get_u32(&st.args, "iters", 25),
+            })),
+            "erode_coastal" => Some(GpuErosionOp::Coastal(CoastalConfig {
+                wave_band_m: get_f32(&st.args, "band", 32.0),
+                strength: get_f32(&st.args, "strength", 0.7),
+                iterations: get_u32(&st.args, "iters", 20),
+            })),
+            "erode_wind" => Some(GpuErosionOp::Wind(WindConfig {
+                iterations: get_u32(&st.args, "iters", 30),
+                azimuth_deg: get_f32(&st.args, "azimuth", 315.0),
+                strength: get_f32(&st.args, "strength", 0.38),
+                carry_cells: get_f32(&st.args, "carry", 1.6),
+            })),
+            _ => None,
+        };
+
+        if let Some(gpu_op) = parsed_gpu_op {
+            if let Some(ref mspec) = stage_mask_spec {
                 flush_gpu_ops(&mut hf, &mut pending_gpu_ops, &mut used_gpu, &mut stage_timings_ms);
+                let mask_vals = resolve_mask(&masks, mspec)?;
+                let snap = take_snapshot(&hf);
+                let tm = Instant::now();
+                let g = erode_fused_sequence(&mut hf, &[gpu_op], backend_pref);
+                used_gpu |= g;
+                blend_snapshot(&mut hf, snap, &mask_vals);
+                stage_timings_ms.push((
+                    format!("{}[masked]", st.op),
+                    tm.elapsed().as_secs_f64() * 1000.0,
+                ));
+            } else {
+                pending_gpu_ops.push(gpu_op);
             }
+            continue;
+        } else {
+            flush_gpu_ops(&mut hf, &mut pending_gpu_ops, &mut used_gpu, &mut stage_timings_ms);
         }
+
+        let op_uses_stage_mask = matches!(
+            st.op.as_str(),
+            "import_dem"
+                | "ridged"
+                | "swiss"
+                | "fbm"
+                | "warp"
+                | "tectonic"
+                | "strata"
+                | "volcano"
+                | "canyon"
+                | "canyon_river"
+                | "glacial_valley"
+                | "fjord"
+                | "island"
+                | "highland"
+                | "loch"
+                | "normalize"
+                | "flatten_spline"
+                | "stamp_plateau"
+        );
+        let active_mask = if op_uses_stage_mask {
+            match stage_mask_spec.as_deref() {
+                Some(mspec) => Some((take_snapshot(&hf), resolve_mask(&masks, mspec)?)),
+                None => None,
+            }
+        } else {
+            None
+        };
+
         let t0 = Instant::now();
         match st.op.as_str() {
             "world" => {}
+            "mask_height" => {
+                let out_name = st
+                    .args
+                    .get("out")
+                    .cloned()
+                    .unwrap_or_else(|| "height".to_string());
+                let lo = get_f32(&st.args, "min", 0.0);
+                let hi = get_f32(&st.args, "max", hf.scale.max_elevation_m);
+                let falloff = get_f32(&st.args, "falloff", 100.0);
+                masks.insert(out_name, mask_height(&hf, lo, hi, falloff));
+            }
+            "mask_slope" => {
+                let out_name = st
+                    .args
+                    .get("out")
+                    .cloned()
+                    .unwrap_or_else(|| "slope".to_string());
+                let lo = get_opt_f32(&st.args, "min_deg")
+                    .or_else(|| get_opt_f32(&st.args, "min"))
+                    .unwrap_or(20.0);
+                let hi = get_opt_f32(&st.args, "max_deg")
+                    .or_else(|| get_opt_f32(&st.args, "max"))
+                    .unwrap_or(90.0);
+                let falloff = get_f32(&st.args, "falloff", 6.0);
+                masks.insert(out_name, mask_slope(&hf, lo, hi, falloff));
+            }
+            "mask_curvature" => {
+                let out_name = st
+                    .args
+                    .get("out")
+                    .cloned()
+                    .unwrap_or_else(|| "curvature".to_string());
+                let mode = st
+                    .args
+                    .get("mode")
+                    .and_then(|s| CurvatureMode::from_str_name(s))
+                    .unwrap_or(CurvatureMode::Convex);
+                let strength = get_f32(&st.args, "strength", 1.5);
+                masks.insert(out_name, mask_curvature(&hf, mode, strength));
+            }
+            "mask_flow" => {
+                let out_name = st
+                    .args
+                    .get("out")
+                    .cloned()
+                    .unwrap_or_else(|| "flow".to_string());
+                let threshold = get_f32(&st.args, "threshold", 80.0);
+                let falloff = get_f32(&st.args, "falloff", threshold * 0.5);
+                masks.insert(out_name, mask_flow(&hf, threshold, falloff));
+            }
+            "mask_cavity" => {
+                let out_name = st
+                    .args
+                    .get("out")
+                    .cloned()
+                    .unwrap_or_else(|| "cavity".to_string());
+                let radius = get_usize(&st.args, "radius", 5);
+                let strength = get_f32(&st.args, "strength", 1.2);
+                masks.insert(out_name, mask_cavity(&hf, radius, strength));
+            }
+            "mask_combine" => {
+                let a_name = st
+                    .args
+                    .get("a")
+                    .ok_or_else(|| "mask_combine requires `a=<mask>`".to_string())?;
+                let op_str = st
+                    .args
+                    .get("op")
+                    .ok_or_else(|| "mask_combine requires `op=mul|add|sub|min|max|invert`".to_string())?;
+                let op = MaskCombineOp::from_str_name(op_str)
+                    .ok_or_else(|| format!("unknown mask_combine op `{op_str}`"))?;
+                let out_name = st
+                    .args
+                    .get("out")
+                    .cloned()
+                    .unwrap_or_else(|| a_name.clone());
+                let a_mask = masks
+                    .get(a_name)
+                    .ok_or_else(|| format!("unknown mask `{a_name}`"))?;
+                let b_mask = match st.args.get("b") {
+                    Some(bn) => Some(
+                        masks
+                            .get(bn)
+                            .ok_or_else(|| format!("unknown mask `{bn}`"))?,
+                    ),
+                    None => None,
+                };
+                let combined = mask_combine(a_mask, b_mask, op)?;
+                masks.insert(out_name, combined);
+            }
+            "mask_blur" => {
+                let src_name = st
+                    .args
+                    .get("src")
+                    .or_else(|| st.args.get("mask"))
+                    .ok_or_else(|| "mask_blur requires `src=<mask>`".to_string())?;
+                let out_name = st
+                    .args
+                    .get("out")
+                    .cloned()
+                    .unwrap_or_else(|| src_name.clone());
+                let radius = get_usize(&st.args, "radius", 3);
+                let src = masks
+                    .get(src_name)
+                    .ok_or_else(|| format!("unknown mask `{src_name}`"))?;
+                masks.insert(out_name, mask_blur(src, radius));
+            }
+            "apply_hardness" => {
+                let mspec = st
+                    .args
+                    .get("mask")
+                    .ok_or_else(|| "apply_hardness requires `mask=<name>`".to_string())?;
+                let vals = resolve_mask(&masks, mspec)?;
+                let min_h = get_f32(&st.args, "min", 0.15);
+                let max_h = get_f32(&st.args, "max", 0.92);
+                let mf = crate::mask::MaskField {
+                    width: hf.width,
+                    height: hf.height,
+                    values: vals,
+                };
+                apply_hardness_mask(&mut hf, &mf, min_h, max_h);
+            }
             "import_dem" => {
                 let path_str = st
                     .args
@@ -464,6 +673,7 @@ pub fn execute_pipeline(
                     Some("png") => DemFormat::Png,
                     Some("r16") | Some("raw") => DemFormat::Raw16,
                     Some("asc") | Some("ascii") | Some("esri") => DemFormat::EsriAscii,
+                    Some("tif") | Some("tiff") | Some("geotiff") => DemFormat::GeoTiff,
                     _ => DemFormat::Auto,
                 };
                 let cfg = DemImportConfig {
@@ -718,10 +928,14 @@ pub fn execute_pipeline(
                     max_slope_deg: get_f32(&st.args, "max_slope", 33.0),
                     seed: stage_seed as u64,
                 });
+                scatter_mask_spec = stage_mask_spec.clone();
             }
             other => {
                 return Err(format!("unknown DSL stage `{other}`"));
             }
+        }
+        if let Some((snap, mask_vals)) = active_mask {
+            blend_snapshot(&mut hf, snap, &mask_vals);
         }
         stage_timings_ms.push((st.op.clone(), t0.elapsed().as_secs_f64() * 1000.0));
     }
@@ -737,8 +951,17 @@ pub fn execute_pipeline(
     let biomes = compute_biomes(&hf, b_cfg);
     stage_timings_ms.push(("compute_biomes".into(), t_b.elapsed().as_secs_f64() * 1000.0));
 
+    let scatter_mask_vals = match scatter_mask_spec.as_deref() {
+        Some(mspec) => Some(resolve_mask(&masks, mspec)?),
+        None => None,
+    };
     let t_s = Instant::now();
-    let scatter = scatter_vegetation(&hf, &biomes, scatter_cfg.unwrap_or_default());
+    let scatter = scatter_vegetation_masked(
+        &hf,
+        &biomes,
+        scatter_cfg.unwrap_or_default(),
+        scatter_mask_vals.as_deref(),
+    );
     stage_timings_ms.push(("scatter_exec".into(), t_s.elapsed().as_secs_f64() * 1000.0));
 
     Ok(TerrainPackage {
@@ -746,6 +969,7 @@ pub fn execute_pipeline(
         biomes,
         hydrology,
         scatter,
+        masks,
         theme,
         backend_name: format!("{} ({})", dev.name, dev.backend),
         used_gpu,
@@ -826,5 +1050,30 @@ NODATA_value -9999
             pkg.stage_timings_ms
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dsl_named_mask_graph_modulates_tectonics_hardness_erosion_and_scatter() {
+        let dsl = "world res=64 size=2048 max_h=1800 sea=0 seed=19 \
+            | ridged freq=1.8 oct=6 sharp=2.2 amp=1500 mode=replace \
+            | mask_height min=750 max=1800 falloff=150 out=high_zone \
+            | mask_slope min_deg=22 max_deg=85 falloff=6 out=steep_zone \
+            | mask_curvature mode=convex strength=1.5 out=ridge_mask \
+            | mask_cavity radius=4 strength=1.2 out=cavity_mask \
+            | mask_combine a=high_zone b=steep_zone op=mul out=cliff_mask \
+            | mask_blur src=cliff_mask radius=2 out=cliff_soft \
+            | apply_hardness mask=cliff_soft min=0.15 max=0.95 \
+            | swiss freq=4.0 oct=4 amp=180 mode=add mask=ridge_mask \
+            | thermal iters=18 talus=31 rock=50 mask=cavity_mask \
+            | hydro fill_lakes=false \
+            | mask_flow threshold=20 out=river_mask \
+            | biome theme=alpine \
+            | scatter min_dist=32 max=2000 mask=!cliff_soft";
+        let pipe = parse_dsl(dsl).unwrap();
+        let pkg = execute_pipeline(&pipe, ComputeBackend::Auto, Some(64)).unwrap();
+        assert_eq!(pkg.field.count_non_finite(), 0);
+        assert_eq!(pkg.masks.len(), 7);
+        assert!(pkg.masks.get("cliff_soft").is_some());
+        assert!(pkg.masks.get("river_mask").is_some());
     }
 }

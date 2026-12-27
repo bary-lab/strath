@@ -78,7 +78,16 @@ impl TerrainMesh {
 
 /// Builds a watertight RTIN adaptive LOD mesh from `hf` with guaranteed vertical error `<= max_error_m`.
 /// `max_grid` caps the `(2^k + 1)` RTIN base resolution (e.g. `257`, `513`, `1025`).
-pub fn build_rtin_lod_mesh(hf: &HeightField, max_error_m: f32, max_grid: usize) -> TerrainMesh {
+///
+/// When `lock_boundary` is `true`, all four outer domain boundaries are forced to full `grid`
+/// resolution with upward RTIN error propagation, guaranteeing **zero cracks between adjacent
+/// tiles even when stitched at mixed LOD levels** (e.g., `LOD0` next to `LOD3`).
+pub fn build_rtin_lod_mesh_constrained(
+    hf: &HeightField,
+    max_error_m: f32,
+    max_grid: usize,
+    lock_boundary: bool,
+) -> TerrainMesh {
     // Choose highest (2^k + 1) <= min(max(hf.width, hf.height), max_grid), clamped to [17, 1025]
     let target = hf.width.max(hf.height).min(max_grid).max(17);
     let mut pow2 = 16usize;
@@ -87,14 +96,36 @@ pub fn build_rtin_lod_mesh(hf: &HeightField, max_error_m: f32, max_grid: usize) 
     }
     let grid = pow2 + 1; // 2^k + 1
 
-    // Resample terrain cleanly onto `(grid × grid)`
+    // Resample terrain cleanly onto `(grid × grid)` with exact boundary endpoint preservation
     let mut terrain = vec![0.0f32; grid * grid];
     let sx = (hf.width - 1) as f32 / (grid - 1) as f32;
     let sy = (hf.height - 1) as f32 / (grid - 1) as f32;
     for y in 0..grid {
+        let fy = if y == grid - 1 {
+            (hf.height - 1) as f32
+        } else {
+            y as f32 * sy
+        };
+        let y0 = (fy.floor() as usize).min(hf.height - 1);
+        let y1 = (y0 + 1).min(hf.height - 1);
+        let ty = fy - y0 as f32;
         for x in 0..grid {
-            let (h, _, _) = hf.sample_height_and_grad(x as f32 * sx, y as f32 * sy);
-            terrain[y * grid + x] = h;
+            let fx = if x == grid - 1 {
+                (hf.width - 1) as f32
+            } else {
+                x as f32 * sx
+            };
+            let x0 = (fx.floor() as usize).min(hf.width - 1);
+            let x1 = (x0 + 1).min(hf.width - 1);
+            let tx = fx - x0 as f32;
+            let h00 = hf.elevation(x0, y0);
+            let h10 = hf.elevation(x1, y0);
+            let h01 = hf.elevation(x0, y1);
+            let h11 = hf.elevation(x1, y1);
+            terrain[y * grid + x] = h00 * (1.0 - tx) * (1.0 - ty)
+                + h10 * tx * (1.0 - ty)
+                + h01 * (1.0 - tx) * ty
+                + h11 * tx * ty;
         }
     }
 
@@ -145,6 +176,11 @@ pub fn build_rtin_lod_mesh(hf: &HeightField, max_error_m: f32, max_grid: usize) 
         let interpolated = 0.5 * (terrain[ay * grid + ax] + terrain[by * grid + bx]);
         let mid_idx = my * grid + mx;
         let mut err = (terrain[mid_idx] - interpolated).abs();
+
+        // Constrain all 4 outer boundary edges to exact shared-grid resolution across all LODs
+        if lock_boundary && (mx == 0 || mx == pow2 || my == 0 || my == pow2) {
+            err = f32::INFINITY;
+        }
 
         if i < num_parent_triangles {
             // Propagate children midpoint errors so subdivision is strictly monotonic & crack-free
@@ -264,6 +300,29 @@ pub fn build_rtin_lod_mesh(hf: &HeightField, max_error_m: f32, max_grid: usize) 
         grid_size: grid,
         max_error_m,
     }
+}
+
+/// Builds a watertight RTIN adaptive LOD mesh from `hf` with guaranteed vertical error `<= max_error_m`.
+pub fn build_rtin_lod_mesh(hf: &HeightField, max_error_m: f32, max_grid: usize) -> TerrainMesh {
+    build_rtin_lod_mesh_constrained(hf, max_error_m, max_grid, false)
+}
+
+/// Builds a 4-level watertight RTIN LOD pyramid (`LOD0`, `LOD1`, `LOD2`, `LOD3`) with error
+/// thresholds `[1×, 2.5×, 6×, 14×] * base_error_m`. When `lock_boundary` is `true`, all 4 LOD
+/// levels share identical boundary vertex chains for crack-free mixed-LOD open-world tile stitching.
+pub fn build_rtin_lod_pyramid(
+    hf: &HeightField,
+    base_error_m: f32,
+    max_grid: usize,
+    lock_boundary: bool,
+) -> [TerrainMesh; 4] {
+    let e = base_error_m.max(0.1);
+    [
+        build_rtin_lod_mesh_constrained(hf, e, max_grid, lock_boundary),
+        build_rtin_lod_mesh_constrained(hf, e * 2.5, max_grid, lock_boundary),
+        build_rtin_lod_mesh_constrained(hf, e * 6.0, max_grid, lock_boundary),
+        build_rtin_lod_mesh_constrained(hf, e * 14.0, max_grid, lock_boundary),
+    ]
 }
 
 /// Writes Wavefront `.obj` mesh.
@@ -529,5 +588,50 @@ mod tests {
         assert!(usda_text.starts_with("#usda 1.0"));
         assert!(usda_text.contains("def Mesh \"Terrain\""));
         assert!(obj_text.contains("v ") && obj_text.contains("f "));
+    }
+
+    #[test]
+    fn multi_lod_pyramid_has_zero_mixed_lod_tile_cracks() {
+        use crate::tiling::extract_tile_field;
+
+        let mut hf = HeightField::new(129, 129, WorldScale::default());
+        apply_ridged(&mut hf, FractalParams::default(), 2.3, 2200.0, BlendMode::Replace);
+
+        let left_tile = extract_tile_field(&hf, 0, 64, 0, 64);
+        let right_tile = extract_tile_field(&hf, 64, 128, 0, 64);
+
+        let left_lods = build_rtin_lod_pyramid(&left_tile, 2.0, 65, true);
+        let right_lods = build_rtin_lod_pyramid(&right_tile, 2.0, 65, true);
+
+        for (lvl, m) in left_lods.iter().enumerate() {
+            m.verify_watertight()
+                .unwrap_or_else(|e| panic!("left LOD{lvl} not watertight: {e}"));
+        }
+        for (lvl, m) in right_lods.iter().enumerate() {
+            m.verify_watertight()
+                .unwrap_or_else(|e| panic!("right LOD{lvl} not watertight: {e}"));
+        }
+        // Strictly monotonic simplification across LOD0 -> LOD3
+        assert!(left_lods[0].triangle_count() > left_lods[3].triangle_count());
+
+        // Compare right boundary of Left Tile LOD0 against left boundary of Right Tile LOD3!
+        let collect_edge = |m: &TerrainMesh, target_u: f32| -> Vec<(i32, i32)> {
+            let mut pts: Vec<(i32, i32)> = m
+                .uvs
+                .iter()
+                .zip(m.positions.iter())
+                .filter(|(uv, _)| (uv[0] - target_u).abs() < 1e-4)
+                .map(|(uv, pos)| ((uv[1] * 10000.0).round() as i32, (pos[1] * 100.0).round() as i32))
+                .collect();
+            pts.sort();
+            pts
+        };
+        let edge_left_lod0 = collect_edge(&left_lods[0], 1.0);
+        let edge_right_lod3 = collect_edge(&right_lods[3], 0.0);
+        assert_eq!(edge_left_lod0.len(), 65, "boundary must have all 65 constrained vertices");
+        assert_eq!(
+            edge_left_lod0, edge_right_lod3,
+            "mixed-LOD tile boundary vertices must match 1-to-1 with zero cracks"
+        );
     }
 }

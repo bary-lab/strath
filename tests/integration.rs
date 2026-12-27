@@ -289,3 +289,87 @@ fn real_world_dem_import_level_design_and_6op_fused_gpu_pipeline() {
     lod.verify_watertight().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v32_mask_graph_geotiff_unity_raw_multi_lod_and_html_inspector_cli() {
+    let bin = env!("CARGO_BIN_EXE_strath");
+    let dir = std::env::temp_dir().join("strath_integration_v32_cli");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let dsl_path = dir.join("masked_world.strath");
+    let dsl = "\
+world res=64 size=2048 max_h=1600 sea=0 seed=23
+| ridged freq=1.8 oct=5 sharp=2.2 amp=1400 mode=replace
+| mask_height min=650 max=1600 falloff=150 out=alpine_zone
+| mask_slope min_deg=24 max_deg=85 falloff=6 out=cliff_zone
+| mask_combine a=alpine_zone b=cliff_zone op=mul out=alpine_cliff
+| mask_blur src=alpine_cliff radius=2 out=cliff_soft
+| apply_hardness mask=cliff_soft min=0.15 max=0.95
+| swiss freq=4.5 oct=4 amp=140 mode=add mask=alpine_zone
+| thermal iters=12 talus=32 rock=50
+| hydro fill_lakes=false
+| biome theme=alpine
+| scatter min_dist=36 max=1000 mask=!cliff_soft
+";
+    std::fs::write(&dsl_path, dsl).unwrap();
+
+    let out_dir = dir.join("out");
+    let status = Command::new(bin)
+        .args([
+            "build",
+            "--dsl",
+            dsl_path.to_str().unwrap(),
+            "--res",
+            "64",
+            "--export-all",
+            "--export-masks",
+            "--html",
+            "--render-size",
+            "320x180",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        status.status.success(),
+        "strath build failed: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+
+    // Verify all v3.2.0 outputs exist and are non-empty
+    for rel in [
+        "height32.tif",
+        "height16_unity.raw",
+        "terrain_lod0.glb",
+        "terrain_lod1.glb",
+        "terrain_lod2.glb",
+        "terrain_lod3.glb",
+        "inspector.html",
+        "masks/alpine_zone.png",
+        "masks/cliff_soft.png",
+    ] {
+        let p = out_dir.join(rel);
+        assert!(p.exists(), "missing expected v3.2.0 export: {rel}");
+        assert!(std::fs::metadata(&p).unwrap().len() > 64);
+    }
+
+    // Verify exported GeoTIFF can be directly re-imported by `import_dem`!
+    let tif_path = out_dir.join("height32.tif");
+    let reimport_dsl = format!(
+        "world res=64 size=2048 max_h=1600 sea=0 | import_dem path=\"{}\"",
+        tif_path.display()
+    );
+    let pipe = parse_dsl(&reimport_dsl).unwrap();
+    let pkg = execute_pipeline(&pipe, ComputeBackend::Cpu, Some(64)).unwrap();
+    assert_eq!(pkg.field.count_non_finite(), 0);
+    let (lo, hi) = pkg.field.elevation_range();
+    assert!(hi - lo > 400.0, "reimported GeoTIFF lost relief: {lo}..{hi}");
+
+    let html = std::fs::read_to_string(out_dir.join("inspector.html")).unwrap();
+    assert!(html.contains("alpine_cliff"));
+    assert!(html.contains("Elevation Cross-Section Profiler"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

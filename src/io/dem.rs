@@ -4,6 +4,7 @@
 //! - 16-bit (and 8-bit fallback) grayscale PNG heightmaps (`.png`)
 //! - 16-bit RAW heightmaps (`.r16`, `.raw`, little-endian UE5/Unity standard or big-endian)
 //! - ESRI ASCII Grid GIS DEM files (`.asc`) with metric elevations and `NODATA_value` hole repair
+//! - Baseline GeoTIFF / TIFF DEM files (`.tif`, `.tiff`, Float32/Float64/UInt16/Int16/UInt8, uncompressed or Deflate)
 
 use crate::field::HeightField;
 use crate::io::png::decode_png_heightmap;
@@ -18,6 +19,7 @@ pub enum DemFormat {
     Png,
     Raw16,
     EsriAscii,
+    GeoTiff,
 }
 
 /// Configuration for loading and mapping a real-world DEM into a `HeightField`.
@@ -175,50 +177,7 @@ pub fn parse_esri_ascii_grid(text: &str) -> Result<DemGrid, String> {
 
     // Iteratively fill any NODATA holes from valid 4-neighbors
     if any_invalid {
-        let fallback = if min_valid.is_finite() { min_valid } else { 0.0 };
-        let mut next_samples = samples.clone();
-        let mut next_valid = valid_mask.clone();
-        for _pass in 0..32 {
-            let mut remaining = 0usize;
-            for y in 0..h {
-                for x in 0..w {
-                    let i = y * w + x;
-                    if valid_mask[i] {
-                        continue;
-                    }
-                    let mut sum = 0.0f32;
-                    let mut cnt = 0.0f32;
-                    let nbrs = [
-                        (x.wrapping_sub(1), y, x > 0),
-                        (x + 1, y, x + 1 < w),
-                        (x, y.wrapping_sub(1), y > 0),
-                        (x, y + 1, y + 1 < h),
-                    ];
-                    for (nx, ny, ok) in nbrs {
-                        if ok && valid_mask[ny * w + nx] {
-                            sum += samples[ny * w + nx];
-                            cnt += 1.0;
-                        }
-                    }
-                    if cnt > 0.0 {
-                        next_samples[i] = sum / cnt;
-                        next_valid[i] = true;
-                    } else {
-                        remaining += 1;
-                    }
-                }
-            }
-            samples.copy_from_slice(&next_samples);
-            valid_mask.copy_from_slice(&next_valid);
-            if remaining == 0 {
-                break;
-            }
-        }
-        for (s, &ok) in samples.iter_mut().zip(valid_mask.iter()) {
-            if !ok {
-                *s = fallback;
-            }
-        }
+        fill_nodata_holes(&mut samples, &mut valid_mask, w, h, min_valid);
     }
 
     Ok(DemGrid {
@@ -227,6 +186,303 @@ pub fn parse_esri_ascii_grid(text: &str) -> Result<DemGrid, String> {
         samples,
         is_metric: true,
         cell_size_m: cellsize,
+    })
+}
+
+fn fill_nodata_holes(
+    samples: &mut [f32],
+    valid_mask: &mut [bool],
+    w: usize,
+    h: usize,
+    min_valid: f32,
+) {
+    let fallback = if min_valid.is_finite() { min_valid } else { 0.0 };
+    let mut next_samples = samples.to_vec();
+    let mut next_valid = valid_mask.to_vec();
+    for _pass in 0..32 {
+        let mut remaining = 0usize;
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                if valid_mask[i] {
+                    continue;
+                }
+                let mut sum = 0.0f32;
+                let mut cnt = 0.0f32;
+                let nbrs = [
+                    (x.wrapping_sub(1), y, x > 0),
+                    (x + 1, y, x + 1 < w),
+                    (x, y.wrapping_sub(1), y > 0),
+                    (x, y + 1, y + 1 < h),
+                ];
+                for (nx, ny, ok) in nbrs {
+                    if ok && valid_mask[ny * w + nx] {
+                        sum += samples[ny * w + nx];
+                        cnt += 1.0;
+                    }
+                }
+                if cnt > 0.0 {
+                    next_samples[i] = sum / cnt;
+                    next_valid[i] = true;
+                } else {
+                    remaining += 1;
+                }
+            }
+        }
+        samples.copy_from_slice(&next_samples);
+        valid_mask.copy_from_slice(&next_valid);
+        if remaining == 0 {
+            break;
+        }
+    }
+    for (s, &ok) in samples.iter_mut().zip(valid_mask.iter()) {
+        if !ok {
+            *s = fallback;
+        }
+    }
+}
+
+/// Parses a Baseline GeoTIFF / TIFF heightfield (`.tif` / `.tiff`).
+/// Supports little-endian (`II`) and big-endian (`MM`), uncompressed (`1`) or Deflate/ZIP (`8`/`32946`),
+/// Float32 / Float64 / UInt16 / Int16 / UInt8 samples, `ModelPixelScaleTag`, and `GDAL_NODATA` repair.
+pub fn parse_geotiff_bytes(bytes: &[u8]) -> Result<DemGrid, String> {
+    if bytes.len() < 16 {
+        return Err("truncated TIFF file".into());
+    }
+    let le = match &bytes[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return Err("invalid TIFF byte order header".into()),
+    };
+    let rd_u16 = |off: usize| -> Result<u16, String> {
+        let s = bytes
+            .get(off..off + 2)
+            .ok_or_else(|| "TIFF u16 out of bounds".to_string())?;
+        Ok(if le {
+            u16::from_le_bytes([s[0], s[1]])
+        } else {
+            u16::from_be_bytes([s[0], s[1]])
+        })
+    };
+    let rd_u32 = |off: usize| -> Result<u32, String> {
+        let s = bytes
+            .get(off..off + 4)
+            .ok_or_else(|| "TIFF u32 out of bounds".to_string())?;
+        Ok(if le {
+            u32::from_le_bytes([s[0], s[1], s[2], s[3]])
+        } else {
+            u32::from_be_bytes([s[0], s[1], s[2], s[3]])
+        })
+    };
+    let rd_f64 = |off: usize| -> Result<f64, String> {
+        let s = bytes
+            .get(off..off + 8)
+            .ok_or_else(|| "TIFF f64 out of bounds".to_string())?;
+        let arr: [u8; 8] = s.try_into().map_err(|_| "TIFF f64 slice error")?;
+        Ok(if le {
+            f64::from_le_bytes(arr)
+        } else {
+            f64::from_be_bytes(arr)
+        })
+    };
+
+    if rd_u16(2)? != 42 {
+        return Err("unsupported TIFF magic (expected classic TIFF 42)".into());
+    }
+    let ifd_off = rd_u32(4)? as usize;
+    let entry_count = rd_u16(ifd_off)? as usize;
+
+    let mut width = 0usize;
+    let mut height = 0usize;
+    let mut bits_per_sample = 0u16;
+    let mut compression = 1u16;
+    let mut samples_per_pixel = 1u16;
+    let mut sample_format = 1u16;
+    let mut strip_offsets: Vec<usize> = Vec::new();
+    let mut strip_byte_counts: Vec<usize> = Vec::new();
+    let mut cell_size_m: Option<f32> = None;
+    let mut gdal_nodata: Option<f32> = None;
+
+    let rd_int_array = |ty: u16, count: usize, val_off: usize| -> Result<Vec<usize>, String> {
+        let elem_sz = match ty {
+            3 => 2usize, // SHORT
+            4 => 4usize, // LONG
+            _ => return Err(format!("unexpected TIFF integer tag type {ty}")),
+        };
+        let total = elem_sz * count;
+        let base = if total <= 4 { val_off } else { rd_u32(val_off)? as usize };
+        let mut out = Vec::with_capacity(count);
+        for k in 0..count {
+            let v = if elem_sz == 2 {
+                rd_u16(base + k * 2)? as usize
+            } else {
+                rd_u32(base + k * 4)? as usize
+            };
+            out.push(v);
+        }
+        Ok(out)
+    };
+
+    for e in 0..entry_count {
+        let base = ifd_off + 2 + e * 12;
+        let tag = rd_u16(base)?;
+        let ty = rd_u16(base + 2)?;
+        let count = rd_u32(base + 4)? as usize;
+        let val_off = base + 8;
+
+        match tag {
+            256 => width = rd_int_array(ty, 1, val_off)?[0],
+            257 => height = rd_int_array(ty, 1, val_off)?[0],
+            258 => bits_per_sample = rd_int_array(ty, 1, val_off)?[0] as u16,
+            259 => compression = rd_int_array(ty, 1, val_off)?[0] as u16,
+            273 => strip_offsets = rd_int_array(ty, count, val_off)?,
+            277 => samples_per_pixel = rd_int_array(ty, 1, val_off)?[0] as u16,
+            279 => strip_byte_counts = rd_int_array(ty, count, val_off)?,
+            339 => sample_format = rd_int_array(ty, 1, val_off)?[0] as u16,
+            33550 if ty == 12 && count >= 1 => {
+                let off = rd_u32(val_off)? as usize;
+                let sx = rd_f64(off)? as f32;
+                if sx.is_finite() && sx > 0.0 {
+                    cell_size_m = Some(sx);
+                }
+            }
+            42113 if ty == 2 && count > 0 => {
+                let base_s = if count <= 4 {
+                    val_off
+                } else {
+                    rd_u32(val_off)? as usize
+                };
+                if let Some(raw_s) = bytes.get(base_s..base_s + count)
+                    && let Ok(txt) = std::str::from_utf8(raw_s)
+                {
+                    let trimmed = txt.trim_matches(['\0', ' ', '\t', '\r', '\n']);
+                    if let Ok(v) = trimmed.parse::<f32>() {
+                        gdal_nodata = Some(v);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if width < 2 || height < 2 || width > 16384 || height > 16384 {
+        return Err(format!("unsupported GeoTIFF dimensions {width}x{height}"));
+    }
+    if strip_offsets.is_empty() || strip_offsets.len() != strip_byte_counts.len() {
+        return Err("missing or mismatched TIFF strip offsets/byte counts".into());
+    }
+    let spp = samples_per_pixel.max(1) as usize;
+    let bps_bytes = match bits_per_sample {
+        8 => 1usize,
+        16 => 2,
+        32 => 4,
+        64 => 8,
+        other => return Err(format!("unsupported TIFF BitsPerSample={other}")),
+    };
+
+    let mut raw_pixels = Vec::with_capacity(width * height * spp * bps_bytes);
+    for (&off, &cnt) in strip_offsets.iter().zip(strip_byte_counts.iter()) {
+        let strip = bytes
+            .get(off..off + cnt)
+            .ok_or_else(|| "TIFF strip out of bounds".to_string())?;
+        match compression {
+            1 => raw_pixels.extend_from_slice(strip),
+            8 | 32946 => {
+                let dec = miniz_oxide::inflate::decompress_to_vec_zlib(strip)
+                    .map_err(|e| format!("TIFF deflate inflate failed: {e:?}"))?;
+                raw_pixels.extend_from_slice(&dec);
+            }
+            other => return Err(format!("unsupported TIFF compression={other}")),
+        }
+    }
+
+    let n = width * height;
+    let stride = spp * bps_bytes;
+    if raw_pixels.len() < n * stride {
+        return Err(format!(
+            "GeoTIFF pixel data truncated: got {} bytes, expected {}",
+            raw_pixels.len(),
+            n * stride
+        ));
+    }
+
+    let is_metric = sample_format == 3 || sample_format == 2;
+    let mut samples = Vec::with_capacity(n);
+    let mut valid_mask = Vec::with_capacity(n);
+    let mut min_valid = f32::INFINITY;
+    let mut any_invalid = false;
+
+    for i in 0..n {
+        let p = &raw_pixels[i * stride..i * stride + bps_bytes];
+        let val = match (sample_format, bits_per_sample) {
+            (3, 32) => {
+                let a = [p[0], p[1], p[2], p[3]];
+                if le {
+                    f32::from_le_bytes(a)
+                } else {
+                    f32::from_be_bytes(a)
+                }
+            }
+            (3, 64) => {
+                let a = [p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]];
+                (if le {
+                    f64::from_le_bytes(a)
+                } else {
+                    f64::from_be_bytes(a)
+                }) as f32
+            }
+            (2, 16) => {
+                let a = [p[0], p[1]];
+                (if le {
+                    i16::from_le_bytes(a)
+                } else {
+                    i16::from_be_bytes(a)
+                }) as f32
+            }
+            (1, 16) => {
+                let a = [p[0], p[1]];
+                (if le {
+                    u16::from_le_bytes(a)
+                } else {
+                    u16::from_be_bytes(a)
+                }) as f32
+                    / 65535.0
+            }
+            (1, 8) => p[0] as f32 / 255.0,
+            _ => {
+                return Err(format!(
+                    "unsupported GeoTIFF sample format={sample_format} bits={bits_per_sample}"
+                ));
+            }
+        };
+
+        let is_nd = !val.is_finite()
+            || gdal_nodata
+                .map(|nd| (val - nd).abs() <= 1e-4 * nd.abs().max(1.0))
+                .unwrap_or(false);
+        if is_nd {
+            samples.push(0.0);
+            valid_mask.push(false);
+            any_invalid = true;
+        } else {
+            samples.push(val);
+            valid_mask.push(true);
+            if val < min_valid {
+                min_valid = val;
+            }
+        }
+    }
+
+    if any_invalid {
+        fill_nodata_holes(&mut samples, &mut valid_mask, width, height, min_valid);
+    }
+
+    Ok(DemGrid {
+        width,
+        height,
+        samples,
+        is_metric,
+        cell_size_m,
     })
 }
 
@@ -296,6 +552,8 @@ pub fn load_dem_file(path: &Path, cfg: &DemImportConfig) -> Result<DemGrid, Stri
         cfg.format
     } else if bytes.len() >= 8 && bytes[0..8] == [137, 80, 78, 71, 13, 10, 26, 10] {
         DemFormat::Png
+    } else if bytes.len() >= 4 && (&bytes[0..4] == b"II\x2a\x00" || &bytes[0..4] == b"MM\x00\x2a") {
+        DemFormat::GeoTiff
     } else {
         match path
             .extension()
@@ -304,11 +562,12 @@ pub fn load_dem_file(path: &Path, cfg: &DemImportConfig) -> Result<DemGrid, Stri
             .as_deref()
         {
             Some("png") => DemFormat::Png,
+            Some("tif") | Some("tiff") => DemFormat::GeoTiff,
             Some("r16") | Some("raw") | Some("hgt") => DemFormat::Raw16,
             Some("asc") | Some("grd") | Some("txt") => DemFormat::EsriAscii,
             other => {
                 return Err(format!(
-                    "cannot infer DEM format from extension `{other:?}` (supported: .png, .r16, .asc)"
+                    "cannot infer DEM format from extension `{other:?}` (supported: .png, .tif, .r16, .asc)"
                 ));
             }
         }
@@ -331,6 +590,7 @@ pub fn load_dem_file(path: &Path, cfg: &DemImportConfig) -> Result<DemGrid, Stri
                 .map_err(|_| "ESRI ASCII `.asc` file is not valid UTF-8".to_string())?;
             parse_esri_ascii_grid(text)
         }
+        DemFormat::GeoTiff => parse_geotiff_bytes(&bytes),
         DemFormat::Auto => unreachable!(),
     }
 }
@@ -513,5 +773,35 @@ NODATA_value  -9999
         assert_eq!(hf.count_non_finite(), 0);
         let (lo, hi) = hf.elevation_range();
         assert!((lo - 100.0).abs() < 1e-3 && (hi - 550.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn geotiff_f32_roundtrips_metric_elevations_and_pixel_scale() {
+        use crate::io::raster::write_geotiff;
+
+        let mut src_hf = HeightField::new(32, 32, WorldScale::default());
+        for y in 0..32 {
+            for x in 0..32 {
+                let i = src_hf.idx(x, y);
+                src_hf.bedrock[i] = -50.0 + x as f32 * 25.5 + y as f32 * 40.25;
+            }
+        }
+        let dir = std::env::temp_dir().join("strath_geotiff_roundtrip_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p_tif = dir.join("dem.tif");
+        write_geotiff(&p_tif, &src_hf).unwrap();
+
+        let grid = load_dem_file(&p_tif, &DemImportConfig::default()).unwrap();
+        assert_eq!(grid.width, 32);
+        assert_eq!(grid.height, 32);
+        assert!(grid.is_metric);
+        assert!((grid.cell_size_m.unwrap() - src_hf.cell_size_m()).abs() < 1e-3);
+
+        let mut dst_hf = HeightField::new(32, 32, WorldScale::default());
+        import_dem_file(&mut dst_hf, &p_tif, &DemImportConfig::default()).unwrap();
+        for (&a, &b) in src_hf.bedrock.iter().zip(dst_hf.bedrock.iter()) {
+            assert!((a - b).abs() < 1e-5, "GeoTIFF f32 mismatch: {a} vs {b}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

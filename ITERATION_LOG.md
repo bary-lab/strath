@@ -247,3 +247,21 @@
   - `RUSTFLAGS="-D warnings" cargo clippy --all-targets -- -D warnings`（`full` & `lite` 双模式）：**0 警告**。
   - `RUSTFLAGS="-D warnings" cargo test`（`full` GPU & `lite` `--no-default-features` 双模式）：**52/52**（45 单元测试 + 7 集成测试）全绿。
   - 双档 `release-lite` 体积：`lite` = **605.2 KB (`619,744 B`, `<= 700 KB`)**、`full` = **2.06 MiB (`2,155,312 B`, `<= 2.3 MiB`)**。
+
+## `v3.2.0` — 一等命名遮罩图、GeoTIFF/Unity RAW、边界锁定 `LOD0`–`LOD3`、HTML5 检视器与三端自动发布
+- **一等命名遮罩图与选择性艺术导向工作流 ([`src/mask.rs`](./src/mask.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/biome.rs`](./src/biome.rs))**：
+  - 新增 `MaskRegister` 与 5 大程序化选择器：`mask_height`、`mask_slope`、`mask_curvature`（`convex|concave|both`）、`mask_flow`、`mask_cavity`。
+  - 新增遮罩代数与滤波：`mask_combine`（`mul|add|sub|min|max|invert`）、`mask_blur`（2-pass 分离盒式模糊）与 `apply_hardness`（按遮罩绘制空间岩性抗侵蚀度）。
+  - 全管线支持 `mask=<name>`（及 `mask=!<name>` 反选）对地质构造、噪声、关卡整平、侵蚀强度与泊松盘植被散布（`scatter_vegetation_masked`）进行精准局部调制，支持 `--export-masks` 导出 16-bit 遮罩 PNG。
+- **工业 GIS GeoTIFF (`.tif`) + Unity `.raw` + 边界锁定水密 `LOD0`–`LOD3` 金字塔 ([`src/io/raster.rs`](./src/io/raster.rs), [`src/io/dem.rs`](./src/io/dem.rs), [`src/io/mesh.rs`](./src/io/mesh.rs), [`src/tiling.rs`](./src/tiling.rs))**：
+  - 零新依赖实现 Baseline Float32 GeoTIFF 1.1 编码器（内置 `ModelPixelScaleTag`、`ModelTiepointTag` 与 `EPSG:3857` `GeoKeyDirectoryTag`）及纯 Rust GeoTIFF/TIFF 读取器（支持大小端、无压缩/Deflate、Float32/Float64/UInt16/Int16/UInt8 及 `GDAL_NODATA` 修复），并新增 Unity Terrain 16-bit `.raw` 导出。
+  - 升级 RTIN 网格器新增 `build_rtin_lod_mesh_constrained` 与 `build_rtin_lod_pyramid`（`LOD0`–`LOD3`），修复右/下边界 `1e-4` 采样回拉并强制锁定四边共享顶点链——验证相邻瓦片即使在 `LOD0` 与 `LOD3` 混合拼接下亦严格 **0.000 m 零裂缝**；`strath tile --lods 4` 自动输出全套水密 4 级 LOD。
+- **零 CDN 单文件交互式 HTML5 3D/2D 地形检视器 ([`src/io/html.rs`](./src/io/html.rs), [`src/main.rs`](./src/main.rs), [`src/mcp.rs`](./src/mcp.rs))**：
+  - 新增 `--html` 导出单文件 `inspector.html`（无任何外部 CDN 依赖），内嵌航拍/卫星/四联诊断/着色高度图与交互 3D 旋转线框画布，支持在俯视图任意拖拽划线实时绘制真实米制高程与坡度剖面图并展示完整审计评分与命名遮罩。
+- **Windows 三端 CI 与自动发布工作流 ([`.github/workflows/ci.yml`](./.github/workflows/ci.yml), [`.github/workflows/release.yml`](./.github/workflows/release.yml))**：
+  - 将 `windows-latest` 纳入 CI 矩阵并加固 `parse_dsl` 引号内 Windows 反斜杠路径兼容性。
+  - 新增标签触发的自动发布工作流，并行构建 `macos-arm64`、`linux-x86_64`、`windows-x86_64` 的 `strath-lite` 与 `strath` 共 6 份单文件二进制并生成 `SHA256SUMS.txt`。
+- **全栈双模式验证与体积核验**：
+  - `RUSTFLAGS="-D warnings" cargo clippy --all-targets -- -D warnings`（`full` & `lite` 双模式）：**0 警告**。
+  - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**59/59**（51 单元测试 + 8 集成测试）全绿。
+  - 双档 `release-lite` 体积：`lite` = **653.8 KB (`669,504 B`, `<= 700 KB`)**、`full` = **2.10 MiB (`2,205,040 B`, `<= 2.35 MiB`)**。

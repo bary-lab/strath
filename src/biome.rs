@@ -397,11 +397,13 @@ impl Default for ScatterConfig {
     }
 }
 
-/// Bridson O(N) Poisson-disk sampling over the terrain filtered by biome habitat suitability.
-pub fn scatter_vegetation(
+/// Bridson O(N) Poisson-disk sampling over the terrain filtered by biome habitat suitability,
+/// optionally modulated by a `[0, 1]` density mask (`density_mask`).
+pub fn scatter_vegetation_masked(
     hf: &HeightField,
     biomes: &BiomeMap,
     cfg: ScatterConfig,
+    density_mask: Option<&[f32]>,
 ) -> Vec<ScatterInstance> {
     let r = cfg.min_distance_m.max(2.0);
     let world_m = hf.scale.world_size_m;
@@ -522,7 +524,14 @@ pub fn scatter_vegetation(
             continue;
         };
 
-        if rng.next_f32() < prob {
+        let mask_mul = density_mask
+            .and_then(|m| m.get(i).copied())
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0);
+        if mask_mul <= 1e-4 {
+            continue;
+        }
+        if rng.next_f32() < prob * mask_mul {
             out.push(ScatterInstance {
                 x_m: p[0],
                 y_m: p[1],
@@ -534,6 +543,15 @@ pub fn scatter_vegetation(
         }
     }
     out
+}
+
+/// Bridson O(N) Poisson-disk sampling over the terrain filtered by biome habitat suitability.
+pub fn scatter_vegetation(
+    hf: &HeightField,
+    biomes: &BiomeMap,
+    cfg: ScatterConfig,
+) -> Vec<ScatterInstance> {
+    scatter_vegetation_masked(hf, biomes, cfg, None)
 }
 
 #[inline]

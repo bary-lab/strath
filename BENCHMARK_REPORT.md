@@ -1,7 +1,7 @@
 # `strath` 同机实测性能与体积基准报告 (`BENCHMARK_REPORT.md`)
 
 > 所有数据均为同机真实运行采集（无估算、无合成）  
-> 测试时间：2026-12-27 | 引擎版本：`strath v3.1.0`（6 大侵蚀核心 100% GPU 融合 + GIS DEM 导入 + 开放世界关卡整平 + RFC 8259 JSON）
+> 测试时间：2026-12-27 | 引擎版本：`strath v3.2.0`（命名遮罩图 + GeoTIFF `.tif` & Unity `.raw` + 边界锁定水密 `LOD0`–`LOD3` + 零 CDN HTML5 检视器 + 6 核 100% GPU 融合）
 
 ---
 
@@ -19,14 +19,14 @@
 
 ---
 
-## 2. 两档极致单文件二进制体量实测 (`v3.1.0`)
+## 2. 两档极致单文件二进制体量实测 (`v3.2.0`)
 
 | 构建档位 | 编译命令 | 实测字节数 | 人类可读大小 | 硬性门槛 | 对比商业工具体积缩减 |
 | :--- | :--- | ---: | ---: | :---: | :--- |
-| **`lite` 档（零 GPU 纯 CPU 多核）** | `cargo build --profile release-lite --no-default-features` | **619,744 B** | **605.2 KB (0.59 MiB)** | `<= 700 KB` | 较 Houdini (4 GB) 缩小 **~6,760×** |
-| **`full` 正式版（`wgpu` Metal/Vulkan/DX12 GPU）** | `cargo build --profile release-lite` | **2,155,312 B** | **2.06 MiB (2.16 MB)** | `<= 2.3 MiB` | 较 Gaea 2 (10 GB) 缩小 **~4,640×** |
+| **`lite` 档（零 GPU 纯 CPU 多核）** | `cargo build --profile release-lite --no-default-features` | **669,504 B** | **653.8 KB (0.64 MiB)** | `<= 700 KB` | 较 Houdini (4 GB) 缩小 **~6,260×** |
+| **`full` 正式版（`wgpu` Metal/Vulkan/DX12 GPU）** | `cargo build --profile release-lite` | **2,205,040 B** | **2.10 MiB (2.21 MB)** | `<= 2.35 MiB` | 较 Gaea 2 (10 GB) 缩小 **~4,535×** |
 
-> 注：上述单文件已完整内置全部 **27 个**地质构造、真实 GIS DEM 导入（`.png` 16-bit / `.r16` / `.asc`）、开放世界道路/台地整平（`flatten_spline` / `stamp_plateau`）、**6 套 WGSL 100% GPU 融合侵蚀核心**（浅水/粒子雨滴/热力/风成/冰川/海岸）、8 通道生态群落、Priority-Flood 水文与三维河面水深、泊松盘散布、全套 **14 项**工业资产直出、UE5 World Partition 无缝分块系统、两级 Max-Height 金字塔加速 4× RGSS SSAA 真水面倒影 3D 航拍渲染器、管道式 DSL、`eval --autofix` 审计及 RFC 8259 JSON Slim 5 MCP Server，**零外部运行时动态库依赖**。
+> 注：上述单文件已完整内置全部 **35 个**地质构造与命名遮罩图算子、真实 GIS DEM 双向读写（GeoTIFF `.tif` / 16-bit PNG / UE5 `.r16` / Unity `.raw` / ESRI `.asc`）、开放世界道路/台地整平、**6 套 WGSL 100% GPU 融合侵蚀核心**、边界锁定水密 `LOD0`–`LOD3` 金字塔、UE5 World Partition 无缝分块、零 CDN 单文件 HTML5 3D/2D 交互检视器（`--html`）、两级金字塔加速 4× SSAA 真水面倒影渲染器及 RFC 8259 JSON Slim 5 MCP Server，**零外部运行时动态库依赖**。
 
 ---
 
@@ -80,6 +80,6 @@
 ---
 
 ## 5. 结论摘要
-1. **极致单文件体量**：在 `v3.1.0` 扩充至 **6 套 WGSL 100% GPU 融合侵蚀 + 真实 GIS DEM 导入 + 开放世界道路/台地整平 + 完整 RFC 8259 JSON** 后，`lite` 仍仅 **605.2 KB**（`<= 700 KB`）、`full (wgpu GPU)` 仅 **2.06 MiB**（`<= 2.3 MiB`）。
+1. **极致单文件体量**：在 `v3.2.0` 扩充至 **命名遮罩图 + GeoTIFF `.tif` & Unity `.raw` + 边界锁定水密 `LOD0`–`LOD3` + 零 CDN HTML5 检视器 + 6 套 WGSL 100% GPU 融合**后，`lite` 仍仅 **653.8 KB**（`<= 700 KB`）、`full (wgpu GPU)` 仅 **2.10 MiB**（`<= 2.35 MiB`）。
 2. **100% GPU 融合吞吐**：6 大侵蚀核心全部常驻显存，消除 2K/4K 场景中间 GPU↔CPU 往返停顿；4K 8 邻域浅水方程单步仅需 ~105 ms（1.59 亿 cell-steps / 秒），4K 峰值 RSS 仅 **3.05 GiB**。
 3. **秒级工业交付与电影审片**：2049×2049 切 16 块标准 UE5 `513×513` 瓦片仅需 **2.27 秒**；1600×900 4× RGSS SSAA 真水面倒影仅需 **3.5–4.8 秒**。

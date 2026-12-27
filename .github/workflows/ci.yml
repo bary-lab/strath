@@ -20,8 +20,9 @@ jobs:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -37,8 +38,9 @@ jobs:
       - name: Test (default GPU/CPU)
         run: cargo test
       - name: Build release-lite (lite & full)
+        shell: bash
         run: |
           cargo build --profile release-lite --no-default-features
-          ls -lh target/release-lite/strath
+          ls -lh target/release-lite/strath*
           cargo build --profile release-lite
-          ls -lh target/release-lite/strath
+          ls -lh target/release-lite/strath*

@@ -9,12 +9,13 @@
 use crate::dsl::{TerrainPackage, execute_pipeline, parse_dsl, preset_dsl, preset_names};
 use crate::eval::{evaluate_and_autofix, evaluate_terrain};
 use crate::gpu::{ComputeBackend, active_device_info};
-use crate::io::mesh::{build_rtin_lod_mesh, write_glb, write_obj, write_usda};
+use crate::io::html::write_html_inspector;
+use crate::io::mesh::{build_rtin_lod_pyramid, write_glb, write_obj, write_usda};
 use crate::io::png::write_rgb8_png;
 use crate::io::raster::{
-    write_albedo_png, write_erosion_masks_png, write_exr, write_heightmap_png,
-    write_normal_map_png, write_orm_png, write_r16, write_rivers_geojson, write_scatter_csv,
-    write_splatmaps,
+    write_albedo_png, write_erosion_masks_png, write_exr, write_geotiff, write_heightmap_png,
+    write_mask_png16, write_normal_map_png, write_orm_png, write_r16, write_rivers_geojson,
+    write_scatter_csv, write_splatmaps, write_unity_raw,
 };
 pub use crate::json::{JsonVal, escape_json_str, parse_json};
 use crate::render::{AerialConfig, render_aerial, render_diagnostic, render_satellite};
@@ -112,6 +113,7 @@ impl McpServer {
                         "\"dsl_ops\":[\"world\",\"import_dem\",\"ridged\",\"swiss\",\"fbm\",\"warp\",\"tectonic\",\"strata\",",
                         "\"volcano\",\"canyon\",\"canyon_river\",\"glacial_valley\",\"island\",\"highland\",\"loch\",\"normalize\",",
                         "\"flatten_spline\",\"stamp_plateau\",",
+                        "\"mask_height\",\"mask_slope\",\"mask_curvature\",\"mask_flow\",\"mask_cavity\",\"mask_combine\",\"mask_blur\",\"apply_hardness\",",
                         "\"erode_sw\",\"erode_drop\",\"thermal\",\"erode_glacial\",\"erode_coastal\",\"erode_wind\",\"hydro\",\"biome\",\"scatter\"]}}"
                     ),
                     env!("CARGO_PKG_VERSION"),
@@ -265,7 +267,9 @@ impl McpServer {
 
                 let p_png = dir.join("height16.png");
                 let p_r16 = dir.join("height16.r16");
+                let p_raw = dir.join("height16_unity.raw");
                 let p_exr = dir.join("height32.exr");
+                let p_tif = dir.join("height32.tif");
                 let p_nrm = dir.join("normal.png");
                 let p_alb = dir.join("albedo.png");
                 let p_orm = dir.join("orm.png");
@@ -274,13 +278,14 @@ impl McpServer {
                 let p_sp1 = dir.join("splat1.png");
                 let p_scat = dir.join("scatter.csv");
                 let p_riv = dir.join("rivers.geojson");
-                let p_glb = dir.join("terrain_lod0.glb");
                 let p_obj = dir.join("terrain_lod0.obj");
                 let p_usd = dir.join("terrain_lod0.usda");
 
                 write_heightmap_png(&p_png, &pkg.field).map_err(|e| e.to_string())?;
                 write_r16(&p_r16, &pkg.field).map_err(|e| e.to_string())?;
+                write_unity_raw(&p_raw, &pkg.field).map_err(|e| e.to_string())?;
                 write_exr(&p_exr, &pkg.field).map_err(|e| e.to_string())?;
+                write_geotiff(&p_tif, &pkg.field).map_err(|e| e.to_string())?;
                 write_normal_map_png(&p_nrm, &pkg.field).map_err(|e| e.to_string())?;
                 write_albedo_png(&p_alb, &pkg.field, &pkg.biomes).map_err(|e| e.to_string())?;
                 write_orm_png(&p_orm, &pkg.field, &pkg.biomes).map_err(|e| e.to_string())?;
@@ -291,22 +296,50 @@ impl McpServer {
                 write_rivers_geojson(&p_riv, &pkg.hydrology.rivers, &pkg.field)
                     .map_err(|e| e.to_string())?;
 
-                let mesh = build_rtin_lod_mesh(&pkg.field, lod_err, 513);
-                write_glb(&p_glb, &mesh).map_err(|e| e.to_string())?;
-                write_obj(&p_obj, &mesh).map_err(|e| e.to_string())?;
-                write_usda(&p_usd, &mesh).map_err(|e| e.to_string())?;
+                let [mesh0, mesh1, mesh2, mesh3] =
+                    build_rtin_lod_pyramid(&pkg.field, lod_err, 513, true);
+                for (lvl, m) in [&mesh0, &mesh1, &mesh2, &mesh3].iter().enumerate() {
+                    write_glb(&dir.join(format!("terrain_lod{lvl}.glb")), m)
+                        .map_err(|e| e.to_string())?;
+                }
+                write_obj(&p_obj, &mesh0).map_err(|e| e.to_string())?;
+                write_usda(&p_usd, &mesh0).map_err(|e| e.to_string())?;
+
+                if !pkg.masks.is_empty() {
+                    let mdir = dir.join("masks");
+                    std::fs::create_dir_all(&mdir).map_err(|e| e.to_string())?;
+                    for (name, mf) in &pkg.masks.masks {
+                        write_mask_png16(&mdir.join(format!("{name}.png")), mf)
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+                if args
+                    .and_then(|a| a.get("html"))
+                    .and_then(JsonVal::as_bool)
+                    .unwrap_or(false)
+                {
+                    let rep = evaluate_terrain(&pkg.field);
+                    write_html_inspector(&dir.join("inspector.html"), pkg, &rep)
+                        .map_err(|e| e.to_string())?;
+                }
 
                 Ok(format!(
                     concat!(
                         "{{\"out_dir\":\"{}\",\"lod_vertices\":{},\"lod_triangles\":{},",
-                        "\"files\":[\"height16.png\",\"height16.r16\",\"height32.exr\",\"normal.png\",",
+                        "\"lod_pyramid_triangles\":[{},{},{},{}],\"named_masks\":{},",
+                        "\"files\":[\"height16.png\",\"height16.r16\",\"height16_unity.raw\",\"height32.exr\",\"height32.tif\",\"normal.png\",",
                         "\"albedo.png\",\"orm.png\",\"erosion_masks.png\",",
                         "\"splat0.png\",\"splat1.png\",\"scatter.csv\",\"rivers.geojson\",",
-                        "\"terrain_lod0.glb\",\"terrain_lod0.obj\",\"terrain_lod0.usda\"]}}"
+                        "\"terrain_lod0.glb\",\"terrain_lod1.glb\",\"terrain_lod2.glb\",\"terrain_lod3.glb\",\"terrain_lod0.obj\",\"terrain_lod0.usda\"]}}"
                     ),
                     escape_json_str(out_dir),
-                    mesh.vertex_count(),
-                    mesh.triangle_count()
+                    mesh0.vertex_count(),
+                    mesh0.triangle_count(),
+                    mesh0.triangle_count(),
+                    mesh1.triangle_count(),
+                    mesh2.triangle_count(),
+                    mesh3.triangle_count(),
+                    pkg.masks.len()
                 ))
             }
             other => Err(format!("unknown tool `{other}`")),
@@ -345,8 +378,8 @@ const TOOLS_SCHEMA_JSON: &str = concat!(
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"autofix\":{\"type\":\"boolean\",\"default\":false}}}},",
     "{\"name\":\"strath_render\",\"description\":\"Render cinematic 3D aerial view, satellite orthographic map, and 4-quadrant hydrology/erosion diagnostic PNGs.\",",
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out_dir\":{\"type\":\"string\",\"default\":\"out\"},\"width\":{\"type\":\"integer\",\"default\":960},\"height\":{\"type\":\"integer\",\"default\":540},\"aa\":{\"type\":\"integer\",\"default\":1}}}},",
-    "{\"name\":\"strath_export\",\"description\":\"Export 16-bit PNG, RAW .r16, Float32 EXR, normals, 8-channel biome splatmaps, Poisson scatter CSV, river GeoJSON, and watertight RTIN LOD meshes (.glb/.obj/.usda).\",",
-    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out_dir\":{\"type\":\"string\",\"default\":\"out\"},\"lod_error_m\":{\"type\":\"number\",\"default\":5.0}}}}",
+    "{\"name\":\"strath_export\",\"description\":\"Export 16-bit PNG, RAW .r16, Unity .raw, Float32 EXR & GeoTIFF .tif, normals, PBR albedo/ORM/masks, 8-channel biome splatmaps, named masks, scatter CSV, river GeoJSON, watertight LOD0-LOD3 .glb/.obj/.usda, and optional zero-CDN HTML5 inspector.\",",
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out_dir\":{\"type\":\"string\",\"default\":\"out\"},\"lod_error_m\":{\"type\":\"number\",\"default\":5.0},\"html\":{\"type\":\"boolean\",\"default\":false}}}}",
     "]"
 );
 
@@ -402,8 +435,11 @@ mod tests {
         let exp = srv.handle_message(&exp_req).unwrap();
         assert!(exp.contains("\"isError\":false"), "exp={exp}");
         assert!(tmp.join("terrain_lod0.glb").exists());
+        assert!(tmp.join("terrain_lod3.glb").exists());
         assert!(tmp.join("terrain_lod0.usda").exists());
         assert!(tmp.join("height32.exr").exists());
+        assert!(tmp.join("height32.tif").exists());
+        assert!(tmp.join("height16_unity.raw").exists());
         assert!(tmp.join("albedo.png").exists());
         assert!(tmp.join("orm.png").exists());
         assert!(tmp.join("erosion_masks.png").exists());

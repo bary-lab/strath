@@ -8,7 +8,7 @@
 
 use crate::biome::BiomeMap;
 use crate::field::{HeightField, WorldScale};
-use crate::io::mesh::{build_rtin_lod_mesh, write_glb};
+use crate::io::mesh::{build_rtin_lod_mesh_constrained, write_glb};
 use crate::io::raster::{
     write_heightmap_png_with_range, write_r16_with_range, write_splatmaps,
 };
@@ -20,6 +20,8 @@ pub struct TileExportConfig {
     pub grid_x: usize,
     pub grid_y: usize,
     pub lod_error_m: f32,
+    /// Number of watertight boundary-locked LOD levels exported per tile (`1..=4`, default `4` = `LOD0..LOD3`).
+    pub lod_levels: usize,
     pub export_r16: bool,
     pub export_png: bool,
     pub export_glb: bool,
@@ -32,6 +34,7 @@ impl Default for TileExportConfig {
             grid_x: 4,
             grid_y: 4,
             lod_error_m: 4.5,
+            lod_levels: 4,
             export_r16: true,
             export_png: true,
             export_glb: true,
@@ -53,9 +56,11 @@ pub struct TileEntry {
     pub min_elev_m: f32,
     pub max_elev_m: f32,
     pub lod_triangles: usize,
+    pub lod_triangles_per_level: Vec<usize>,
     pub r16_file: Option<String>,
     pub png_file: Option<String>,
     pub glb_file: Option<String>,
+    pub lod_glb_files: Vec<String>,
     pub splat0_file: Option<String>,
     pub splat1_file: Option<String>,
 }
@@ -111,12 +116,22 @@ impl TileManifest {
 
         for (idx, t) in self.tiles.iter().enumerate() {
             let comma = if idx + 1 < self.tiles.len() { "," } else { "" };
+            let lod_files_json: Vec<String> = t
+                .lod_glb_files
+                .iter()
+                .map(|f| format!("\"{f}\""))
+                .collect();
+            let lod_tris_json: Vec<String> = t
+                .lod_triangles_per_level
+                .iter()
+                .map(|n| n.to_string())
+                .collect();
             s.push_str(&format!(
                 concat!(
                     "    {{\"tile\":[{},{}],\"res\":[{},{}],\"src_offset\":[{},{}],",
                     "\"world_origin_m\":[{:.2},{:.2}],\"world_size_m\":[{:.2},{:.2}],",
-                    "\"elev_m\":[{:.2},{:.2}],\"lod_triangles\":{},",
-                    "\"r16\":{},\"png\":{},\"glb\":{},\"splat0\":{},\"splat1\":{}}}{}\n"
+                    "\"elev_m\":[{:.2},{:.2}],\"lod_triangles\":{},\"lod_triangles_levels\":[{}],",
+                    "\"r16\":{},\"png\":{},\"glb\":{},\"lods\":[{}],\"splat0\":{},\"splat1\":{}}}{}\n"
                 ),
                 t.tx,
                 t.ty,
@@ -131,9 +146,11 @@ impl TileManifest {
                 t.min_elev_m,
                 t.max_elev_m,
                 t.lod_triangles,
+                lod_tris_json.join(","),
                 opt_str(&t.r16_file),
                 opt_str(&t.png_file),
                 opt_str(&t.glb_file),
+                lod_files_json.join(","),
                 opt_str(&t.splat0_file),
                 opt_str(&t.splat1_file),
                 comma
@@ -266,18 +283,35 @@ pub fn export_tiles(
                 None
             };
 
-            let (glb_file, lod_tris) = if cfg.export_glb {
-                let mesh = build_rtin_lod_mesh(&sub_hf, cfg.lod_error_m, 257);
-                mesh.verify_watertight().map_err(|e| {
-                    io::Error::other(format!("tile ({tx},{ty}) watertight check failed: {e}"))
-                })?;
-                let tris = mesh.triangle_count();
-                let name = format!("{prefix}_lod0.glb");
-                write_glb(&out_dir.join(&name), &mesh)?;
-                total_tris += tris;
-                (Some(name), tris)
+            let (glb_file, lod_tris, lod_glb_files, lod_triangles_per_level) = if cfg.export_glb {
+                let levels = cfg.lod_levels.clamp(1, 4);
+                let err_muls = [1.0f32, 2.5, 6.0, 14.0];
+                let mut files = Vec::with_capacity(levels);
+                let mut tris_lvls = Vec::with_capacity(levels);
+                for (lvl, &mul) in err_muls.iter().take(levels).enumerate() {
+                    let mesh = build_rtin_lod_mesh_constrained(
+                        &sub_hf,
+                        cfg.lod_error_m * mul,
+                        257,
+                        true,
+                    );
+                    mesh.verify_watertight().map_err(|e| {
+                        io::Error::other(format!(
+                            "tile ({tx},{ty}) LOD{lvl} watertight check failed: {e}"
+                        ))
+                    })?;
+                    let tris = mesh.triangle_count();
+                    let name = format!("{prefix}_lod{lvl}.glb");
+                    write_glb(&out_dir.join(&name), &mesh)?;
+                    files.push(name);
+                    tris_lvls.push(tris);
+                }
+                let lod0_tris = tris_lvls[0];
+                total_tris += lod0_tris;
+                let lod0_name = files[0].clone();
+                (Some(lod0_name), lod0_tris, files, tris_lvls)
             } else {
-                (None, 0)
+                (None, 0, Vec::new(), Vec::new())
             };
 
             let (splat0_file, splat1_file) = if cfg.export_splat
@@ -304,9 +338,11 @@ pub fn export_tiles(
                 min_elev_m: t_min,
                 max_elev_m: t_max,
                 lod_triangles: lod_tris,
+                lod_triangles_per_level,
                 r16_file,
                 png_file,
                 glb_file,
+                lod_glb_files,
                 splat0_file,
                 splat1_file,
             });
@@ -349,6 +385,7 @@ mod tests {
             grid_x: 2,
             grid_y: 2,
             lod_error_m: 6.0,
+            lod_levels: 4,
             export_r16: true,
             export_png: true,
             export_glb: true,
@@ -393,6 +430,7 @@ mod tests {
         let parsed = parse_json(&m_str).expect("manifest.json is not valid JSON");
         assert!(parsed.get("ue5_landscape_z_scale").is_some());
         assert!(out.join("tile_x1_y1_lod0.glb").exists());
+        assert!(out.join("tile_x1_y1_lod3.glb").exists());
         assert!(out.join("tile_x1_y1_splat0.png").exists());
         let _ = std::fs::remove_dir_all(&out);
     }

@@ -7,7 +7,10 @@
 use crate::biome::{BiomeMap, BiomeTheme, ScatterInstance};
 use crate::field::HeightField;
 use crate::hydrology::RiverPolyline;
-use crate::io::png::{write_heightmap_png16, write_rgb8_png, write_rgba8_png};
+use crate::io::png::{
+    write_gray8_png, write_heightmap_png16, write_rgb8_png, write_rgba8_png,
+};
+use crate::mask::MaskField;
 use crate::noise::gradient_noise_2d_deriv;
 use crate::parallel::par_for_each_row_mut;
 use std::fs::File;
@@ -33,6 +36,146 @@ pub fn write_r16_with_range(path: &Path, hf: &HeightField, lo: f32, hi: f32) -> 
 pub fn write_r16(path: &Path, hf: &HeightField) -> io::Result<()> {
     let (lo, hi) = hf.elevation_range();
     write_r16_with_range(path, hf, lo, hi)
+}
+
+/// Writes a Unity Terrain 16-bit little-endian `.raw` heightmap using an explicit global elevation
+/// range `[lo, hi]`. Rows are written bottom-to-top to match Unity's default bottom-left terrain
+/// origin without needing "Flip Vertically" checked in the Unity Terrain importer.
+pub fn write_unity_raw_with_range(
+    path: &Path,
+    hf: &HeightField,
+    lo: f32,
+    hi: f32,
+) -> io::Result<()> {
+    let heights = hf.combined_heights();
+    let span = (hi - lo).max(1e-6);
+    let mut f = BufWriter::new(File::create(path)?);
+    let mut buf = Vec::with_capacity(heights.len() * 2);
+    for y in (0..hf.height).rev() {
+        let row = &heights[y * hf.width..(y + 1) * hf.width];
+        for &h in row {
+            let t = ((h - lo) / span).clamp(0.0, 1.0);
+            let q = (t * 65535.0).round() as u16;
+            buf.extend_from_slice(&q.to_le_bytes());
+        }
+    }
+    f.write_all(&buf)
+}
+
+/// Writes a Unity Terrain 16-bit little-endian `.raw` heightmap.
+pub fn write_unity_raw(path: &Path, hf: &HeightField) -> io::Result<()> {
+    let (lo, hi) = hf.elevation_range();
+    write_unity_raw_with_range(path, hf, lo, hi)
+}
+
+/// Encodes a spec-compliant little-endian Baseline Float32 GeoTIFF 1.1 (`.tif`) with EPSG:3857
+/// projected metric georeferencing (`ModelPixelScaleTag`, `ModelTiepointTag`, `GeoKeyDirectoryTag`).
+pub fn encode_geotiff_f32(width: usize, height: usize, data: &[f32], cell_size_m: f32) -> Vec<u8> {
+    assert_eq!(data.len(), width * height);
+    let num_entries: u16 = 13;
+    // Layout:
+    //   [0..8]                       TIFF header (II, 42, ifd_offset=8)
+    //   [8 .. 8+2+13*12+4]           IFD0 (162 bytes -> ends at 170, padded to 176 for 8-byte alignment)
+    //   [176..200]                   ModelPixelScaleTag (3 x f64 = 24 bytes)
+    //   [200..248]                   ModelTiepointTag   (6 x f64 = 48 bytes)
+    //   [248..280]                   GeoKeyDirectoryTag (16 x u16 = 32 bytes)
+    //   [280..]                      Uncompressed Float32 pixel strip (width * height * 4 bytes)
+    let ifd_offset: u32 = 8;
+    let ifd_size = 2 + (num_entries as usize) * 12 + 4;
+    let scale_off = (ifd_offset as usize + ifd_size + 7) & !7;
+    let tie_off = scale_off + 24;
+    let gkd_off = tie_off + 48;
+    let pixel_off = gkd_off + 32;
+    let pixel_bytes = width * height * 4;
+
+    let mut out = Vec::with_capacity(pixel_off + pixel_bytes);
+    // TIFF Little-Endian Header
+    out.extend_from_slice(b"II");
+    out.extend_from_slice(&42u16.to_le_bytes());
+    out.extend_from_slice(&ifd_offset.to_le_bytes());
+
+    let push_entry = |buf: &mut Vec<u8>, tag: u16, ty: u16, count: u32, val_or_off: u32| {
+        buf.extend_from_slice(&tag.to_le_bytes());
+        buf.extend_from_slice(&ty.to_le_bytes());
+        buf.extend_from_slice(&count.to_le_bytes());
+        buf.extend_from_slice(&val_or_off.to_le_bytes());
+    };
+
+    const TYPE_SHORT: u16 = 3;
+    const TYPE_LONG: u16 = 4;
+    const TYPE_DOUBLE: u16 = 12;
+
+    out.extend_from_slice(&num_entries.to_le_bytes());
+    // Strictly ascending tag IDs per TIFF 6.0 specification
+    push_entry(&mut out, 256, TYPE_LONG, 1, width as u32); // ImageWidth
+    push_entry(&mut out, 257, TYPE_LONG, 1, height as u32); // ImageLength
+    push_entry(&mut out, 258, TYPE_SHORT, 1, 32); // BitsPerSample = 32
+    push_entry(&mut out, 259, TYPE_SHORT, 1, 1); // Compression = None
+    push_entry(&mut out, 262, TYPE_SHORT, 1, 1); // PhotometricInterpretation = MinIsBlack
+    push_entry(&mut out, 273, TYPE_LONG, 1, pixel_off as u32); // StripOffsets
+    push_entry(&mut out, 277, TYPE_SHORT, 1, 1); // SamplesPerPixel = 1
+    push_entry(&mut out, 278, TYPE_LONG, 1, height as u32); // RowsPerStrip
+    push_entry(&mut out, 279, TYPE_LONG, 1, pixel_bytes as u32); // StripByteCounts
+    push_entry(&mut out, 339, TYPE_SHORT, 1, 3); // SampleFormat = 3 (IEEE Float)
+    push_entry(&mut out, 33550, TYPE_DOUBLE, 3, scale_off as u32); // ModelPixelScaleTag
+    push_entry(&mut out, 33922, TYPE_DOUBLE, 6, tie_off as u32); // ModelTiepointTag
+    push_entry(&mut out, 34735, TYPE_SHORT, 16, gkd_off as u32); // GeoKeyDirectoryTag
+    out.extend_from_slice(&0u32.to_le_bytes()); // Next IFD = 0
+
+    while out.len() < scale_off {
+        out.push(0);
+    }
+
+    let cell = (cell_size_m as f64).max(1e-3);
+    // ModelPixelScaleTag: [ScaleX, ScaleY, ScaleZ]
+    for v in [cell, cell, 0.0f64] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    // ModelTiepointTag: raster (0,0,0) -> world top-left (-W/2, +H/2, 0) north-up
+    let origin_x = -0.5 * (width.saturating_sub(1) as f64) * cell;
+    let origin_y = 0.5 * (height.saturating_sub(1) as f64) * cell;
+    for v in [0.0f64, 0.0, 0.0, origin_x, origin_y, 0.0] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    // GeoKeyDirectoryTag: GeoTIFF 1.1, 3 keys (Projected, PixelIsArea, EPSG:3857)
+    let geokeys: [u16; 16] = [
+        1, 1, 0, 3, // KeyDirectoryVersion=1, KeyRevision=1, MinorRevision=0, NumberOfKeys=3
+        1024, 0, 1, 1, // GTModelTypeGeoKey = ModelTypeProjected
+        1025, 0, 1, 1, // GTRasterTypeGeoKey = RasterPixelIsArea
+        3072, 0, 1, 3857, // ProjectedCSTypeGeoKey = WGS 84 / Pseudo-Mercator (metric meters)
+    ];
+    for k in geokeys {
+        out.extend_from_slice(&k.to_le_bytes());
+    }
+    debug_assert_eq!(out.len(), pixel_off);
+
+    for &v in data {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+/// Writes a lossless 32-bit float GeoTIFF (`.tif`) heightmap with metric georeferencing tags.
+pub fn write_geotiff(path: &Path, hf: &HeightField) -> io::Result<()> {
+    let heights = hf.combined_heights();
+    let bytes = encode_geotiff_f32(hf.width, hf.height, &heights, hf.cell_size_m());
+    let mut f = BufWriter::new(File::create(path)?);
+    f.write_all(&bytes)
+}
+
+/// Writes a `[0, 1]` named mask as an 8-bit grayscale PNG.
+pub fn write_mask_png8(path: &Path, mask: &MaskField) -> io::Result<()> {
+    let samples: Vec<u8> = mask
+        .values
+        .iter()
+        .map(|&v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+        .collect();
+    write_gray8_png(path, mask.width, mask.height, &samples)
+}
+
+/// Writes a `[0, 1]` named mask as a lossless 16-bit grayscale PNG.
+pub fn write_mask_png16(path: &Path, mask: &MaskField) -> io::Result<()> {
+    write_heightmap_png16(path, mask.width, mask.height, &mask.values, 0.0, 1.0)
 }
 
 /// Writes a 16-bit lossless grayscale heightmap PNG using an explicit global elevation range.
@@ -550,5 +693,32 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn geotiff_and_unity_raw_exporters_write_spec_compliant_payloads() {
+        let mut hf = HeightField::new(16, 16, WorldScale::default());
+        for y in 0..16 {
+            for x in 0..16 {
+                let i = hf.idx(x, y);
+                hf.bedrock[i] = 100.0 + x as f32 * 10.0 + y as f32 * 50.0;
+            }
+        }
+        let tif = encode_geotiff_f32(16, 16, &hf.combined_heights(), hf.cell_size_m());
+        assert_eq!(&tif[0..4], b"II\x2a\x00");
+        // Verify bit-exact last f32 pixel
+        let tail = &tif[tif.len() - 4..];
+        let last_f32 = f32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]);
+        assert_eq!(last_f32.to_bits(), hf.elevation(15, 15).to_bits());
+
+        let tmp = std::env::temp_dir().join("strath_unity_raw_test.raw");
+        write_unity_raw(&tmp, &hf).unwrap();
+        let raw = std::fs::read(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(raw.len(), 16 * 16 * 2);
+        // Unity raw flips Y: row 0 in file corresponds to bottom row y=15, x=0..15
+        let top_left_file = u16::from_le_bytes([raw[0], raw[1]]);
+        let bottom_right_file = u16::from_le_bytes([raw[raw.len() - 2], raw[raw.len() - 1]]);
+        assert!(top_left_file > bottom_right_file);
     }
 }
