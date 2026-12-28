@@ -186,7 +186,7 @@ pub fn evaluate_terrain(hf: &HeightField) -> EvalReport {
                     heights[(y + 1) * w + x],
                     heights[(y + 1) * w + (x + 1)],
                 ];
-                nb.sort_by(|a, b| a.total_cmp(b));
+                crate::parallel::sort_f32_asc(&mut nb);
                 let med = 0.5 * (nb[3] + nb[4]);
                 let spread = (nb[7] - nb[0]).max(cell_m * 0.45);
                 if (z - med).abs() > (spread * 1.85).max(cell_m * 2.2) {
@@ -322,7 +322,7 @@ pub fn evaluate_terrain(hf: &HeightField) -> EvalReport {
         let mean_h =
             (finite_h.iter().map(|&v| v as f64).sum::<f64>() / finite_h.len() as f64) as f32;
         let hi = ((mean_h - elevation_min_m) / relief_m).clamp(0.0, 1.0);
-        finite_h.sort_by(|a, b| a.total_cmp(b));
+        crate::parallel::sort_f32_asc(&mut finite_h);
         let last = finite_h.len() - 1;
         let mut curve = [0.0f32; 11];
         for (k, slot) in curve.iter_mut().enumerate() {
@@ -457,7 +457,7 @@ pub fn evaluate_and_autofix(hf: &mut HeightField) -> EvalReport {
                     heights[(y + 1) * w + x],
                     heights[(y + 1) * w + (x + 1)],
                 ];
-                nb.sort_by(|a, b| a.total_cmp(b));
+                crate::parallel::sort_f32_asc(&mut nb);
                 let med = 0.5 * (nb[3] + nb[4]);
                 let spread = (nb[7] - nb[0]).max(cell_m * 0.45);
                 if (z - med).abs() > (spread * 1.85).max(cell_m * 2.2) {

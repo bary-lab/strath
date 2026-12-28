@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Instant;
 use strath::dsl::{
@@ -118,10 +119,12 @@ impl<'a> ParsedArgs<'a> {
         Ok(Self { values, flags })
     }
 
+    #[inline(never)]
     fn has(&self, flag: &str) -> bool {
         self.flags.contains(&flag)
     }
 
+    #[inline(never)]
     fn str_opt(&self, flag: &str) -> Option<&'a str> {
         self.values
             .iter()
@@ -161,28 +164,12 @@ impl<'a> ParsedArgs<'a> {
 
     #[inline(never)]
     fn parse_u32(&self, flag: &str, default: u32) -> Result<u32, String> {
-        match self.str_opt(flag) {
-            None => Ok(default),
-            Some(raw) => raw
-                .parse::<u32>()
-                .map_err(|_| format!("invalid unsigned integer `{raw}` for `{flag}`")),
-        }
+        Ok(self.parse_u32_opt(flag)?.unwrap_or(default))
     }
 
     #[inline(never)]
     fn parse_f32(&self, flag: &str, default: f32) -> Result<f32, String> {
-        match self.str_opt(flag) {
-            None => Ok(default),
-            Some(raw) => {
-                let v = raw
-                    .parse::<f32>()
-                    .map_err(|_| format!("invalid number `{raw}` for `{flag}`"))?;
-                if !v.is_finite() {
-                    return Err(format!("non-finite number `{raw}` for `{flag}`"));
-                }
-                Ok(v)
-            }
-        }
+        Ok(self.parse_f32_opt(flag)?.unwrap_or(default))
     }
 
     #[inline(never)]
@@ -579,24 +566,26 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         write_orm_png(&p_orm, &pkg.field, &pkg.biomes).map_err(|e| io_err("write", &p_orm, e))?;
         let p_usd = dir.join("terrain_lod0.usda");
         export_terrain_usda(&p_usd, &mesh0).map_err(|e| io_err("write", &p_usd, e))?;
-        mesh_summary.push_str(&format!(
+        let _ = write!(
+            mesh_summary,
             " | usda={:.1}ms LOD0={}tris (OpenUSD PBR)",
             t_usd.elapsed().as_secs_f64() * 1000.0,
             mesh0.triangle_count()
-        ));
+        );
     }
 
     if let Some(tcfg) = tiles_cfg {
         let t_dir = dir.join("tiles");
         let wgrid = export_world_tiles(&t_dir, &pkg.field, tcfg)
             .map_err(|e| io_err("export tiles", &t_dir, e))?;
-        mesh_summary.push_str(&format!(
+        let _ = write!(
+            mesh_summary,
             " | tiles={}x{}({}x{},1px-shared)",
             wgrid.grid_x,
             wgrid.grid_y,
             wgrid.tiles.first().map(|t| t.width).unwrap_or(0),
             wgrid.tiles.first().map(|t| t.height).unwrap_or(0)
-        ));
+        );
     }
 
     if !do_export_all
@@ -605,7 +594,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         let p_cnt = dir.join("contours.geojson");
         let n_cnt = export_contours_geojson(&p_cnt, &pkg.field, ci)
             .map_err(|e| io_err("write", &p_cnt, e))?;
-        mesh_summary.push_str(&format!(" | contours={n_cnt}lines(@{ci:.0}m)"));
+        let _ = write!(mesh_summary, " | contours={n_cnt}lines(@{ci:.0}m)");
     }
 
     if !do_export_all && do_export_asc {
@@ -620,7 +609,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         let p_rd = dir.join("roads.geojson");
         let n_rd =
             export_roads_geojson(&p_rd, &pkg.roads).map_err(|e| io_err("write", &p_rd, e))?;
-        mesh_summary.push_str(&format!(" | roads={n_rd}"));
+        let _ = write!(mesh_summary, " | roads={n_rd}");
     }
 
     if let Some(ref ffield) = pkg.flood
@@ -629,12 +618,13 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         let p_fl = dir.join("flood_zones.geojson");
         let n_fl = export_flood_zones_geojson(&p_fl, ffield, pkg.field.scale.world_size_m)
             .map_err(|e| io_err("write", &p_fl, e))?;
-        mesh_summary.push_str(&format!(
+        let _ = write!(
+            mesh_summary,
             " | flood={}({:.1}%,vol={:.0}m3,contours={n_fl})",
             ffield.mode.name(),
             ffield.flooded_area_pct,
             ffield.total_volume_m3
-        ));
+        );
     }
 
     if !pkg.pcg_points.is_empty() || do_export_all {
@@ -642,7 +632,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         let n_sc = export_scatter_geojson(&p_sc, &pkg.pcg_points, pkg.field.scale.world_size_m)
             .map_err(|e| io_err("write", &p_sc, e))?;
         if !pkg.pcg_points.is_empty() {
-            mesh_summary.push_str(&format!(" | pcg_scatter={n_sc}pts"));
+            let _ = write!(mesh_summary, " | pcg_scatter={n_sc}pts");
         }
     }
 
@@ -656,10 +646,11 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
             .map_err(|e| format!("volumetric mesh manifold check failed: {e}"))?;
         export_volumetric_obj(&p_vobj, &pkg.field, &pkg.volumetric_features, vcfg)
             .map_err(|e| io_err("write", &p_vobj, e))?;
-        mesh_summary.push_str(&format!(
+        let _ = write!(
+            mesh_summary,
             " | volumetric3d={}tris (closed manifold)",
             vmesh.triangle_count()
-        ));
+        );
     }
 
     if do_export_masks && !pkg.masks.is_empty() {

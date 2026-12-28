@@ -7,7 +7,7 @@
 
 use crate::field::HeightField;
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::collections::{BinaryHeap, VecDeque};
 use std::f32::consts::SQRT_2;
 
 /// Hydrology solver configuration.
@@ -254,7 +254,7 @@ pub fn solve_hydrology(hf: &mut HeightField, cfg: HydrologyConfig) -> HydrologyR
 
     // 2. Topological sort by descending conditioned elevation (acyclic by construction)
     let mut order: Vec<usize> = (0..n).collect();
-    order.sort_unstable_by(|&a, &b| filled[b].total_cmp(&filled[a]));
+    crate::parallel::sort_indices_by_f32_desc(&mut order, &filled);
 
     // 3. Hybrid MFD / D8 flow accumulation:
     //    - Steep natural slopes use Freeman MFD for smooth dendritic hillslope dispersion
@@ -398,9 +398,14 @@ pub fn solve_hydrology(hf: &mut HeightField, cfg: HydrologyConfig) -> HydrologyR
         }
     }
 
-    waterfalls.sort_by(|a, b| (b.drop_m * b.flow).total_cmp(&(a.drop_m * a.flow)));
+    let mut wf_ord: Vec<usize> = (0..waterfalls.len()).collect();
+    crate::parallel::sort_slice_by(&mut wf_ord, |&a, &b| {
+        (waterfalls[b].drop_m * waterfalls[b].flow)
+            .total_cmp(&(waterfalls[a].drop_m * waterfalls[a].flow))
+    });
     let mut filtered_wf: Vec<WaterfallSite> = Vec::new();
-    for wf in waterfalls {
+    for wi in wf_ord {
+        let wf = waterfalls[wi];
         let too_close = filtered_wf.iter().any(|o| {
             let dx = o.x as isize - wf.x as isize;
             let dy = o.y as isize - wf.y as isize;
@@ -649,9 +654,13 @@ pub fn apply_plunge_pools_and_alluvial_fans(
     }
 
     // Keep up to 16 strongest well-spaced alluvial fans
-    fan_apexes.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let mut fan_ord: Vec<usize> = (0..fan_apexes.len()).collect();
+    crate::parallel::sort_slice_by(&mut fan_ord, |&a, &b| {
+        fan_apexes[b].1.total_cmp(&fan_apexes[a].1)
+    });
     let mut selected_fans: Vec<(usize, f32, f32, f32)> = Vec::new();
-    for cand in fan_apexes {
+    for fi in fan_ord {
+        let cand = fan_apexes[fi];
         let cx = (cand.0 % w) as isize;
         let cy = (cand.0 / w) as isize;
         let too_close = selected_fans.iter().any(|&(oi, _, _, _)| {
@@ -779,9 +788,13 @@ pub fn apply_plunge_pools_standalone(hf: &mut HeightField, min_slope_deg: f32) {
             }
         }
     }
-    waterfalls.sort_by(|a, b| (b.drop_m * b.flow).total_cmp(&(a.drop_m * a.flow)));
-    waterfalls.truncate(16);
-    apply_plunge_pools_and_alluvial_fans(hf, &waterfalls, &d8_down, eff_river_thresh);
+    let mut wf_ord: Vec<usize> = (0..waterfalls.len()).collect();
+    crate::parallel::sort_slice_by(&mut wf_ord, |&a, &b| {
+        (waterfalls[b].drop_m * waterfalls[b].flow)
+            .total_cmp(&(waterfalls[a].drop_m * waterfalls[a].flow))
+    });
+    let top_wf: Vec<WaterfallSite> = wf_ord.into_iter().take(16).map(|i| waterfalls[i]).collect();
+    apply_plunge_pools_and_alluvial_fans(hf, &top_wf, &d8_down, eff_river_thresh);
 }
 
 /// Summary metadata for one major hydrological watershed (drainage basin).
@@ -903,24 +916,31 @@ pub fn compute_watersheds(hf: &HeightField, top_k: usize) -> WatershedMap {
     }
 
     // 3. Tally basin cell counts and rank top-K largest watersheds deterministically
-    let mut counts: HashMap<usize, usize> = HashMap::new();
+    let mut counts = vec![0usize; n];
     for &sink in &outlet_of {
         if sink < n {
-            *counts.entry(sink).or_insert(0) += 1;
+            counts[sink] += 1;
         }
     }
-    let mut ranked: Vec<(usize, usize)> = counts.into_iter().collect();
-    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut ranked: Vec<usize> = counts
+        .iter()
+        .enumerate()
+        .filter_map(|(sink, &cnt)| (cnt > 0).then_some(sink))
+        .collect();
+    crate::parallel::sort_slice_by(&mut ranked, |&a, &b| {
+        counts[b].cmp(&counts[a]).then_with(|| a.cmp(&b))
+    });
 
     let keep = top_k.max(1).min(ranked.len());
     let cell_m = hf.cell_size_m() as f64;
     let cell_area_km2 = (cell_m * cell_m) / 1_000_000.0;
 
-    let mut sink_to_id: HashMap<usize, u32> = HashMap::with_capacity(keep);
+    let mut sink_to_id = vec![0u32; n];
     let mut basins = Vec::with_capacity(keep);
-    for (rank_idx, &(sink, cnt)) in ranked.iter().take(keep).enumerate() {
+    for (rank_idx, &sink) in ranked.iter().take(keep).enumerate() {
+        let cnt = counts[sink];
         let id = (rank_idx + 1) as u32;
-        sink_to_id.insert(sink, id);
+        sink_to_id[sink] = id;
         basins.push(WatershedBasin {
             id,
             outlet_x: sink % w,
@@ -933,7 +953,7 @@ pub fn compute_watersheds(hf: &HeightField, top_k: usize) -> WatershedMap {
 
     let basin_ids = outlet_of
         .iter()
-        .map(|&sink| sink_to_id.get(&sink).copied().unwrap_or(0))
+        .map(|&sink| if sink < n { sink_to_id[sink] } else { 0 })
         .collect();
 
     WatershedMap {
@@ -971,7 +991,7 @@ fn extract_river_polylines(
                     || (i % w == 0 || i % w == w - 1 || i / w == 0 || i / w == h - 1))
         })
         .collect();
-    mouths.sort_by(|&a, &b| flow[b].total_cmp(&flow[a]));
+    crate::parallel::sort_indices_by_f32_desc(&mut mouths, flow);
 
     let mut visited = vec![false; n];
     let mut rivers = Vec::new();

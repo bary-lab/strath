@@ -647,3 +647,20 @@
   - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
   - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**175/175**（139 单元测试 + 36 集成测试）全绿！
   - 双档 `release-lite` 体积：`lite` = **881.4 KiB (`902,544 B`, `<= 900 KiB`)**、`full` = **2.32 MiB (`2,437,824 B`, `<= 2.64 MiB`)**。
+
+## `v3.5.26` — 78 算子、180/180 测试里程碑 & `-Wl,-map` Mach-O 专项深度无损瘦身（`-48.9 KiB`）：瑞士 SLF 雪崩 (`mask_avalanche`) & 干旱丹霞恶地 (`badlands`)
+- **`-Wl,-map` Mach-O 双档专项无损瘦身 ([`src/parallel.rs`](./src/parallel.rs), [`src/mask.rs`](./src/mask.rs), [`src/hydrology.rs`](./src/hydrology.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/main.rs`](./src/main.rs), [`src/io/html.rs`](./src/io/html.rs))**：
+  - 使用 `-C link-arg=-Wl,-map` 剖析全库符号分布，在 [`src/parallel.rs`](./src/parallel.rs) 实现零 `unsafe`、零额外堆分配、最坏时间 $O(N \log N)$ 的共享紧凑堆排 `heapsort_by_dyn` / `sort_slice_by` / `sort_f32_asc` / `sort_indices_by_f32_desc`，替换全仓全部 18 处生产 `.sort*`（消除 100% 属于 `strath` 的 `core::slice::sort` driftsort 泛型单态化膨胀，`~33.4 KiB`）；
+  - 将 `MaskRegister` 中全仓唯一的 `BTreeMap<String, MaskField>` 替换为保持相同有序语义的 `Vec<(String, MaskField)>` 二分查找（彻底剥离 `alloc::collections::btree`）；将 `compute_watersheds` 的 `HashMap<usize, _>` 替换为更快的扁平 `Vec` 数组；在 `dsl.rs` 与 `main.rs` 抽离 `#[inline(never)]` 公共参数与 `FractalParams`/`StratovolcanoConfig`/`DemImportConfig` 解析器并精简 `html.rs` 模板空白；
+  - **在新增两大复杂算子的前提下**，实现跨 16 KiB Mach-O `__TEXT` 页（48 页 → 47 页）无损回落：`lite` 从 `881.4 KiB` (`902,544 B`) 直降至 **`832.5 KiB` (`852,512 B`, `-48.9 KiB`)**，`full` 从 `2.32 MiB` (`2,437,824 B`) 直降至 **`2.28 MiB` (`2,387,808 B`, `-48.8 KiB`)**！
+- **瑞士 SLF 高山雪崩起始区（PRA）与能量线冲出区评估 ([`src/mask.rs`](./src/mask.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs), [`src/wasm_api.rs`](./src/wasm_api.rs))**：
+  - 新增第 77 个 DSL 算子 `mask_avalanche`（`AvalancheConfig`、`AvalancheField`、`compute_avalanche`、`mask_avalanche`）：基于 Maggioni & Gruber (2003) 与瑞士 SLF 工程雪崩模型，在 `snowline` 以上坡度处于 `min_slope..=max_slope`（默认 `28°..55°`、`38°` 达峰值；平地 `<28°` 与垂直崖壁 `>60°` 严格为 `0`）计算起始概率 PRA，再按高程降序沿最陡下降邻域按 Heim $\alpha$ 能量角（`alpha_deg = 22°`）向谷底延伸冲出堆积带；透传 `release_pct`/`runout_pct`/`high_hazard_pct` 至 `wasm_api::generate_and_eval_json`。
+  - 解析单元测试验证：`0°` 平地与 `75°` 悬崖 PRA 严格为 `0.0`，`38°` 雪线上方陡坡精准触发高 PRA 并沿下坡冲出至平坦谷底且在能量线末端精准归 `0`。
+- **干旱恶地/丹霞密集刀脊冲沟地貌算子 ([`src/tectonics.rs`](./src/tectonics.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs))**：
+  - 新增第 78 个 DSL 算子 `badlands`（`BadlandsConfig`、`apply_badlands`）：面向南达科他恶地/中国丹霞地貌，采用多级锐利 Ridged 刀脊分形与斜坡方向拉长分枝冲沟，沿中等坡面雕刻高密度陡直细沟（自动保护平坦台顶与极陡岩壁，严格受 `depth` 上限约束，支持 `mask=<name>` 局部调制）；MCP `strath_list` 精确暴露 **78 个 DSL 算子**。
+  - 单元测试验证在倾斜斜坡上刻蚀出高密度刀脊冲沟、下切幅度严格有界、零 `NaN` 且确定性复现。
+- **全栈三目标验证、安全审计与 180/180 测试里程碑**：
+  - `#![forbid(unsafe_code)]`：`0` `unsafe`、`0` 生产 `.unwrap()/.expect()`。
+  - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
+  - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**180/180**（143 单元测试 + 37 集成测试）全绿，正式突破 **180+ 双模式测试里程碑**！
+  - 双档 `release-lite` 体积：`lite` = **832.5 KiB (`852,512 B`, `-48.9 KiB`, `<= 835 KiB`)**、`full` = **2.28 MiB (`2,387,808 B`, `-48.8 KiB`, `<= 2.64 MiB`)**。

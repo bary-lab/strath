@@ -824,7 +824,7 @@ pub fn apply_river_or_loch_basin(hf: &mut HeightField, cfg: LochConfig) {
             .clamp(0.0, (h - 1) as f32) as usize;
         rim_samples.push(hf.elevation(px, py));
     }
-    rim_samples.sort_by(|a, b| a.total_cmp(b));
+    crate::parallel::sort_f32_asc(&mut rim_samples);
     let natural_water_level = (rim_samples[rim_samples.len() / 4] + cfg.water_level_bias_m)
         .max(sea_floor_guard + cfg.max_depth_m + 6.0);
 
@@ -1640,6 +1640,153 @@ pub fn apply_impact_crater(hf: &mut HeightField, cfg: ImpactCraterConfig) {
     }
 }
 
+/// Configuration for Arid Badlands / Danxia Dense Knife-Ridge Rill Erosion (`badlands`).
+#[derive(Debug, Clone, Copy)]
+pub struct BadlandsConfig {
+    /// Dominant knife-ridge & rill spacing in meters (default `120.0`).
+    pub scale_m: f32,
+    /// Maximum gully incision depth in meters (default `45.0`).
+    pub depth_m: f32,
+    /// Ridge-fin sharpness exponent (`1.0..=6.0`, default `3.0`).
+    pub sharpness: f32,
+    /// Secondary branching micro-rill weight in `[0.0, 1.0]` (default `0.65`).
+    pub rills: f32,
+    /// Deterministic rill-network seed (default `42`).
+    pub seed: u32,
+}
+
+impl Default for BadlandsConfig {
+    fn default() -> Self {
+        Self {
+            scale_m: 120.0,
+            depth_m: 45.0,
+            sharpness: 3.0,
+            rills: 0.65,
+            seed: 42,
+        }
+    }
+}
+
+/// Sculpts South Dakota Badlands / Zhangye Danxia geomorphology: etches high-density branching
+/// sharp knife-ridges and rib-like rill gullies across moderate slopes while stiffening resistant
+/// crest fins in `hf.hardness`.
+#[inline(never)]
+pub fn apply_badlands(hf: &mut HeightField, cfg: BadlandsConfig) {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    if w < 3 || h < 3 || cfg.depth_m <= 0.1 {
+        return;
+    }
+
+    let world = hf.scale.world_size_m.max(1.0);
+    let cell_m = hf.cell_size_m().max(0.25);
+    let scale_m = cfg.scale_m.clamp(cell_m * 2.0, world);
+    let depth = cfg.depth_m.clamp(0.5, 500.0);
+    let sharp = cfg.sharpness.clamp(1.0, 6.0);
+    let rills_w = cfg.rills.clamp(0.0, 1.0);
+    let sea = hf.scale.sea_level_m;
+    let base_freq = (world / scale_m).clamp(1.0, 96.0);
+
+    let p_warp = FractalParams {
+        freq: (base_freq * 0.45).max(1.0),
+        octaves: 3,
+        lacunarity: 2.1,
+        gain: 0.5,
+        seed: cfg.seed.wrapping_add(17),
+        tileable: hf.scale.tileable,
+    };
+    let p_main = FractalParams {
+        freq: base_freq,
+        octaves: 3,
+        lacunarity: 2.15,
+        gain: 0.50,
+        seed: cfg.seed.wrapping_add(97),
+        tileable: hf.scale.tileable,
+    };
+    let p_micro = FractalParams {
+        freq: (base_freq * 2.35).min(192.0),
+        octaves: 2,
+        lacunarity: 2.0,
+        gain: 0.48,
+        seed: cfg.seed.wrapping_add(311),
+        tileable: hf.scale.tileable,
+    };
+
+    let heights = hf.combined_heights();
+    let mut cuts = vec![0.0f32; n];
+    let mut crest_sig = vec![0.0f32; n];
+    let inv_w = 1.0 / (w - 1).max(1) as f32;
+    let inv_h = 1.0 / (h - 1).max(1) as f32;
+    let inv_2l = 1.0 / (2.0 * cell_m);
+
+    for y in 0..h {
+        let ym = y.saturating_sub(1);
+        let yp = (y + 1).min(h - 1);
+        let vn = y as f32 * inv_h;
+        for x in 0..w {
+            let i = y * w + x;
+            let z = heights[i];
+            if !z.is_finite() || z <= sea {
+                continue;
+            }
+            let xm = x.saturating_sub(1);
+            let xp = (x + 1).min(w - 1);
+            let gx = (heights[y * w + xp] - heights[y * w + xm]) * inv_2l;
+            let gy = (heights[yp * w + x] - heights[ym * w + x]) * inv_2l;
+            let slope_mag = gx.hypot(gy);
+            let slope_deg = slope_mag.atan().to_degrees();
+
+            // Active across moderate badlands hillslopes (6°..50°), with gentle pediment base factor
+            let slope_env = if slope_deg < 4.0 {
+                0.28 + 0.72 * (slope_deg / 4.0)
+            } else {
+                (1.0 - smoothstep(46.0, 68.0, slope_deg)).max(0.20)
+            };
+
+            let un = x as f32 * inv_w;
+            // Domain warp aligned gently with local downslope vector to form branching dendritic rills
+            let (dir_x, dir_y) = if slope_mag > 1e-4 {
+                (gx / slope_mag, gy / slope_mag)
+            } else {
+                (
+                    std::f32::consts::FRAC_1_SQRT_2,
+                    std::f32::consts::FRAC_1_SQRT_2,
+                )
+            };
+            let wv = fbm(un, vn, p_warp) * (0.22 / base_freq.max(1.0));
+            let wu = un + wv * dir_y;
+            let wv_y = vn - wv * dir_x;
+
+            // Knife-ridge billow/ridged profile: 1.0 at razor crest, 0.0 at incised V-gully floor
+            let n1 = fbm(wu, wv_y, p_main).abs().clamp(0.0, 1.0);
+            let fin1 = (1.0 - n1).powf(sharp);
+            let n2 = fbm(wu + 0.13 * dir_x, wv_y + 0.13 * dir_y, p_micro)
+                .abs()
+                .clamp(0.0, 1.0);
+            let fin2 = (1.0 - n2).powf((sharp * 0.85).max(1.2));
+
+            let ridge = (fin1 * (1.0 - 0.42 * rills_w) + fin2 * (0.42 * rills_w)).clamp(0.0, 1.0);
+            let gully = (1.0 - ridge) * slope_env;
+            cuts[i] = (depth * gully).clamp(0.0, depth);
+            crest_sig[i] = ridge * slope_env;
+        }
+    }
+
+    for i in 0..n {
+        let cut = cuts[i];
+        if cut > 1e-4 {
+            let take_sed = hf.sediment[i].min(cut);
+            hf.sediment[i] -= take_sed;
+            hf.bedrock[i] -= cut - take_sed;
+            hf.wear[i] += cut;
+        }
+        if crest_sig[i] > 0.35 {
+            hf.hardness[i] = (hf.hardness[i] + 0.20 * crest_sig[i]).clamp(0.15, 0.96);
+        }
+    }
+}
+
 #[inline]
 pub fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
@@ -2054,5 +2201,54 @@ mod tests {
         assert_eq!(a.sediment, b.sediment);
         // Far corner (~2545m = 4.24*R > 2.6*R) stays completely undisturbed
         assert!((a.elevation(0, 0) - 250.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn badlands_etches_dense_knife_ridge_rills_bounded_by_depth_and_is_deterministic() {
+        let scale = WorldScale {
+            world_size_m: 1280.0, // 65x65 => cell_m = 20m
+            max_elevation_m: 800.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let mut a = HeightField::new(65, 65, scale);
+        for y in 0..65 {
+            for x in 0..65 {
+                let i = a.idx(x, y);
+                // Smooth 20° dome/hillslope
+                let r = ((x as f32 - 32.0).hypot(y as f32 - 32.0)) * 20.0;
+                a.bedrock[i] = (420.0 - r * 0.36).max(60.0);
+            }
+        }
+        let orig = a.bedrock.clone();
+        let mut b = a.clone();
+        let cfg = BadlandsConfig {
+            scale_m: 120.0,
+            depth_m: 45.0,
+            sharpness: 3.0,
+            rills: 0.65,
+            seed: 42,
+        };
+        apply_badlands(&mut a, cfg);
+        apply_badlands(&mut b, cfg);
+
+        assert_eq!(a.count_non_finite(), 0);
+        assert_eq!(a.bedrock, b.bedrock);
+        let mut max_cut = 0.0f32;
+        let mut cut_cells = 0usize;
+        for (&z0, &z1) in orig.iter().zip(a.bedrock.iter()) {
+            let cut = z0 - z1;
+            assert!(
+                (-1e-4..=45.01).contains(&cut),
+                "badlands cut {cut:.2}m out of [0, 45m]"
+            );
+            if cut > 8.0 {
+                cut_cells += 1;
+            }
+            if cut > max_cut {
+                max_cut = cut;
+            }
+        }
+        assert!(max_cut > 20.0 && cut_cells > 500, "badlands must carve dense rills: max={max_cut:.1}m cells={cut_cells}");
     }
 }

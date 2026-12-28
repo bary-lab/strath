@@ -1015,7 +1015,7 @@ pub fn count_max_column_intersections(mesh: &TerrainMesh, probe_grid: usize) -> 
                     hits.push(y);
                 }
             }
-            hits.sort_by(|a, b| a.total_cmp(b));
+            crate::parallel::sort_f32_asc(&mut hits);
             // Deduplicate hits within 1.5m (shared triangle edge crossings)
             let mut distinct = 0usize;
             let mut last_y = f32::NEG_INFINITY;

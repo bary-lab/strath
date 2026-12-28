@@ -122,9 +122,85 @@ where
     par_map_rows_dyn(height, &f)
 }
 
+#[inline(never)]
+fn heapsort_by_dyn<T>(slice: &mut [T], cmp: &mut dyn FnMut(&T, &T) -> std::cmp::Ordering) {
+    let len = slice.len();
+    if len <= 1 {
+        return;
+    }
+    let sift = |s: &mut [T],
+                mut root: usize,
+                end: usize,
+                cmp: &mut dyn FnMut(&T, &T) -> std::cmp::Ordering| {
+        loop {
+            let left = 2 * root + 1;
+            if left >= end {
+                break;
+            }
+            let mut best = left;
+            let right = left + 1;
+            if right < end && cmp(&s[left], &s[right]) == std::cmp::Ordering::Less {
+                best = right;
+            }
+            if cmp(&s[root], &s[best]) == std::cmp::Ordering::Less {
+                s.swap(root, best);
+                root = best;
+            } else {
+                break;
+            }
+        }
+    };
+    let mut start = len / 2;
+    while start > 0 {
+        start -= 1;
+        sift(slice, start, len, cmp);
+    }
+    let mut end = len;
+    while end > 1 {
+        end -= 1;
+        slice.swap(0, end);
+        sift(slice, 0, end, cmp);
+    }
+}
+
+/// Compact in-place $O(N \log N)$ heapsort eliminating `core::slice::sort` driftsort code bloat.
+#[inline]
+pub(crate) fn sort_slice_by<T>(
+    slice: &mut [T],
+    mut cmp: impl FnMut(&T, &T) -> std::cmp::Ordering,
+) {
+    heapsort_by_dyn(slice, &mut cmp);
+}
+
+/// Non-generic ascending `f32::total_cmp` $O(N \log N)$ in-place heapsort.
+#[inline(never)]
+pub(crate) fn sort_f32_asc(slice: &mut [f32]) {
+    heapsort_by_dyn(slice, &mut f32::total_cmp);
+}
+
+/// Non-generic descending index heapsort ordering `order` by `values[idx]` descending.
+#[inline(never)]
+pub(crate) fn sort_indices_by_f32_desc(order: &mut [usize], values: &[f32]) {
+    heapsort_by_dyn(order, &mut |&a, &b| values[b].total_cmp(&values[a]));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_heapsort_helpers_match_exact_total_order() {
+        let mut xs = vec![9.5f32, -2.0, 4.25, 0.0, 9.5, -100.0, 3.25, 1.0];
+        sort_f32_asc(&mut xs);
+        assert_eq!(xs, vec![-100.0, -2.0, 0.0, 1.0, 3.25, 4.25, 9.5, 9.5]);
+
+        let vals = [12.0f32, 85.0, 3.0, 44.0, 85.0, -5.0];
+        let mut ord: Vec<usize> = (0..vals.len()).collect();
+        sort_indices_by_f32_desc(&mut ord, &vals);
+        for w in ord.windows(2) {
+            assert!(vals[w[0]] >= vals[w[1]]);
+        }
+    }
 
     #[test]
     fn par_rows_matches_serial() {

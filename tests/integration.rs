@@ -2705,7 +2705,7 @@ fn v3525_76_ops_mce_suitability_and_river_delta_cli() {
         .get("dsl_ops")
         .and_then(|v| v.as_array())
         .expect("dsl_ops must be a JSON array");
-    assert_eq!(ops.len(), 76, "strath v3.5.25 must expose exact 76 DSL operators");
+    assert!(ops.len() >= 76, "strath v3.5.25 must expose >= 76 DSL operators");
     assert!(ops.iter().any(|o| o.as_str() == Some("mask_suitability")));
     assert!(ops.iter().any(|o| o.as_str() == Some("river_delta")));
 
@@ -2754,6 +2754,81 @@ world res=64 size=1600 max_h=600 sea=0 seed=75
         String::from_utf8_lossy(&build.stderr)
     );
     assert!(out_dir.join("masks/site_mask.png").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v3526_78_ops_180_tests_milestone_slf_avalanche_and_badlands_cli() {
+    let bin = env!("CARGO_BIN_EXE_strath");
+    let dir = std::env::temp_dir().join("strath_integration_v3526_avalanche_badlands");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Verify MCP `strath_list` advertises exact 78 DSL operators
+    let mut srv = strath::mcp::McpServer::new();
+    let list_resp = srv
+        .handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"strath_list","arguments":{}}}"#)
+        .unwrap();
+    let outer = parse_json(&list_resp).unwrap();
+    let text = outer
+        .get("result")
+        .and_then(|r| r.get("content"))
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|x| x.get("text"))
+        .and_then(|t| t.as_str())
+        .unwrap();
+    let inner = parse_json(text).unwrap();
+    let ops = inner
+        .get("dsl_ops")
+        .and_then(|v| v.as_array())
+        .expect("dsl_ops must be a JSON array");
+    assert_eq!(ops.len(), 78, "strath v3.5.26 must expose exact 78 DSL operators");
+    assert!(ops.iter().any(|o| o.as_str() == Some("mask_avalanche")));
+    assert!(ops.iter().any(|o| o.as_str() == Some("badlands")));
+
+    // 2. End-to-end CLI inspect + build with badlands + Swiss SLF mask_avalanche
+    let dsl_path = dir.join("danxia_avalanche.strath");
+    let dsl = "\
+world res=64 size=1600 max_h=2200 sea=0 seed=76
+| ridged freq=1.4 oct=4 amp=1800 mode=replace
+| normalize min=750 max=2100
+| badlands scale=120 depth=45 sharpness=3.0 rills=0.65 seed=76
+| mask_avalanche snowline=1200 min_slope=28 max_slope=55 alpha=22 out=av_hazard
+| hydro fill_lakes=false carve=0
+| biome theme=alpine
+";
+    std::fs::write(&dsl_path, dsl).unwrap();
+
+    let insp = Command::new(bin)
+        .args(["inspect", dsl_path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(insp.status.success());
+    assert!(String::from_utf8_lossy(&insp.stdout).contains("\"av_hazard\""));
+
+    let out_dir = dir.join("out");
+    let build = Command::new(bin)
+        .args([
+            "build",
+            "--dsl",
+            dsl_path.to_str().unwrap(),
+            "--res",
+            "64",
+            "--cpu",
+            "--export-masks",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "v3.5.26 build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    assert!(out_dir.join("masks/av_hazard.png").exists());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

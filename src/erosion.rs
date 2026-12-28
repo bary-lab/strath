@@ -1186,7 +1186,7 @@ pub fn apply_glacial_carve(hf: &mut HeightField, cfg: GlacialCarveConfig) {
     for _ in 0..iters {
         let heights = hf.combined_heights();
         // 1. Top-down elevation-sorted glacial ice accumulation & downhill valley concentration
-        order.sort_unstable_by(|&a, &b| heights[b].total_cmp(&heights[a]));
+        crate::parallel::sort_indices_by_f32_desc(&mut order, &heights);
         for (i, &z) in heights.iter().enumerate() {
             if z.is_finite() && z > snowline {
                 ice[i] = ice_mult * (0.4 + ((z - snowline) / 220.0).min(2.5));

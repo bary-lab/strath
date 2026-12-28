@@ -34,29 +34,29 @@ use crate::level::{
     route_road,
 };
 use crate::mask::{
-    CurvatureKind, CurvatureMode, CurvatureZtConfig, CurvatureZtField, FloodConfig, FloodField,
-    FloodMode, GeomorphonConfig, HillshadeConfig, HillshadeField, HillshadeMode, InsolationConfig,
-    InsolationField, LandslideConfig, MaskCombineOp, MaskRegister, MultiViewshedConfig,
-    MultiViewshedField, MultiViewshedMode, OpennessConfig, OpennessField, OpennessMode,
-    RusleConfig, RusleField, SnowDriftConfig, SolarSeason, StreamDistanceConfig,
-    StreamDistanceField, SuitabilityConfig, SuitabilityField, SvfConfig, SvfField, TpiConfig,
-    TpiField, TpiMode, TwiConfig, TwiField, ViewshedConfig, WildfireConfig, WildfireField,
-    WindExposureConfig, WindExposureField, apply_hardness_mask, mask_blur, mask_cavity,
-    mask_combine, mask_curvature, mask_curvature_zt, mask_distance_to_stream, mask_flood,
-    mask_flow, mask_height, mask_hillshade, mask_insolation_with_config, mask_landform,
-    mask_landslide, mask_openness, mask_slope, mask_snow_drift, mask_soil_erosion,
-    mask_suitability, mask_svf, mask_tpi, mask_twi, mask_viewshed, mask_viewshed_multi,
-    mask_watershed, mask_wildfire, mask_wind_exposure,
+    AvalancheConfig, AvalancheField, CurvatureKind, CurvatureMode, CurvatureZtConfig,
+    CurvatureZtField, FloodConfig, FloodField, FloodMode, GeomorphonConfig, HillshadeConfig,
+    HillshadeField, HillshadeMode, InsolationConfig, InsolationField, LandslideConfig,
+    MaskCombineOp, MaskRegister, MultiViewshedConfig, MultiViewshedField, MultiViewshedMode,
+    OpennessConfig, OpennessField, OpennessMode, RusleConfig, RusleField, SnowDriftConfig,
+    SolarSeason, StreamDistanceConfig, StreamDistanceField, SuitabilityConfig, SuitabilityField,
+    SvfConfig, SvfField, TpiConfig, TpiField, TpiMode, TwiConfig, TwiField, ViewshedConfig,
+    WildfireConfig, WildfireField, WindExposureConfig, WindExposureField, apply_hardness_mask,
+    mask_avalanche, mask_blur, mask_cavity, mask_combine, mask_curvature, mask_curvature_zt,
+    mask_distance_to_stream, mask_flood, mask_flow, mask_height, mask_hillshade,
+    mask_insolation_with_config, mask_landform, mask_landslide, mask_openness, mask_slope,
+    mask_snow_drift, mask_soil_erosion, mask_suitability, mask_svf, mask_tpi, mask_twi,
+    mask_viewshed, mask_viewshed_multi, mask_watershed, mask_wildfire, mask_wind_exposure,
 };
 use crate::noise::FractalParams;
 use crate::tectonics::{
-    BlendMode, CanyonMeanderConfig, ImpactCraterConfig, KarstConfig, LochConfig, MesaStrataConfig,
-    SandDunesConfig, StrataConfig, StratovolcanoConfig, TectonicConfig, VolcanoConfig,
-    apply_canyon_meander, apply_canyon_river_ribbon, apply_domain_warp, apply_fbm,
-    apply_glacial_valley, apply_highland_escarpment, apply_impact_crater, apply_island_archipelago,
-    apply_karst_dissolve, apply_mesa_strata, apply_ridged, apply_river_or_loch_basin,
-    apply_sand_dunes, apply_strata_terrace, apply_stratovolcano, apply_swiss,
-    apply_tectonic_voronoi, apply_volcano_caldera,
+    BadlandsConfig, BlendMode, CanyonMeanderConfig, ImpactCraterConfig, KarstConfig, LochConfig,
+    MesaStrataConfig, SandDunesConfig, StrataConfig, StratovolcanoConfig, TectonicConfig,
+    VolcanoConfig, apply_badlands, apply_canyon_meander, apply_canyon_river_ribbon,
+    apply_domain_warp, apply_fbm, apply_glacial_valley, apply_highland_escarpment,
+    apply_impact_crater, apply_island_archipelago, apply_karst_dissolve, apply_mesa_strata,
+    apply_ridged, apply_river_or_loch_basin, apply_sand_dunes, apply_strata_terrace,
+    apply_stratovolcano, apply_swiss, apply_tectonic_voronoi, apply_volcano_caldera,
 };
 use crate::volumetric::{ArchConfig, CaveConfig, OverhangCliffConfig, VolumetricFeature};
 use std::collections::HashMap;
@@ -149,6 +149,8 @@ pub struct TerrainPackage {
     pub hillshade: Option<HillshadeField>,
     /// Optional GIS Multi-Criteria Evaluation suitability map & Top-K optimal sites (`mask_suitability`).
     pub suitability: Option<SuitabilityField>,
+    /// Optional Swiss SLF alpine avalanche PRA & alpha-angle runout (`mask_avalanche`) metrics.
+    pub avalanche: Option<AvalancheField>,
     pub theme: BiomeTheme,
     pub backend_name: String,
     pub used_gpu: bool,
@@ -357,13 +359,84 @@ pub fn parse_dsl(src: &str) -> Result<Pipeline, String> {
     })
 }
 
-fn get_opt_f32(args: &HashMap<String, String>, key: &str) -> Option<f32> {
-    args.get(key)
-        .and_then(|s| s.trim_end_matches(['m', 'd', 'e', 'g']).parse::<f32>().ok())
+#[inline(never)]
+fn get_arg<'a>(args: &'a HashMap<String, String>, key: &str) -> Option<&'a str> {
+    args.get(key).map(String::as_str)
 }
 
+#[inline(never)]
+fn req_arg<'a>(args: &'a HashMap<String, String>, key: &str, op: &str) -> Result<&'a str, String> {
+    get_arg(args, key).ok_or_else(|| format!("{op} requires `{key}`"))
+}
+
+#[inline(never)]
+fn bad_enum(op: &str, val: &str, expected: &str) -> String {
+    format!("unknown {op} `{val}` (expected {expected})")
+}
+
+#[inline(never)]
+fn parse_fractal(
+    args: &HashMap<String, String>,
+    freq: f32,
+    oct: u32,
+    lac: f32,
+    gain: f32,
+    seed: u32,
+    tileable: bool,
+) -> FractalParams {
+    FractalParams {
+        freq: get_f32(args, "freq", freq),
+        octaves: get_u32(args, "oct", oct),
+        lacunarity: get_f32(args, "lac", lac),
+        gain: get_f32(args, "gain", gain),
+        seed,
+        tileable,
+    }
+}
+
+#[inline(never)]
+fn parse_stratovolcano(args: &HashMap<String, String>, seed: u32) -> StratovolcanoConfig {
+    let d = StratovolcanoConfig::default();
+    StratovolcanoConfig {
+        x: get_opt_f32(args, "x").or_else(|| get_opt_f32(args, "cx")).unwrap_or(d.x),
+        y: get_opt_f32(args, "y").or_else(|| get_opt_f32(args, "cy")).unwrap_or(d.y),
+        radius_m: get_f32(args, "radius", d.radius_m),
+        height_m: get_f32(args, "height", d.height_m),
+        caldera_ratio: get_opt_f32(args, "caldera_ratio")
+            .or_else(|| get_opt_f32(args, "crater"))
+            .unwrap_or(d.caldera_ratio),
+        caldera_depth_m: get_opt_f32(args, "caldera_depth")
+            .or_else(|| get_opt_f32(args, "depth"))
+            .unwrap_or(d.caldera_depth_m),
+        breach_angle_deg: get_opt_f32(args, "breach_angle"),
+        gullies: get_usize(args, "gullies", d.gullies),
+        seed,
+    }
+}
+
+#[inline(never)]
+fn build_dem_cfg(args: &HashMap<String, String>, format: DemFormat, big_endian: bool) -> DemImportConfig {
+    DemImportConfig {
+        format,
+        min_elevation_m: get_opt_f32(args, "min_h").or_else(|| get_opt_f32(args, "min")),
+        max_elevation_m: get_opt_f32(args, "max_h").or_else(|| get_opt_f32(args, "max")),
+        z_scale: get_f32(args, "scale", 1.0),
+        z_offset_m: get_f32(args, "offset", 0.0),
+        src_width: get_opt_usize(args, "width").or_else(|| get_opt_usize(args, "src_w")),
+        src_height: get_opt_usize(args, "height").or_else(|| get_opt_usize(args, "src_h")),
+        big_endian,
+        blend: get_blend(args, BlendMode::Replace),
+    }
+}
+
+#[inline(never)]
+fn get_opt_f32(args: &HashMap<String, String>, key: &str) -> Option<f32> {
+    get_arg(args, key).and_then(|s| s.trim_end_matches(['m', 'd', 'e', 'g']).parse::<f32>().ok())
+}
+
+#[inline(never)]
 fn get_opt_usize(args: &HashMap<String, String>, key: &str) -> Option<usize> {
-    args.get(key).and_then(|s| s.parse::<usize>().ok())
+    get_arg(args, key).and_then(|s| s.parse::<usize>().ok())
 }
 
 #[inline(never)]
@@ -419,46 +492,47 @@ fn parse_point_list(spec: &str, min_pts: usize, op: &str) -> Result<Vec<[f32; 2]
 
 #[inline(never)]
 fn arg_out(args: &HashMap<String, String>, default: &str) -> String {
-    args.get("out")
-        .cloned()
-        .unwrap_or_else(|| default.to_string())
+    get_arg(args, "out").unwrap_or(default).to_string()
 }
 
 #[inline(never)]
 fn get_f32(args: &HashMap<String, String>, key: &str, default: f32) -> f32 {
-    args.get(key)
-        .and_then(|s| s.trim_end_matches(['m', 'd', 'e', 'g']).parse::<f32>().ok())
-        .unwrap_or(default)
+    get_opt_f32(args, key).unwrap_or(default)
 }
 
 #[inline(never)]
 fn get_u32(args: &HashMap<String, String>, key: &str, default: u32) -> u32 {
-    args.get(key)
+    get_arg(args, key)
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(default)
 }
 
 #[inline(never)]
 fn get_usize(args: &HashMap<String, String>, key: &str, default: usize) -> usize {
-    args.get(key)
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(default)
+    get_opt_usize(args, key).unwrap_or(default)
 }
 
 #[inline(never)]
 fn get_bool(args: &HashMap<String, String>, key: &str, default: bool) -> bool {
-    args.get(key)
-        .map(|s| matches!(s.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on"))
+    get_arg(args, key)
+        .map(|s| {
+            s.eq_ignore_ascii_case("true")
+                || s == "1"
+                || s.eq_ignore_ascii_case("yes")
+                || s.eq_ignore_ascii_case("on")
+        })
         .unwrap_or(default)
 }
 
 #[inline(never)]
 fn get_blend(args: &HashMap<String, String>, default: BlendMode) -> BlendMode {
-    match args.get("mode").map(|s| s.to_ascii_lowercase()).as_deref() {
-        Some("replace") => BlendMode::Replace,
-        Some("add") => BlendMode::Add,
-        Some("mul") | Some("multiply") => BlendMode::Multiply,
-        Some("max") => BlendMode::Max,
+    match get_arg(args, "mode") {
+        Some(s) if s.eq_ignore_ascii_case("replace") => BlendMode::Replace,
+        Some(s) if s.eq_ignore_ascii_case("add") => BlendMode::Add,
+        Some(s) if s.eq_ignore_ascii_case("mul") || s.eq_ignore_ascii_case("multiply") => {
+            BlendMode::Multiply
+        }
+        Some(s) if s.eq_ignore_ascii_case("max") => BlendMode::Max,
         _ => default,
     }
 }
@@ -517,6 +591,7 @@ pub fn execute_pipeline(
     let mut stream_distance: Option<StreamDistanceField> = None;
     let mut hillshade: Option<HillshadeField> = None;
     let mut suitability: Option<SuitabilityField> = None;
+    let mut avalanche: Option<AvalancheField> = None;
     let mut used_gpu = false;
     let mut stage_timings_ms = Vec::new();
 
@@ -672,6 +747,7 @@ pub fn execute_pipeline(
                 | "island"
                 | "highland"
                 | "karst_dissolve"
+                | "badlands"
                 | "coastal_erosion"
                 | "glacial_carve"
                 | "river_meander"
@@ -715,41 +791,40 @@ pub fn execute_pipeline(
             }
             "mask_curvature" => {
                 let out_name = arg_out(&st.args, "curvature");
-                if let Some(ks) = st.args.get("kind") {
-                    let kind = CurvatureKind::from_str_name(ks).ok_or_else(|| {
-                        format!("unknown mask_curvature kind `{ks}` (expected profile|plan|mean|gaussian)")
-                    })?;
-                    let cfg = CurvatureZtConfig {
-                        kind,
-                        gain: get_f32(&st.args, "gain", 1.0),
-                    };
-                    let (m, cfield) = mask_curvature_zt(&hf, cfg);
+                if let Some(ks) = get_arg(&st.args, "kind") {
+                    let kind = CurvatureKind::from_str_name(ks)
+                        .ok_or_else(|| bad_enum("mask_curvature kind", ks, "profile|plan|mean|gaussian"))?;
+                    let (m, cfield) = mask_curvature_zt(
+                        &hf,
+                        CurvatureZtConfig {
+                            kind,
+                            gain: get_f32(&st.args, "gain", 1.0),
+                        },
+                    );
                     masks.insert(out_name, m);
                     curvature_zt = Some(cfield);
                 } else {
-                    let mode = st
-                        .args
-                        .get("mode")
-                        .and_then(|s| CurvatureMode::from_str_name(s))
+                    let mode = get_arg(&st.args, "mode")
+                        .and_then(CurvatureMode::from_str_name)
                         .unwrap_or(CurvatureMode::Convex);
-                    let strength = get_f32(&st.args, "strength", 1.5);
-                    masks.insert(out_name, mask_curvature(&hf, mode, strength));
+                    masks.insert(out_name, mask_curvature(&hf, mode, get_f32(&st.args, "strength", 1.5)));
                 }
             }
             "mask_curvature_zt" => {
                 let out_name = arg_out(&st.args, "curv_mask");
                 let d = CurvatureZtConfig::default();
-                let kind = match st.args.get("kind") {
+                let kind = match get_arg(&st.args, "kind") {
                     None => d.kind,
-                    Some(ks) => CurvatureKind::from_str_name(ks).ok_or_else(|| {
-                        format!("unknown mask_curvature_zt kind `{ks}` (expected profile|plan|mean|gaussian)")
-                    })?,
+                    Some(ks) => CurvatureKind::from_str_name(ks)
+                        .ok_or_else(|| bad_enum("mask_curvature_zt kind", ks, "profile|plan|mean|gaussian"))?,
                 };
-                let cfg = CurvatureZtConfig {
-                    kind,
-                    gain: get_f32(&st.args, "gain", d.gain),
-                };
-                let (m, cfield) = mask_curvature_zt(&hf, cfg);
+                let (m, cfield) = mask_curvature_zt(
+                    &hf,
+                    CurvatureZtConfig {
+                        kind,
+                        gain: get_f32(&st.args, "gain", d.gain),
+                    },
+                );
                 masks.insert(out_name, m);
                 curvature_zt = Some(cfield);
             }
@@ -772,13 +847,9 @@ pub fn execute_pipeline(
                     .unwrap_or(45.0);
                 let decl = if let Some(d) = get_opt_f32(&st.args, "declination") {
                     d
-                } else if let Some(season_s) = st.args.get("season") {
+                } else if let Some(season_s) = get_arg(&st.args, "season") {
                     SolarSeason::from_str_name(season_s)
-                        .ok_or_else(|| {
-                            format!(
-                                "unknown mask_insolation season `{season_s}` (expected summer|equinox|winter)"
-                            )
-                        })?
+                        .ok_or_else(|| bad_enum("mask_insolation season", season_s, "summer|equinox|winter"))?
                         .declination_deg()
                 } else {
                     0.0
@@ -827,15 +898,14 @@ pub fn execute_pipeline(
             "mask_viewshed_multi" => {
                 let out_name = arg_out(&st.args, "cov_mask");
                 let d = MultiViewshedConfig::default();
-                let observers_uv = match st.args.get("points") {
+                let observers_uv = match get_arg(&st.args, "points") {
                     Some(ps) => parse_point_list(ps, 1, "mask_viewshed_multi")?,
                     None => d.observers_uv,
                 };
-                let mode = match st.args.get("mode") {
+                let mode = match get_arg(&st.args, "mode") {
                     None => d.mode,
-                    Some(ms) => MultiViewshedMode::from_str_name(ms).ok_or_else(|| {
-                        format!("unknown mask_viewshed_multi mode `{ms}` (expected union|count)")
-                    })?,
+                    Some(ms) => MultiViewshedMode::from_str_name(ms)
+                        .ok_or_else(|| bad_enum("mask_viewshed_multi mode", ms, "union|count"))?,
                 };
                 let target_height_m = get_opt_f32(&st.args, "target_height")
                     .or_else(|| get_opt_f32(&st.args, "target_h"))
@@ -865,11 +935,7 @@ pub fn execute_pipeline(
             }
             "mask_landform" => {
                 let out_name = arg_out(&st.args, "landform");
-                let class_spec = st
-                    .args
-                    .get("class")
-                    .map(String::as_str)
-                    .unwrap_or("ridge");
+                let class_spec = get_arg(&st.args, "class").unwrap_or("ridge");
                 let d = GeomorphonConfig::default();
                 let cfg = GeomorphonConfig {
                     lookup_m: get_f32(&st.args, "radius", get_f32(&st.args, "lookup", d.lookup_m)),
@@ -879,14 +945,9 @@ pub fn execute_pipeline(
             }
             "mask_flood" | "flood_sim" => {
                 let out_name = arg_out(&st.args, "flood_mask");
-                let mode_str = st
-                    .args
-                    .get("mode")
-                    .map(String::as_str)
-                    .unwrap_or("lake");
-                let mode = FloodMode::from_str_name(mode_str).ok_or_else(|| {
-                    format!("unknown mask_flood mode `{mode_str}` (expected surge|lake|pluvial)")
-                })?;
+                let mode_str = get_arg(&st.args, "mode").unwrap_or("lake");
+                let mode = FloodMode::from_str_name(mode_str)
+                    .ok_or_else(|| bad_enum("mask_flood mode", mode_str, "surge|lake|pluvial"))?;
                 let cfg = FloodConfig {
                     mode,
                     level_m: get_f32(&st.args, "level", hf.scale.sea_level_m + 20.0),
@@ -924,11 +985,10 @@ pub fn execute_pipeline(
             "mask_tpi" => {
                 let out_name = arg_out(&st.args, "tpi_mask");
                 let d = TpiConfig::default();
-                let mode = match st.args.get("mode") {
+                let mode = match get_arg(&st.args, "mode") {
                     None => d.mode,
-                    Some(ms) => TpiMode::from_str_name(ms).ok_or_else(|| {
-                        format!("unknown mask_tpi mode `{ms}` (expected both|ridge|valley)")
-                    })?,
+                    Some(ms) => TpiMode::from_str_name(ms)
+                        .ok_or_else(|| bad_enum("mask_tpi mode", ms, "both|ridge|valley"))?,
                 };
                 let cfg = TpiConfig {
                     radius_m: get_f32(&st.args, "radius", d.radius_m),
@@ -980,11 +1040,10 @@ pub fn execute_pipeline(
             "mask_openness" => {
                 let out_name = arg_out(&st.args, "openness_mask");
                 let d = OpennessConfig::default();
-                let mode = match st.args.get("mode") {
+                let mode = match get_arg(&st.args, "mode") {
                     None => d.mode,
-                    Some(ms) => OpennessMode::from_str_name(ms).ok_or_else(|| {
-                        format!("unknown mask_openness mode `{ms}` (expected positive|negative|diff)")
-                    })?,
+                    Some(ms) => OpennessMode::from_str_name(ms)
+                        .ok_or_else(|| bad_enum("mask_openness mode", ms, "positive|negative|diff"))?,
                 };
                 let cfg = OpennessConfig {
                     mode,
@@ -1011,11 +1070,10 @@ pub fn execute_pipeline(
             "mask_hillshade" => {
                 let out_name = arg_out(&st.args, "shade_mask");
                 let d = HillshadeConfig::default();
-                let mode = match st.args.get("mode") {
+                let mode = match get_arg(&st.args, "mode") {
                     None => d.mode,
-                    Some(ms) => HillshadeMode::from_str_name(ms).ok_or_else(|| {
-                        format!("unknown mask_hillshade mode `{ms}` (expected multi|single)")
-                    })?,
+                    Some(ms) => HillshadeMode::from_str_name(ms)
+                        .ok_or_else(|| bad_enum("mask_hillshade mode", ms, "multi|single"))?,
                 };
                 let cfg = HillshadeConfig {
                     mode,
@@ -1029,10 +1087,7 @@ pub fn execute_pipeline(
             }
             "mask_suitability" => {
                 let out_name = arg_out(&st.args, "site_mask");
-                let w_spec = st
-                    .args
-                    .get("weights")
-                    .ok_or_else(|| "mask_suitability requires `weights=\"m1:0.5,m2:-0.3,...\"`".to_string())?;
+                let w_spec = req_arg(&st.args, "weights", "mask_suitability")?;
                 let mut weights = Vec::new();
                 for entry in w_spec.split([',', ';']) {
                     let e = entry.trim();
@@ -1040,16 +1095,14 @@ pub fn execute_pipeline(
                         continue;
                     }
                     let (mname, wval) = e.split_once(':').ok_or_else(|| {
-                        format!("invalid mask_suitability weight `{e}` (expected `name:weight`)")
+                        bad_enum("mask_suitability weight", e, "name:weight")
                     })?;
-                    let wf = wval.trim().parse::<f32>().map_err(|err| {
-                        format!("invalid mask_suitability weight `{wval}` for `{mname}`: {err}")
+                    let wf = wval.trim().parse::<f32>().map_err(|_| {
+                        bad_enum("mask_suitability weight", wval, "finite number")
                     })?;
                     weights.push((mname.trim().to_string(), wf));
                 }
-                let exclude: Vec<String> = st
-                    .args
-                    .get("exclude")
+                let exclude: Vec<String> = get_arg(&st.args, "exclude")
                     .map(|ex| {
                         ex.split([',', ';', '|'])
                             .map(|s| s.trim().to_string())
@@ -1071,239 +1124,111 @@ pub fn execute_pipeline(
                 masks.insert(out_name, m);
                 suitability = Some(sfield);
             }
+            "mask_avalanche" => {
+                let out_name = arg_out(&st.args, "avalanche_mask");
+                let d = AvalancheConfig::default();
+                let cfg = AvalancheConfig {
+                    snowline_m: get_f32(&st.args, "snowline", d.snowline_m),
+                    min_slope_deg: get_f32(&st.args, "min_slope", d.min_slope_deg),
+                    max_slope_deg: get_f32(&st.args, "max_slope", d.max_slope_deg),
+                    peak_slope_deg: get_f32(&st.args, "peak_slope", d.peak_slope_deg),
+                    alpha_deg: get_f32(&st.args, "alpha", d.alpha_deg),
+                };
+                let (m, afield) = mask_avalanche(&hf, cfg);
+                masks.insert(out_name, m);
+                avalanche = Some(afield);
+            }
             "mask_combine" => {
-                let a_name = st
-                    .args
-                    .get("a")
-                    .ok_or_else(|| "mask_combine requires `a=<mask>`".to_string())?;
-                let op_str = st
-                    .args
-                    .get("op")
-                    .ok_or_else(|| "mask_combine requires `op=mul|add|sub|min|max|invert`".to_string())?;
+                let a_name = req_arg(&st.args, "a", "mask_combine")?;
+                let op_str = req_arg(&st.args, "op", "mask_combine")?;
                 let op = MaskCombineOp::from_str_name(op_str)
-                    .ok_or_else(|| format!("unknown mask_combine op `{op_str}`"))?;
-                let out_name = st
-                    .args
-                    .get("out")
-                    .cloned()
-                    .unwrap_or_else(|| a_name.clone());
+                    .ok_or_else(|| bad_enum("mask_combine op", op_str, "mul|add|sub|min|max|invert"))?;
+                let out_name = arg_out(&st.args, a_name);
                 let a_mask = masks
                     .get(a_name)
-                    .ok_or_else(|| format!("unknown mask `{a_name}`"))?;
-                let b_mask = match st.args.get("b") {
-                    Some(bn) => Some(
-                        masks
-                            .get(bn)
-                            .ok_or_else(|| format!("unknown mask `{bn}`"))?,
-                    ),
+                    .ok_or_else(|| bad_enum("mask", a_name, "defined mask"))?;
+                let b_mask = match get_arg(&st.args, "b") {
+                    Some(bn) => Some(masks.get(bn).ok_or_else(|| bad_enum("mask", bn, "defined mask"))?),
                     None => None,
                 };
                 let combined = mask_combine(a_mask, b_mask, op)?;
                 masks.insert(out_name, combined);
             }
             "mask_blur" => {
-                let src_name = st
-                    .args
-                    .get("src")
-                    .or_else(|| st.args.get("mask"))
+                let src_name = get_arg(&st.args, "src")
+                    .or_else(|| get_arg(&st.args, "mask"))
                     .ok_or_else(|| "mask_blur requires `src=<mask>`".to_string())?;
-                let out_name = st
-                    .args
-                    .get("out")
-                    .cloned()
-                    .unwrap_or_else(|| src_name.clone());
+                let out_name = arg_out(&st.args, src_name);
                 let radius = get_usize(&st.args, "radius", 3);
                 let src = masks
                     .get(src_name)
-                    .ok_or_else(|| format!("unknown mask `{src_name}`"))?;
+                    .ok_or_else(|| bad_enum("mask", src_name, "defined mask"))?;
                 masks.insert(out_name, mask_blur(src, radius));
             }
             "apply_hardness" => {
-                let mspec = st
-                    .args
-                    .get("mask")
-                    .ok_or_else(|| "apply_hardness requires `mask=<name>`".to_string())?;
+                let mspec = req_arg(&st.args, "mask", "apply_hardness")?;
                 let vals = resolve_mask(&masks, mspec)?;
-                let min_h = get_f32(&st.args, "min", 0.15);
-                let max_h = get_f32(&st.args, "max", 0.92);
                 let mf = crate::mask::MaskField {
                     width: hf.width,
                     height: hf.height,
                     values: vals,
                 };
-                apply_hardness_mask(&mut hf, &mf, min_h, max_h);
+                apply_hardness_mask(&mut hf, &mf, get_f32(&st.args, "min", 0.15), get_f32(&st.args, "max", 0.92));
             }
             "import_dem" | "load_dem" => {
-                let path_str = st
-                    .args
-                    .get("path")
-                    .ok_or_else(|| "import_dem requires `path=<file>`".to_string())?;
-                let format = match st
-                    .args
-                    .get("format")
-                    .map(|s| s.to_ascii_lowercase())
-                    .as_deref()
-                {
-                    Some("png") => DemFormat::Png,
-                    Some("r16") | Some("raw") => DemFormat::Raw16,
-                    Some("asc") | Some("ascii") | Some("esri") => DemFormat::EsriAscii,
-                    Some("tif") | Some("tiff") | Some("geotiff") => DemFormat::GeoTiff,
+                let path_str = req_arg(&st.args, "path", "import_dem")?;
+                let format = match get_arg(&st.args, "format") {
+                    Some(s) if s.eq_ignore_ascii_case("png") => DemFormat::Png,
+                    Some(s) if s.eq_ignore_ascii_case("r16") || s.eq_ignore_ascii_case("raw") => DemFormat::Raw16,
+                    Some(s) if s.eq_ignore_ascii_case("asc") || s.eq_ignore_ascii_case("ascii") || s.eq_ignore_ascii_case("esri") => DemFormat::EsriAscii,
+                    Some(s) if s.eq_ignore_ascii_case("tif") || s.eq_ignore_ascii_case("tiff") || s.eq_ignore_ascii_case("geotiff") => DemFormat::GeoTiff,
                     _ => DemFormat::Auto,
                 };
-                let cfg = DemImportConfig {
-                    format,
-                    min_elevation_m: get_opt_f32(&st.args, "min"),
-                    max_elevation_m: get_opt_f32(&st.args, "max"),
-                    z_scale: get_f32(&st.args, "scale", 1.0),
-                    z_offset_m: get_f32(&st.args, "offset", 0.0),
-                    src_width: get_opt_usize(&st.args, "src_w"),
-                    src_height: get_opt_usize(&st.args, "src_h"),
-                    big_endian: get_bool(&st.args, "be", false),
-                    blend: get_blend(&st.args, BlendMode::Replace),
-                };
+                let cfg = build_dem_cfg(&st.args, format, get_bool(&st.args, "be", false));
                 import_dem_file(&mut hf, std::path::Path::new(path_str), &cfg)?;
             }
             "import_asc" => {
-                let path_str = st
-                    .args
-                    .get("path")
-                    .ok_or_else(|| "import_asc requires `path=<file.asc>`".to_string())?;
-                let sync_scale = get_bool(&st.args, "sync_scale", false);
-                let cfg = DemImportConfig {
-                    format: DemFormat::EsriAscii,
-                    min_elevation_m: get_opt_f32(&st.args, "min"),
-                    max_elevation_m: get_opt_f32(&st.args, "max"),
-                    z_scale: get_f32(&st.args, "scale", 1.0),
-                    z_offset_m: get_f32(&st.args, "offset", 0.0),
-                    src_width: None,
-                    src_height: None,
-                    big_endian: false,
-                    blend: get_blend(&st.args, BlendMode::Replace),
-                };
-                let _ = import_esri_asc_file(
-                    &mut hf,
-                    std::path::Path::new(path_str),
-                    &cfg,
-                    sync_scale,
-                )?;
+                let path_str = req_arg(&st.args, "path", "import_asc")?;
+                let cfg = build_dem_cfg(&st.args, DemFormat::EsriAscii, false);
+                let _ = import_esri_asc_file(&mut hf, std::path::Path::new(path_str), &cfg, get_bool(&st.args, "sync_scale", false))?;
             }
             "import_r16" => {
-                let path_str = st
-                    .args
-                    .get("path")
-                    .ok_or_else(|| "import_r16 requires `path=<file.r16>`".to_string())?;
-                let big_endian = match st
-                    .args
-                    .get("endian")
-                    .map(|s| s.to_ascii_lowercase())
-                    .as_deref()
-                {
-                    Some("be") | Some("big") => true,
-                    Some("le") | Some("little") | None => get_bool(&st.args, "be", false),
-                    Some(other) => {
-                        return Err(format!(
-                            "unknown import_r16 endian `{other}` (expected le|be)"
-                        ));
-                    }
+                let path_str = req_arg(&st.args, "path", "import_r16")?;
+                let big_endian = match get_arg(&st.args, "endian") {
+                    Some(s) if s.eq_ignore_ascii_case("be") || s.eq_ignore_ascii_case("big") => true,
+                    Some(s) if s.eq_ignore_ascii_case("le") || s.eq_ignore_ascii_case("little") => false,
+                    None => get_bool(&st.args, "be", false),
+                    Some(other) => return Err(bad_enum("import_r16 endian", other, "le|be")),
                 };
-                let cfg = DemImportConfig {
-                    format: DemFormat::Raw16,
-                    min_elevation_m: get_opt_f32(&st.args, "min_h")
-                        .or_else(|| get_opt_f32(&st.args, "min")),
-                    max_elevation_m: get_opt_f32(&st.args, "max_h")
-                        .or_else(|| get_opt_f32(&st.args, "max")),
-                    z_scale: get_f32(&st.args, "scale", 1.0),
-                    z_offset_m: get_f32(&st.args, "offset", 0.0),
-                    src_width: get_opt_usize(&st.args, "width")
-                        .or_else(|| get_opt_usize(&st.args, "src_w")),
-                    src_height: get_opt_usize(&st.args, "height")
-                        .or_else(|| get_opt_usize(&st.args, "src_h")),
-                    big_endian,
-                    blend: get_blend(&st.args, BlendMode::Replace),
-                };
+                let cfg = build_dem_cfg(&st.args, DemFormat::Raw16, big_endian);
                 let _ = import_r16_file(&mut hf, std::path::Path::new(path_str), &cfg)?;
             }
             "import_png" => {
-                let path_str = st
-                    .args
-                    .get("path")
-                    .ok_or_else(|| "import_png requires `path=<file.png>`".to_string())?;
-                let cfg = DemImportConfig {
-                    format: DemFormat::Png,
-                    min_elevation_m: get_opt_f32(&st.args, "min_h")
-                        .or_else(|| get_opt_f32(&st.args, "min")),
-                    max_elevation_m: get_opt_f32(&st.args, "max_h")
-                        .or_else(|| get_opt_f32(&st.args, "max")),
-                    z_scale: get_f32(&st.args, "scale", 1.0),
-                    z_offset_m: get_f32(&st.args, "offset", 0.0),
-                    src_width: None,
-                    src_height: None,
-                    big_endian: false,
-                    blend: get_blend(&st.args, BlendMode::Replace),
-                };
+                let path_str = req_arg(&st.args, "path", "import_png")?;
+                let cfg = build_dem_cfg(&st.args, DemFormat::Png, false);
                 let _ = import_png_file(&mut hf, std::path::Path::new(path_str), &cfg)?;
             }
             "import_geotiff" => {
-                let path_str = st
-                    .args
-                    .get("path")
-                    .ok_or_else(|| "import_geotiff requires `path=<file.tif>`".to_string())?;
-                let sync_scale = get_bool(&st.args, "sync_scale", false);
-                let cfg = DemImportConfig {
-                    format: DemFormat::GeoTiff,
-                    min_elevation_m: get_opt_f32(&st.args, "min_h")
-                        .or_else(|| get_opt_f32(&st.args, "min")),
-                    max_elevation_m: get_opt_f32(&st.args, "max_h")
-                        .or_else(|| get_opt_f32(&st.args, "max")),
-                    z_scale: get_f32(&st.args, "scale", 1.0),
-                    z_offset_m: get_f32(&st.args, "offset", 0.0),
-                    src_width: None,
-                    src_height: None,
-                    big_endian: false,
-                    blend: get_blend(&st.args, BlendMode::Replace),
-                };
-                let _ = import_geotiff_file(
-                    &mut hf,
-                    std::path::Path::new(path_str),
-                    &cfg,
-                    sync_scale,
-                )?;
+                let path_str = req_arg(&st.args, "path", "import_geotiff")?;
+                let cfg = build_dem_cfg(&st.args, DemFormat::GeoTiff, false);
+                let _ = import_geotiff_file(&mut hf, std::path::Path::new(path_str), &cfg, get_bool(&st.args, "sync_scale", false))?;
             }
             "import_geojson" => {
-                let path_str = st
-                    .args
-                    .get("path")
-                    .ok_or_else(|| "import_geojson requires `path=<file>`".to_string())?;
-                let mode = match st
-                    .args
-                    .get("mode")
-                    .map(|s| s.to_ascii_lowercase())
-                    .as_deref()
-                {
-                    None | Some("road") | Some("path") | Some("spline") => GeoJsonMode::Road,
-                    Some("river") | Some("stream") | Some("channel") => GeoJsonMode::River,
-                    Some("plateau") | Some("pad") | Some("polygon") => GeoJsonMode::Plateau,
-                    Some(other) => {
-                        return Err(format!(
-                            "unknown import_geojson mode `{other}` (expected road|river|plateau)"
-                        ));
-                    }
+                let path_str = req_arg(&st.args, "path", "import_geojson")?;
+                let mode = match get_arg(&st.args, "mode") {
+                    None => GeoJsonMode::Road,
+                    Some(s) if s.eq_ignore_ascii_case("road") || s.eq_ignore_ascii_case("path") || s.eq_ignore_ascii_case("spline") => GeoJsonMode::Road,
+                    Some(s) if s.eq_ignore_ascii_case("river") || s.eq_ignore_ascii_case("stream") || s.eq_ignore_ascii_case("channel") => GeoJsonMode::River,
+                    Some(s) if s.eq_ignore_ascii_case("plateau") || s.eq_ignore_ascii_case("pad") || s.eq_ignore_ascii_case("polygon") => GeoJsonMode::Plateau,
+                    Some(other) => return Err(bad_enum("import_geojson mode", other, "road|river|plateau")),
                 };
-                let coord_space = match st
-                    .args
-                    .get("coords")
-                    .map(|s| s.to_ascii_lowercase())
-                    .as_deref()
-                {
-                    None | Some("auto") => GeoCoordSpace::Auto,
-                    Some("uv") | Some("norm") => GeoCoordSpace::Uv,
-                    Some("metric") | Some("meters") => GeoCoordSpace::Metric,
-                    Some("bbox") | Some("lonlat") | Some("geo") => GeoCoordSpace::BboxFit,
-                    Some(other) => {
-                        return Err(format!(
-                            "unknown import_geojson coords `{other}` (expected auto|uv|metric|bbox)"
-                        ));
-                    }
+                let coord_space = match get_arg(&st.args, "coords") {
+                    None => GeoCoordSpace::Auto,
+                    Some(s) if s.eq_ignore_ascii_case("auto") => GeoCoordSpace::Auto,
+                    Some(s) if s.eq_ignore_ascii_case("uv") || s.eq_ignore_ascii_case("norm") => GeoCoordSpace::Uv,
+                    Some(s) if s.eq_ignore_ascii_case("metric") || s.eq_ignore_ascii_case("meters") => GeoCoordSpace::Metric,
+                    Some(s) if s.eq_ignore_ascii_case("bbox") || s.eq_ignore_ascii_case("lonlat") || s.eq_ignore_ascii_case("geo") => GeoCoordSpace::BboxFit,
+                    Some(other) => return Err(bad_enum("import_geojson coords", other, "auto|uv|metric|bbox")),
                 };
                 let defaults = GeoJsonImportConfig::default();
                 let cfg = GeoJsonImportConfig {
@@ -1320,14 +1245,7 @@ pub fn execute_pipeline(
                 import_geojson_file(&mut hf, std::path::Path::new(path_str), &cfg)?;
             }
             "ridged" => {
-                let p = FractalParams {
-                    freq: get_f32(&st.args, "freq", 1.8),
-                    octaves: get_u32(&st.args, "oct", 7),
-                    lacunarity: get_f32(&st.args, "lac", 2.12),
-                    gain: get_f32(&st.args, "gain", 0.52),
-                    seed: stage_seed,
-                    tileable: hf.scale.tileable,
-                };
+                let p = parse_fractal(&st.args, 1.8, 7, 2.12, 0.52, stage_seed, hf.scale.tileable);
                 let default_amp = hf.scale.max_elevation_m * 0.8;
                 apply_ridged(
                     &mut hf,
@@ -1338,14 +1256,7 @@ pub fn execute_pipeline(
                 );
             }
             "swiss" => {
-                let p = FractalParams {
-                    freq: get_f32(&st.args, "freq", 2.4),
-                    octaves: get_u32(&st.args, "oct", 6),
-                    lacunarity: get_f32(&st.args, "lac", 2.1),
-                    gain: get_f32(&st.args, "gain", 0.5),
-                    seed: stage_seed,
-                    tileable: hf.scale.tileable,
-                };
+                let p = parse_fractal(&st.args, 2.4, 6, 2.1, 0.5, stage_seed, hf.scale.tileable);
                 apply_swiss(
                     &mut hf,
                     p,
@@ -1355,14 +1266,7 @@ pub fn execute_pipeline(
                 );
             }
             "fbm" => {
-                let p = FractalParams {
-                    freq: get_f32(&st.args, "freq", 1.6),
-                    octaves: get_u32(&st.args, "oct", 5),
-                    lacunarity: get_f32(&st.args, "lac", 2.05),
-                    gain: get_f32(&st.args, "gain", 0.5),
-                    seed: stage_seed,
-                    tileable: hf.scale.tileable,
-                };
+                let p = parse_fractal(&st.args, 1.6, 5, 2.05, 0.5, stage_seed, hf.scale.tileable);
                 apply_fbm(
                     &mut hf,
                     p,
@@ -1371,14 +1275,7 @@ pub fn execute_pipeline(
                 );
             }
             "warp" => {
-                let p = FractalParams {
-                    freq: get_f32(&st.args, "freq", 1.5),
-                    octaves: get_u32(&st.args, "oct", 3),
-                    lacunarity: 2.05,
-                    gain: 0.5,
-                    seed: stage_seed,
-                    tileable: hf.scale.tileable,
-                };
+                let p = parse_fractal(&st.args, 1.5, 3, 2.05, 0.5, stage_seed, hf.scale.tileable);
                 apply_domain_warp(&mut hf, p, get_f32(&st.args, "strength", 0.12));
             }
             "tectonic" => {
@@ -1408,37 +1305,12 @@ pub fn execute_pipeline(
                 );
             }
             "volcano" => {
-                let use_strato = st.args.contains_key("caldera_ratio")
-                    || st.args.contains_key("caldera_depth")
-                    || st.args.contains_key("breach_angle")
-                    || st.args.contains_key("gullies")
-                    || st.args.contains_key("x")
-                    || st.args.contains_key("y")
+                let use_strato = ["caldera_ratio", "caldera_depth", "breach_angle", "gullies", "x", "y"]
+                    .iter()
+                    .any(|k| get_arg(&st.args, k).is_some())
                     || get_opt_f32(&st.args, "radius").is_some_and(|r| r > 1.0);
                 if use_strato {
-                    let d = StratovolcanoConfig::default();
-                    apply_stratovolcano(
-                        &mut hf,
-                        StratovolcanoConfig {
-                            x: get_opt_f32(&st.args, "x")
-                                .or_else(|| get_opt_f32(&st.args, "cx"))
-                                .unwrap_or(d.x),
-                            y: get_opt_f32(&st.args, "y")
-                                .or_else(|| get_opt_f32(&st.args, "cy"))
-                                .unwrap_or(d.y),
-                            radius_m: get_f32(&st.args, "radius", d.radius_m),
-                            height_m: get_f32(&st.args, "height", d.height_m),
-                            caldera_ratio: get_opt_f32(&st.args, "caldera_ratio")
-                                .or_else(|| get_opt_f32(&st.args, "crater"))
-                                .unwrap_or(d.caldera_ratio),
-                            caldera_depth_m: get_opt_f32(&st.args, "caldera_depth")
-                                .or_else(|| get_opt_f32(&st.args, "depth"))
-                                .unwrap_or(d.caldera_depth_m),
-                            breach_angle_deg: get_opt_f32(&st.args, "breach_angle"),
-                            gullies: get_usize(&st.args, "gullies", d.gullies),
-                            seed: stage_seed,
-                        },
-                    );
+                    apply_stratovolcano(&mut hf, parse_stratovolcano(&st.args, stage_seed));
                 } else {
                     apply_volcano_caldera(
                         &mut hf,
@@ -1456,29 +1328,7 @@ pub fn execute_pipeline(
                 }
             }
             "stratovolcano" => {
-                let d = StratovolcanoConfig::default();
-                apply_stratovolcano(
-                    &mut hf,
-                    StratovolcanoConfig {
-                        x: get_opt_f32(&st.args, "x")
-                            .or_else(|| get_opt_f32(&st.args, "cx"))
-                            .unwrap_or(d.x),
-                        y: get_opt_f32(&st.args, "y")
-                            .or_else(|| get_opt_f32(&st.args, "cy"))
-                            .unwrap_or(d.y),
-                        radius_m: get_f32(&st.args, "radius", d.radius_m),
-                        height_m: get_f32(&st.args, "height", d.height_m),
-                        caldera_ratio: get_opt_f32(&st.args, "caldera_ratio")
-                            .or_else(|| get_opt_f32(&st.args, "crater"))
-                            .unwrap_or(d.caldera_ratio),
-                        caldera_depth_m: get_opt_f32(&st.args, "caldera_depth")
-                            .or_else(|| get_opt_f32(&st.args, "depth"))
-                            .unwrap_or(d.caldera_depth_m),
-                        breach_angle_deg: get_opt_f32(&st.args, "breach_angle"),
-                        gullies: get_usize(&st.args, "gullies", d.gullies),
-                        seed: stage_seed,
-                    },
-                );
+                apply_stratovolcano(&mut hf, parse_stratovolcano(&st.args, stage_seed));
             }
             "canyon" => {
                 apply_canyon_meander(
@@ -1777,7 +1627,7 @@ pub fn execute_pipeline(
                 apply_plunge_pools_standalone(&mut hf, slope_deg);
             }
             "biome" => {
-                if let Some(tname) = st.args.get("theme").or_else(|| st.args.get("preset"))
+                if let Some(tname) = get_arg(&st.args, "theme").or_else(|| get_arg(&st.args, "preset"))
                     && let Some(t) = BiomeTheme::from_name(tname)
                 {
                     theme = t;
@@ -1927,6 +1777,17 @@ pub fn execute_pipeline(
                 };
                 apply_impact_crater(&mut hf, cfg);
             }
+            "badlands" => {
+                let d = BadlandsConfig::default();
+                let cfg = BadlandsConfig {
+                    scale_m: get_f32(&st.args, "scale", d.scale_m),
+                    depth_m: get_f32(&st.args, "depth", d.depth_m),
+                    sharpness: get_f32(&st.args, "sharpness", d.sharpness),
+                    rills: get_f32(&st.args, "rills", d.rills),
+                    seed: stage_seed,
+                };
+                apply_badlands(&mut hf, cfg);
+            }
             other => {
                 return Err(format!("unknown DSL stage `{other}`"));
             }
@@ -1986,6 +1847,7 @@ pub fn execute_pipeline(
         stream_distance,
         hillshade,
         suitability,
+        avalanche,
         theme,
         backend_name: format!("{} ({})", dev.name, dev.backend),
         used_gpu,
@@ -2170,14 +2032,11 @@ pub fn inspect_pipeline(pipeline: &Pipeline, res_override: Option<usize>) -> Pip
             "mask_openness" => Some("openness_mask"),
             "mask_distance_to_stream" => Some("riparian_mask"),
             "mask_hillshade" => Some("shade_mask"),
+            "mask_avalanche" => Some("avalanche_mask"),
             _ => None,
         };
         if let Some(def_out) = default_mask_out {
-            let n = st
-                .args
-                .get("out")
-                .cloned()
-                .unwrap_or_else(|| def_out.to_string());
+            let n = arg_out(&st.args, def_out);
             if !masks_created.contains(&n) {
                 masks_created.push(n);
             }
@@ -2186,20 +2045,20 @@ pub fn inspect_pipeline(pipeline: &Pipeline, res_override: Option<usize>) -> Pip
 
         match st.op.as_str() {
             "mask_combine" => {
-                if let Some(a) = st.args.get("a") {
+                if let Some(a) = get_arg(&st.args, "a") {
                     record_consume(a, &masks_created, &mut masks_consumed, &mut unresolved_masks);
                 }
-                if let Some(b) = st.args.get("b") {
+                if let Some(b) = get_arg(&st.args, "b") {
                     record_consume(b, &masks_created, &mut masks_consumed, &mut unresolved_masks);
                 }
-                if let Some(out) = st.args.get("out").or_else(|| st.args.get("a"))
-                    && !masks_created.contains(out)
+                if let Some(out) = get_arg(&st.args, "out").or_else(|| get_arg(&st.args, "a"))
+                    && !masks_created.iter().any(|s| s == out)
                 {
-                    masks_created.push(out.clone());
+                    masks_created.push(out.to_string());
                 }
             }
             "mask_suitability" => {
-                if let Some(ws) = st.args.get("weights") {
+                if let Some(ws) = get_arg(&st.args, "weights") {
                     for entry in ws.split([',', ';']) {
                         if let Some((mname, _)) = entry.trim().split_once(':') {
                             record_consume(
@@ -2211,7 +2070,7 @@ pub fn inspect_pipeline(pipeline: &Pipeline, res_override: Option<usize>) -> Pip
                         }
                     }
                 }
-                if let Some(ex) = st.args.get("exclude") {
+                if let Some(ex) = get_arg(&st.args, "exclude") {
                     for mname in ex.split([',', ';', '|']) {
                         record_consume(
                             mname.trim(),
@@ -2227,13 +2086,13 @@ pub fn inspect_pipeline(pipeline: &Pipeline, res_override: Option<usize>) -> Pip
                 }
             }
             "mask_blur" => {
-                if let Some(src) = st.args.get("src") {
+                if let Some(src) = get_arg(&st.args, "src") {
                     record_consume(src, &masks_created, &mut masks_consumed, &mut unresolved_masks);
                 }
-                if let Some(out) = st.args.get("out").or_else(|| st.args.get("src"))
-                    && !masks_created.contains(out)
+                if let Some(out) = get_arg(&st.args, "out").or_else(|| get_arg(&st.args, "src"))
+                    && !masks_created.iter().any(|s| s == out)
                 {
-                    masks_created.push(out.clone());
+                    masks_created.push(out.to_string());
                 }
             }
             "overhang_cliff" | "carve_arch" | "carve_cave" => volumetric_features += 1,

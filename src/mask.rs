@@ -7,7 +7,7 @@ use crate::field::HeightField;
 use crate::hydrology::compute_watersheds;
 use crate::parallel::par_for_each_row_mut;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, VecDeque};
+use std::collections::{BinaryHeap, VecDeque};
 
 /// Normalized `[0.0, 1.0]` single-channel mask matching a `HeightField`'s dimensions.
 #[derive(Debug, Clone)]
@@ -63,25 +63,35 @@ impl MaskField {
     }
 }
 
-/// Deterministic named mask register stored alongside a `TerrainPackage`.
+/// Deterministic sorted named mask register stored alongside a `TerrainPackage`.
 #[derive(Debug, Clone, Default)]
 pub struct MaskRegister {
-    pub masks: BTreeMap<String, MaskField>,
+    pub masks: Vec<(String, MaskField)>,
 }
 
 impl MaskRegister {
     pub fn new() -> Self {
-        Self {
-            masks: BTreeMap::new(),
-        }
+        Self { masks: Vec::new() }
     }
 
     pub fn insert(&mut self, name: impl Into<String>, mask: MaskField) {
-        self.masks.insert(name.into(), mask);
+        self.insert_str(name.into(), mask);
     }
 
+    #[inline(never)]
+    fn insert_str(&mut self, name: String, mask: MaskField) {
+        match self.masks.binary_search_by(|(k, _)| k.as_str().cmp(name.as_str())) {
+            Ok(idx) => self.masks[idx].1 = mask,
+            Err(idx) => self.masks.insert(idx, (name, mask)),
+        }
+    }
+
+    #[inline(never)]
     pub fn get(&self, name: &str) -> Option<&MaskField> {
-        self.masks.get(name)
+        self.masks
+            .binary_search_by(|(k, _)| k.as_str().cmp(name))
+            .ok()
+            .map(|idx| &self.masks[idx].1)
     }
 
     pub fn len(&self) -> usize {
@@ -93,7 +103,7 @@ impl MaskRegister {
     }
 
     pub fn names(&self) -> Vec<&str> {
-        self.masks.keys().map(String::as_str).collect()
+        self.masks.iter().map(|(k, _)| k.as_str()).collect()
     }
 }
 
@@ -2190,7 +2200,7 @@ pub fn compute_twi(hf: &HeightField, cfg: TwiConfig) -> TwiField {
 
     // 2. Topological descending sort for exact acyclic Freeman/Quinn MFD flow accumulation
     let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| filled[b].total_cmp(&filled[a]));
+    crate::parallel::sort_indices_by_f32_desc(&mut order, &filled);
 
     let mut area_cells = vec![1.0f32; n];
     for &u in &order {
@@ -2252,7 +2262,7 @@ pub fn compute_twi(hf: &HeightField, cfg: TwiConfig) -> TwiField {
     }
 
     let mut sorted = twi.clone();
-    sorted.sort_by(|a, b| a.total_cmp(b));
+    crate::parallel::sort_f32_asc(&mut sorted);
     let p95_idx = ((n.saturating_sub(1)) * 95) / 100;
     let p95_twi = sorted[p95_idx];
     let mean_twi = (twi_sum / n as f64) as f32;
@@ -2278,7 +2288,7 @@ pub fn mask_twi(hf: &HeightField, cfg: TwiConfig) -> (MaskField, TwiField) {
         (Some(a), Some(b)) if b > a + 1e-4 => (a, b),
         (opt_a, opt_b) => {
             let mut s = field.twi.clone();
-            s.sort_by(|x, y| x.total_cmp(y));
+            crate::parallel::sort_f32_asc(&mut s);
             let auto_lo = if n > 0 { s[(n - 1) * 2 / 100] } else { 2.0 };
             let auto_hi = if n > 0 { s[(n - 1) * 98 / 100] } else { 14.0 };
             let a = opt_a.unwrap_or(auto_lo);
@@ -4190,7 +4200,7 @@ pub fn compute_suitability(
     let mut scores = vec![0.0f32; n];
     let mut excluded_cells = 0usize;
     let mut suitable_cells = 0usize;
-    let mut ranked: Vec<(f32, usize)> = Vec::new();
+    let mut ranked: Vec<usize> = Vec::new();
 
     for y in 0..h {
         for x in 0..w {
@@ -4225,7 +4235,7 @@ pub fn compute_suitability(
                 suitable_cells += 1;
             }
             if s > 1e-5 {
-                ranked.push((s, i));
+                ranked.push(i);
             }
         }
     }
@@ -4233,11 +4243,14 @@ pub fn compute_suitability(
     let top_k = cfg.top_k.min(32);
     let mut candidates: Vec<SuitabilityCandidate> = Vec::with_capacity(top_k);
     if top_k > 0 && !ranked.is_empty() {
-        ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        crate::parallel::sort_slice_by(&mut ranked, |&a, &b| {
+            scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b))
+        });
         let min_sep_sq = (cfg.min_sep_m.max(0.0) as f64).powi(2);
         let inv_w_uv = 1.0 / (w.saturating_sub(1).max(1) as f32);
         let inv_h_uv = 1.0 / (h.saturating_sub(1).max(1) as f32);
-        for (sc, idx) in ranked {
+        for idx in ranked {
+            let sc = scores[idx];
             let cx = idx % w;
             let cy = idx / w;
             let xm = cx as f32 * cell_m;
@@ -4293,6 +4306,209 @@ pub fn mask_suitability(
         values: field.scores.clone(),
     };
     Ok((mask, field))
+}
+
+/// Configuration for Swiss SLF / Maggioni-Gruber Alpine Avalanche PRA & Alpha-Angle Energy-Line
+/// Runout hazard model (`mask_avalanche`).
+#[derive(Debug, Clone, Copy)]
+pub struct AvalancheConfig {
+    /// Minimum snowline elevation in meters below which snowpacks cannot release (default `1200.0`).
+    pub snowline_m: f32,
+    /// Minimum slab-release slope angle in degrees (default `28.0`; flats `< min_slope` = `0`).
+    pub min_slope_deg: f32,
+    /// Upper slab-retention slope angle in degrees (default `55.0`; cliffs `> max_slope + 5°` = `0`).
+    pub max_slope_deg: f32,
+    /// Peak avalanche release slope angle in degrees (default `38.0`).
+    pub peak_slope_deg: f32,
+    /// Heim / SLF alpha energy-line runout stopping angle in degrees (default `22.0`).
+    pub alpha_deg: f32,
+}
+
+impl Default for AvalancheConfig {
+    fn default() -> Self {
+        Self {
+            snowline_m: 1200.0,
+            min_slope_deg: 28.0,
+            max_slope_deg: 55.0,
+            peak_slope_deg: 38.0,
+            alpha_deg: 22.0,
+        }
+    }
+}
+
+/// Swiss SLF Alpine Avalanche Potential Release Area (PRA), Alpha-Angle Runout & combined hazard field.
+#[derive(Debug, Clone)]
+pub struct AvalancheField {
+    pub width: usize,
+    pub height: usize,
+    /// Potential Release Area probability `[0.0, 1.0]` per cell.
+    pub pra: Vec<f32>,
+    /// Energy-line downhill runout reach intensity `[0.0, 1.0]` per cell.
+    pub runout: Vec<f32>,
+    /// Combined avalanche hazard `[0.0, 1.0]` (`max(pra, 0.9 * runout)`).
+    pub hazard: Vec<f32>,
+    /// Percentage of terrain classified as Potential Release Area (`pra >= 0.25`).
+    pub release_pct: f32,
+    /// Percentage of terrain in valley runout track/deposition zone (`runout >= 0.15 && pra < 0.25`).
+    pub runout_pct: f32,
+    /// Percentage of terrain in high avalanche hazard (`hazard >= 0.50`).
+    pub high_hazard_pct: f32,
+}
+
+/// Computes Swiss SLF Potential Release Areas (PRA, peaking at `38°` above `snowline_m`, strictly
+/// `0` on flats `< min_slope_deg` and sheer cliffs `> max_slope_deg + 5°`) and propagates Heim
+/// alpha-angle energy-line runout paths downhill onto valley floors.
+#[inline(never)]
+pub fn compute_avalanche(hf: &HeightField, cfg: AvalancheConfig) -> AvalancheField {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    if w < 2 || h < 2 {
+        return AvalancheField {
+            width: w,
+            height: h,
+            pra: vec![0.0; n],
+            runout: vec![0.0; n],
+            hazard: vec![0.0; n],
+            release_pct: 0.0,
+            runout_pct: 0.0,
+            high_hazard_pct: 0.0,
+        };
+    }
+
+    let cell_m = hf.cell_size_m().max(0.25);
+    let heights = hf.combined_heights();
+    let min_s = cfg.min_slope_deg.clamp(15.0, 40.0);
+    let max_s = cfg.max_slope_deg.clamp(min_s + 5.0, 70.0);
+    let cliff_cut = (max_s + 5.0).min(72.0);
+    let peak_s = cfg.peak_slope_deg.clamp(min_s + 2.0, max_s - 2.0);
+    let tan_alpha = cfg.alpha_deg.clamp(8.0, 40.0).to_radians().tan();
+
+    // 1. Potential Release Area (PRA) above snowline in the golden SLF slope band
+    let mut pra = vec![0.0f32; n];
+    let mut runout = vec![0.0f32; n];
+    let mut energy_h = vec![f32::NEG_INFINITY; n];
+
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let z = heights[i];
+            if !z.is_finite() || z < cfg.snowline_m {
+                continue;
+            }
+            let deg = hf.slope_rad(x, y).to_degrees();
+            if deg < min_s || deg > cliff_cut {
+                continue;
+            }
+            let slope_prob = if deg <= peak_s {
+                smoothstep(min_s, peak_s, deg)
+            } else {
+                1.0 - smoothstep(peak_s, cliff_cut, deg)
+            };
+            let snow_fac = 0.70 + 0.30 * smoothstep(cfg.snowline_m, cfg.snowline_m + 180.0, z);
+            let p = (slope_prob * snow_fac).clamp(0.0, 1.0);
+            pra[i] = p;
+            if p > 0.05 {
+                runout[i] = p;
+                energy_h[i] = z;
+            }
+        }
+    }
+
+    // 2. Top-down elevation-sorted Heim / SLF alpha-angle energy-line runout propagation
+    let mut order: Vec<usize> = (0..n).collect();
+    crate::parallel::sort_indices_by_f32_desc(&mut order, &heights);
+
+    const NB8: [(isize, isize, f32); 8] = [
+        (-1, 0, 1.0),
+        (1, 0, 1.0),
+        (0, -1, 1.0),
+        (0, 1, 1.0),
+        (-1, -1, std::f32::consts::SQRT_2),
+        (1, -1, std::f32::consts::SQRT_2),
+        (-1, 1, std::f32::consts::SQRT_2),
+        (1, 1, std::f32::consts::SQRT_2),
+    ];
+
+    for &u in &order {
+        let eu = energy_h[u];
+        let ru = runout[u];
+        let zu = heights[u];
+        if ru <= 0.02 || !eu.is_finite() || eu < zu - 1e-4 {
+            continue;
+        }
+        let ux = (u % w) as isize;
+        let uy = (u / w) as isize;
+
+        // Propagate to downslope or level-runout neighbors along the flow direction
+        for &(ox, oy, d_scale) in &NB8 {
+            let nx = ux + ox;
+            let ny = uy + oy;
+            if nx < 0 || nx >= w as isize || ny < 0 || ny >= h as isize {
+                continue;
+            }
+            let ni = (ny as usize) * w + (nx as usize);
+            let zn = heights[ni];
+            if !zn.is_finite() || zn > zu + 0.25 {
+                continue;
+            }
+            let dist_m = d_scale * cell_m;
+            let next_e = eu - dist_m * tan_alpha;
+            if next_e > zn {
+                let excess = (next_e - zn).max(0.0);
+                let atten = (0.93 + 0.06 * (excess / 60.0).min(1.0)).min(0.99);
+                let next_r = (ru * atten).clamp(0.0, 1.0);
+                if next_e > energy_h[ni] {
+                    energy_h[ni] = next_e;
+                }
+                if next_r > runout[ni] {
+                    runout[ni] = next_r;
+                }
+            }
+        }
+    }
+
+    let mut hazard = Vec::with_capacity(n);
+    let mut rel_c = 0usize;
+    let mut run_c = 0usize;
+    let mut high_c = 0usize;
+    for i in 0..n {
+        let p = pra[i];
+        let r = runout[i];
+        let hz = p.max(r * 0.90).clamp(0.0, 1.0);
+        hazard.push(hz);
+        if p >= 0.25 {
+            rel_c += 1;
+        } else if r >= 0.15 {
+            run_c += 1;
+        }
+        if hz >= 0.50 {
+            high_c += 1;
+        }
+    }
+    let total = n.max(1) as f32;
+    AvalancheField {
+        width: w,
+        height: h,
+        pra,
+        runout,
+        hazard,
+        release_pct: (rel_c as f32 * 100.0) / total,
+        runout_pct: (run_c as f32 * 100.0) / total,
+        high_hazard_pct: (high_c as f32 * 100.0) / total,
+    }
+}
+
+/// Procedural selector computing a `[0.0, 1.0]` Swiss SLF avalanche hazard mask plus full
+/// `AvalancheField` release/runout telemetry.
+pub fn mask_avalanche(hf: &HeightField, cfg: AvalancheConfig) -> (MaskField, AvalancheField) {
+    let field = compute_avalanche(hf, cfg);
+    let mask = MaskField {
+        width: field.width,
+        height: field.height,
+        values: field.hazard.clone(),
+    };
+    (mask, field)
 }
 
 #[cfg(test)]
@@ -5884,5 +6100,81 @@ mod tests {
         }
         assert!(field.suitable_pct > 0.0 && field.suitable_area_km2 > 0.0);
         assert!(field.excluded_pct > 15.0);
+    }
+
+    #[test]
+    fn avalanche_slf_zero_on_flats_and_sheer_cliffs_and_propagates_alpha_runout_to_valley() {
+        let scale = WorldScale {
+            world_size_m: 1280.0, // 65x65 => cell_m = 20m
+            max_elevation_m: 2500.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let cfg = AvalancheConfig {
+            snowline_m: 1200.0,
+            min_slope_deg: 28.0,
+            max_slope_deg: 55.0,
+            peak_slope_deg: 38.0,
+            alpha_deg: 22.0,
+        };
+
+        // 1. 0° horizontal plateau above snowline => strictly 0 PRA & 0 hazard
+        let mut flat = HeightField::new(33, 33, scale);
+        flat.bedrock.fill(1600.0);
+        let af_flat = compute_avalanche(&flat, cfg);
+        assert_eq!(af_flat.release_pct, 0.0);
+        assert_eq!(af_flat.high_hazard_pct, 0.0);
+
+        // 2. 75° sheer vertical cliff above snowline (tan 75° = 3.732 => dz = 74.6m/cell) => 0 PRA
+        let mut cliff = HeightField::new(33, 33, scale);
+        for y in 0..33 {
+            for x in 0..33 {
+                let i = cliff.idx(x, y);
+                cliff.bedrock[i] = 1300.0 + (32 - x) as f32 * 74.64;
+            }
+        }
+        let af_cliff = compute_avalanche(&cliff, cfg);
+        assert_eq!(
+            af_cliff.pra[16 * 33 + 16],
+            0.0,
+            "75° sheer cliff cannot hold slab snow (PRA must be 0)"
+        );
+
+        // 3. 38° alpine headwall (x = 0..15, tan 38° = 0.7813 => 15.63m/cell) descending onto a long
+        //    gently sloping valley floor (x = 15..64, -0.05m/cell)
+        let mut slope_valley = HeightField::new(65, 65, scale);
+        let floor_z = 1150.0f32;
+        for y in 0..65 {
+            for x in 0..65 {
+                let i = slope_valley.idx(x, y);
+                slope_valley.bedrock[i] = if x < 15 {
+                    floor_z + (15 - x) as f32 * 15.63 // 1150m .. 1384m (above snowline 1200m at 38°!)
+                } else {
+                    floor_z - (x - 15) as f32 * 0.1
+                };
+            }
+        }
+        let af = compute_avalanche(&slope_valley, cfg);
+        // On 38° slope above snowline (x = 6, z = 1291m): peak PRA > 0.80
+        assert!(
+            af.pra[32 * 65 + 6] > 0.80,
+            "38° snow slope must trigger high PRA, got {:.3}",
+            af.pra[32 * 65 + 6]
+        );
+        // Valley floor near slope toe (x = 20, flat 0° so PRA == 0): alpha-angle runout MUST reach here!
+        assert_eq!(af.pra[32 * 65 + 20], 0.0);
+        assert!(
+            af.runout[32 * 65 + 20] > 0.30,
+            "avalanche energy-line runout must extend onto valley toe, got {:.3}",
+            af.runout[32 * 65 + 20]
+        );
+        // Far down the flat valley floor (x = 60, ~1080m from top -> drop ~234m / tan(22°) = 580m reach):
+        // avalanche must have physically stopped before x = 60!
+        assert_eq!(
+            af.runout[32 * 65 + 60],
+            0.0,
+            "avalanche runout must stop past alpha-angle energy line"
+        );
+        assert!(af.release_pct > 5.0 && af.runout_pct > 5.0);
     }
 }

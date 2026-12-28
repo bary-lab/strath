@@ -374,7 +374,9 @@ pub fn pack_splatmap_rgba8(
         let deficit = 255u16.saturating_sub(floor_sum) as usize;
         if deficit > 0 {
             let mut order = [0usize, 1, 2, 3];
-            order.sort_by(|&a, &b| rems[b].total_cmp(&rems[a]).then_with(|| a.cmp(&b)));
+            crate::parallel::sort_slice_by(&mut order, |&a, &b| {
+                rems[b].total_cmp(&rems[a]).then_with(|| a.cmp(&b))
+            });
             for &c in order.iter().take(deficit.min(4)) {
                 floors[c] = floors[c].saturating_add(1);
             }

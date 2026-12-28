@@ -108,9 +108,11 @@ impl JsonVal {
             }
             Self::Obj(m) => {
                 out.push('{');
-                let mut keys: Vec<&String> = m.keys().collect();
-                keys.sort();
-                for (idx, k) in keys.into_iter().enumerate() {
+                let keys: Vec<&String> = m.keys().collect();
+                let mut ord: Vec<usize> = (0..keys.len()).collect();
+                crate::parallel::sort_slice_by(&mut ord, |&a, &b| keys[a].cmp(keys[b]));
+                for (idx, ki) in ord.into_iter().enumerate() {
+                    let k = keys[ki];
                     if idx > 0 {
                         out.push(',');
                     }

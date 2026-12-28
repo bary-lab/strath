@@ -165,6 +165,13 @@ pub fn generate_and_eval_json(
         }
         None => "null".to_string(),
     };
+    let av_json = match &pkg.avalanche {
+        Some(av) => format!(
+            "{{\"release_pct\":{:.2},\"runout_pct\":{:.2},\"high_hazard_pct\":{:.2}}}",
+            av.release_pct, av.runout_pct, av.high_hazard_pct
+        ),
+        None => "null".to_string(),
+    };
     let pads_json: Vec<String> = pkg
         .graded_pads
         .iter()
@@ -236,6 +243,7 @@ pub fn generate_and_eval_json(
             "  \"stream_distance\": {},\n",
             "  \"hillshade\": {},\n",
             "  \"suitability\": {},\n",
+            "  \"avalanche\": {},\n",
             "  \"eval\": {}\n",
             "}}"
         ),
@@ -268,6 +276,7 @@ pub fn generate_and_eval_json(
         sd_json,
         hs_json,
         suit_json,
+        av_json,
         eval.to_json()
     ))
 }
@@ -925,5 +934,25 @@ world res=64 size=1600 max_h=600 sea=0 seed=75
         assert!(!cands.is_empty() && cands.len() <= 3);
         let top_score = cands[0].get("score").and_then(JsonVal::as_f64).unwrap_or(0.0);
         assert!(top_score > 0.2);
+    }
+
+    #[test]
+    fn wasm_api_supports_slf_avalanche_and_badlands() {
+        let dsl = "\
+world res=64 size=1600 max_h=2200 sea=0 seed=76
+| ridged freq=1.4 oct=4 amp=1800 mode=replace
+| normalize min=800 max=2100
+| badlands scale=120 depth=40 sharpness=3.0 rills=0.65 seed=76
+| mask_avalanche snowline=1200 min_slope=28 max_slope=55 alpha=22 out=av_mask
+| hydro fill_lakes=false carve=0
+| biome theme=alpine
+";
+        let out = generate_and_eval_json(dsl, 64, None).unwrap();
+        let parsed = parse_json(&out).unwrap();
+        let av = parsed
+            .get("avalanche")
+            .expect("avalanche telemetry must exist");
+        assert!(av.get("release_pct").and_then(JsonVal::as_f64).unwrap_or(0.0) > 1.0);
+        assert!(av.get("high_hazard_pct").and_then(JsonVal::as_f64).unwrap_or(0.0) > 1.0);
     }
 }
