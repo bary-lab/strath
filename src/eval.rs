@@ -38,6 +38,12 @@ pub struct EvalReport {
     pub water_connectivity: f32,
     /// Vertical step per 16-bit code value in meters.
     pub quant16_step_m: f32,
+    /// Strahler Hypsometric Integral `HI = (mean_h - min_h) / (max_h - min_h)` in `[0, 1]`.
+    pub hypsometric_integral: f32,
+    /// Geological erosion cycle stage (`"youthful"` > 0.6, `"mature"` 0.35..=0.6, `"old"` < 0.35).
+    pub geological_stage: &'static str,
+    /// 11-point cumulative normalized elevation curve at `0%, 10%, ..., 100%` quantiles in `[0, 1]`.
+    pub hypsometric_curve: [f32; 11],
     /// Overall quality score `[0, 100]`.
     pub score: u32,
     pub issues: Vec<String>,
@@ -56,6 +62,11 @@ impl EvalReport {
             .iter()
             .map(|s| format!("\"{}\"", escape_json(s)))
             .collect();
+        let hypso_json: Vec<String> = self
+            .hypsometric_curve
+            .iter()
+            .map(|v| format!("{v:.4}"))
+            .collect();
         format!(
             concat!(
                 "{{\n",
@@ -73,6 +84,9 @@ impl EvalReport {
                 "  \"water_ratio\": {:.4},\n",
                 "  \"water_connectivity\": {:.4},\n",
                 "  \"quant16_step_m\": {:.5},\n",
+                "  \"hypsometric_integral\": {:.4},\n",
+                "  \"geological_stage\": \"{}\",\n",
+                "  \"hypsometric_curve\": [{}],\n",
                 "  \"issues\": [{}],\n",
                 "  \"fixes_applied\": [{}]\n",
                 "}}"
@@ -98,6 +112,9 @@ impl EvalReport {
             self.water_ratio,
             self.water_connectivity,
             self.quant16_step_m,
+            self.hypsometric_integral,
+            self.geological_stage,
+            hypso_json.join(", "),
             issues_json.join(", "),
             fixes_json.join(", "),
         )
@@ -297,6 +314,31 @@ pub fn evaluate_terrain(hf: &HeightField) -> EvalReport {
 
     let quant16_step_m = relief_m / 65535.0;
 
+    // Strahler Hypsometric Integral HI = (mean_h - min_h) / (max_h - min_h) & 11-point quantile curve
+    let mut finite_h: Vec<f32> = heights.iter().copied().filter(|v| v.is_finite()).collect();
+    let (hypsometric_integral, hypsometric_curve) = if finite_h.is_empty() || relief_m < 1e-6 {
+        (0.5, [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0])
+    } else {
+        let mean_h =
+            (finite_h.iter().map(|&v| v as f64).sum::<f64>() / finite_h.len() as f64) as f32;
+        let hi = ((mean_h - elevation_min_m) / relief_m).clamp(0.0, 1.0);
+        finite_h.sort_by(|a, b| a.total_cmp(b));
+        let last = finite_h.len() - 1;
+        let mut curve = [0.0f32; 11];
+        for (k, slot) in curve.iter_mut().enumerate() {
+            let q_idx = (k * last) / 10;
+            *slot = ((finite_h[q_idx] - elevation_min_m) / relief_m).clamp(0.0, 1.0);
+        }
+        (hi, curve)
+    };
+    let geological_stage = if hypsometric_integral > 0.6 {
+        "youthful"
+    } else if hypsometric_integral < 0.35 {
+        "old"
+    } else {
+        "mature"
+    };
+
     // Issue detection & scoring
     let mut issues = Vec::new();
     let mut penalty = 0u32;
@@ -353,6 +395,9 @@ pub fn evaluate_terrain(hf: &HeightField) -> EvalReport {
         water_ratio,
         water_connectivity,
         quant16_step_m,
+        hypsometric_integral,
+        geological_stage,
+        hypsometric_curve,
         score: 100u32.saturating_sub(penalty),
         issues,
         fixes_applied: Vec::new(),
@@ -809,5 +854,66 @@ mod tests {
 
         let hm = render_diff_heatmap_rgb(&before, &after).unwrap();
         assert_eq!(hm.len(), 65 * 65 * 3);
+    }
+
+    #[test]
+    fn strahler_hypsometric_integral_classifies_youthful_mature_and_old_stages() {
+        let scale = WorldScale {
+            world_size_m: 1000.0,
+            max_elevation_m: 1000.0,
+            sea_level_m: -10.0,
+            tileable: false,
+        };
+
+        // 1. Youthful plateau: 80% at 1000m, 20% incised canyon at 0m => HI = 0.80 (> 0.6)
+        let mut young = HeightField::new(40, 40, scale);
+        for (i, z) in young.bedrock.iter_mut().enumerate() {
+            *z = if i < 320 { 0.0 } else { 1000.0 };
+        }
+        let r_young = evaluate_terrain(&young);
+        assert!(
+            (r_young.hypsometric_integral - 0.80).abs() < 1e-3,
+            "expected HI=0.80, got {}",
+            r_young.hypsometric_integral
+        );
+        assert_eq!(r_young.geological_stage, "youthful");
+        assert!((r_young.hypsometric_curve[0] - 0.0).abs() < 1e-5);
+        assert!((r_young.hypsometric_curve[10] - 1.0).abs() < 1e-5);
+
+        // 2. Mature linear ramp: uniform [0..1000m] => HI = 0.50 (0.35..=0.6)
+        let mut mature = HeightField::new(40, 40, scale);
+        for y in 0..40 {
+            let elev = (y as f32 / 39.0) * 1000.0;
+            for x in 0..40 {
+                let i = mature.idx(x, y);
+                mature.bedrock[i] = elev;
+            }
+        }
+        let r_mature = evaluate_terrain(&mature);
+        assert!(
+            (r_mature.hypsometric_integral - 0.50).abs() < 1e-2,
+            "expected HI=0.50, got {}",
+            r_mature.hypsometric_integral
+        );
+        assert_eq!(r_mature.geological_stage, "mature");
+        assert!((r_mature.hypsometric_curve[5] - 0.50).abs() < 0.05);
+
+        // 3. Old peneplain with residual monadnock: 80% at 0m, 20% at 1000m => HI = 0.20 (< 0.35)
+        let mut old = HeightField::new(40, 40, scale);
+        for (i, z) in old.bedrock.iter_mut().enumerate() {
+            *z = if i < 320 { 1000.0 } else { 0.0 };
+        }
+        let r_old = evaluate_terrain(&old);
+        assert!(
+            (r_old.hypsometric_integral - 0.20).abs() < 1e-3,
+            "expected HI=0.20, got {}",
+            r_old.hypsometric_integral
+        );
+        assert_eq!(r_old.geological_stage, "old");
+
+        let json = r_mature.to_json();
+        assert!(json.contains("\"hypsometric_integral\":"));
+        assert!(json.contains("\"geological_stage\": \"mature\""));
+        assert!(json.contains("\"hypsometric_curve\": ["));
     }
 }

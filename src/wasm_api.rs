@@ -183,7 +183,15 @@ mod tests {
         let generated = generate_and_eval_json("alpine", 64, Some(42)).unwrap();
         let gp = parse_json(&generated).unwrap();
         assert_eq!(gp.get("status").and_then(JsonVal::as_str), Some("ok"));
-        assert!(gp.get("eval").and_then(|e| e.get("score")).is_some());
+        let ev = gp.get("eval").unwrap();
+        assert!(ev.get("score").is_some());
+        let hi = ev.get("hypsometric_integral").and_then(JsonVal::as_f64).unwrap_or(-1.0);
+        assert!((0.0..=1.0).contains(&hi), "expected HI in [0, 1], got {hi}");
+        assert!(matches!(
+            ev.get("geological_stage").and_then(JsonVal::as_str),
+            Some("youthful" | "mature" | "old")
+        ));
+        assert!(ev.get("hypsometric_curve").is_some());
 
         let dsl_a = "world res=64 size=1024 max_h=800 sea=0 | ridged freq=1.6 oct=4 amp=500 mode=replace | hydro fill_lakes=false";
         let dsl_b = "world res=64 size=1024 max_h=800 sea=0 | ridged freq=1.6 oct=4 amp=500 mode=replace | stamp_plateau cx=0.5 cy=0.5 radius=160 falloff=60 elev=350 | hydro fill_lakes=false";

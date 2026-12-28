@@ -406,3 +406,17 @@
   - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
   - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**93/93**（75 单元测试 + 18 集成测试）全绿。
   - 双档 `release-lite` 体积：`lite` = **783.6 KiB (`802,368 B`, `<= 885 KB`)**、`full` = **2.21 MiB (`2,321,408 B`, `<= 2.62 MiB`)**。
+
+## `v3.5.8` — Jasiewicz & Stepinski 10 类 Geomorphon 地貌分类器 (`mask_landform`) 与 Strahler 高程积分 (`eval`)
+- **Jasiewicz & Stepinski (2013) 10 类 Geomorphon 地貌分类器 ([`src/mask.rs`](./src/mask.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs))**：
+  - 实现 GRASS GIS `r.geomorphon` 规范的 8 方位天顶/天底三元视线模式查表分类器（`classify_geomorphons`、`GeomorphonClass`、`GeomorphonField`），覆盖全部 10 类标准地貌（`flat`、`peak`、`ridge`、`shoulder`、`spur`、`slope`、`hollow`、`footslope`、`valley`、`pit`）。
+  - 新增 DSL 第 47 个算子 `mask_landform(class=ridge|peak|valley|hollow|flat|..., radius=120, flatness=1.5, out=landform_mask)`（支持单类、逗号组合类如 `ridge,peak` 及 `all` 编码输出），助力城堡峰脊选址、村落平缓谷麓布局与洞穴湿地定位。
+  - 新增解析几何单元测试严格校验对称圆锥（顶点为 `Peak`、外侧斜坡为 `Slope`）与 V 形谷槽（谷底为 `Valley`、两侧槽脊为 `Ridge`）。
+- **Strahler 高程积分与 11 点累计高程曲线 ([`src/eval.rs`](./src/eval.rs), [`src/wasm_api.rs`](./src/wasm_api.rs))**：
+  - 在 `evaluate_terrain` 与 `EvalReport::to_json`（同步透传至 `wasm_api::generate_and_eval_json`）中计算精确 Strahler 高程积分 $HI = (\bar{h} - h_{\min})/(h_{\max} - h_{\min}) \in [0, 1]$、地质演进阶段（`youthful > 0.6`、`mature 0.35..=0.6`、`old < 0.35`）以及 11 点分位高程曲线（`0%..100%`）。
+  - 新增三阶段解析合成地形单元测试精确校验幼年期高原（`HI=0.80`）、壮年期斜坡（`HI=0.50`）与老年期准平原（`HI=0.20`）。
+- **全栈三目标验证、安全审计与体积核验**：
+  - `#![forbid(unsafe_code)]`：`0` `unsafe`、`0` 生产 `.unwrap()/.expect()`。
+  - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
+  - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**96/96**（77 单元测试 + 19 集成测试）全绿。
+  - 双档 `release-lite` 体积：`lite` = **783.6 KiB (`802,448 B`, `<= 900 KB`)**、`full` = **2.23 MiB (`2,337,984 B`, `<= 2.64 MiB`)**。

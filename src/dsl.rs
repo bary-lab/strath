@@ -27,10 +27,10 @@ use crate::level::{
     apply_stamp_plateau, route_road,
 };
 use crate::mask::{
-    CurvatureMode, LandslideConfig, MaskCombineOp, MaskRegister, SnowDriftConfig, ViewshedConfig,
-    apply_hardness_mask, mask_blur, mask_cavity, mask_combine, mask_curvature, mask_flow,
-    mask_height, mask_insolation, mask_landslide, mask_slope, mask_snow_drift, mask_viewshed,
-    mask_watershed,
+    CurvatureMode, GeomorphonConfig, LandslideConfig, MaskCombineOp, MaskRegister,
+    SnowDriftConfig, ViewshedConfig, apply_hardness_mask, mask_blur, mask_cavity, mask_combine,
+    mask_curvature, mask_flow, mask_height, mask_insolation, mask_landform, mask_landslide,
+    mask_slope, mask_snow_drift, mask_viewshed, mask_watershed,
 };
 use crate::noise::FractalParams;
 use crate::tectonics::{
@@ -709,6 +709,24 @@ pub fn execute_pipeline(
                     min_depth_m: get_f32(&st.args, "min_depth", d.min_depth_m),
                 };
                 masks.insert(out_name, mask_landslide(&hf, cfg));
+            }
+            "mask_landform" => {
+                let out_name = st
+                    .args
+                    .get("out")
+                    .cloned()
+                    .unwrap_or_else(|| "landform".to_string());
+                let class_spec = st
+                    .args
+                    .get("class")
+                    .map(String::as_str)
+                    .unwrap_or("ridge");
+                let d = GeomorphonConfig::default();
+                let cfg = GeomorphonConfig {
+                    lookup_m: get_f32(&st.args, "radius", get_f32(&st.args, "lookup", d.lookup_m)),
+                    flatness_deg: get_f32(&st.args, "flatness", d.flatness_deg),
+                };
+                masks.insert(out_name, mask_landform(&hf, class_spec, cfg)?);
             }
             "mask_combine" => {
                 let a_name = st
@@ -1440,6 +1458,12 @@ pub fn inspect_pipeline(pipeline: &Pipeline, res_override: Option<usize>) -> Pip
             }
             "mask_landslide" => {
                 let n = st.args.get("out").cloned().unwrap_or_else(|| "hazard".into());
+                if !masks_created.contains(&n) {
+                    masks_created.push(n);
+                }
+            }
+            "mask_landform" => {
+                let n = st.args.get("out").cloned().unwrap_or_else(|| "landform".into());
                 if !masks_created.contains(&n) {
                     masks_created.push(n);
                 }

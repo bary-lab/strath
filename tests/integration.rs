@@ -1069,3 +1069,47 @@ world res=64 size=2048 max_h=1800 sea=0 seed=57
     assert!(tp.get("indices").is_some());
     assert!(tp.get("elevation_max_m").and_then(|v| v.as_f64()).unwrap_or(0.0) > 400.0);
 }
+
+#[test]
+fn v358_geomorphon_landform_dsl_and_hypsometric_eval() {
+    use strath::wasm_api::{generate_and_eval_json, inspect_dsl_json};
+
+    let dsl = "\
+world res=64 size=2048 max_h=1600 sea=0 seed=58
+| ridged freq=1.6 oct=5 sharp=2.2 amp=1400 mode=replace
+| hydro fill_lakes=false
+| mask_landform class=ridge,peak radius=160 flatness=1.5 out=crests
+| mask_landform class=valley,hollow radius=160 flatness=1.5 out=basins
+| biome theme=alpine
+| scatter min_dist=28 max=1500 mask=basins
+";
+    let insp = inspect_dsl_json(dsl, None).unwrap();
+    assert!(insp.contains("\"crests\"") && insp.contains("\"basins\""));
+
+    let gen_json = generate_and_eval_json(dsl, 64, None).unwrap();
+    let gp = parse_json(&gen_json).unwrap();
+    assert_eq!(gp.get("status").and_then(|v| v.as_str()), Some("ok"));
+    assert_eq!(gp.get("masks").and_then(|v| v.as_f64()), Some(2.0));
+
+    let ev = gp.get("eval").expect("eval section must exist");
+    let hi = ev
+        .get("hypsometric_integral")
+        .and_then(|v| v.as_f64())
+        .expect("hypsometric_integral must exist");
+    assert!((0.0..=1.0).contains(&hi), "HI out of range: {hi}");
+    let stage = ev
+        .get("geological_stage")
+        .and_then(|v| v.as_str())
+        .expect("geological_stage must exist");
+    assert!(matches!(stage, "youthful" | "mature" | "old"));
+    let curve = ev
+        .get("hypsometric_curve")
+        .and_then(|v| v.as_array())
+        .expect("hypsometric_curve must be a JSON array");
+    assert_eq!(curve.len(), 11, "hypsometric_curve must have 11 quantiles");
+    assert!((curve[0].as_f64().unwrap() - 0.0).abs() < 1e-4);
+    assert!((curve[10].as_f64().unwrap() - 1.0).abs() < 1e-4);
+    for w in curve.windows(2) {
+        assert!(w[1].as_f64().unwrap() >= w[0].as_f64().unwrap() - 1e-6);
+    }
+}

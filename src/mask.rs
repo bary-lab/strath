@@ -1187,6 +1187,267 @@ pub fn mask_landslide(hf: &HeightField, cfg: LandslideConfig) -> MaskField {
     }
 }
 
+/// Canonical 10 landform classes from Jasiewicz & Stepinski (2013) Geomorphons (GRASS GIS `r.geomorphon`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum GeomorphonClass {
+    Flat = 1,
+    Peak = 2,
+    Ridge = 3,
+    Shoulder = 4,
+    Spur = 5,
+    Slope = 6,
+    Hollow = 7,
+    Footslope = 8,
+    Valley = 9,
+    Pit = 10,
+}
+
+impl GeomorphonClass {
+    /// Parses a landform class name (case-insensitive).
+    pub fn from_str_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "flat" | "fl" => Some(Self::Flat),
+            "peak" | "summit" | "pk" => Some(Self::Peak),
+            "ridge" | "ri" => Some(Self::Ridge),
+            "shoulder" | "sh" => Some(Self::Shoulder),
+            "spur" | "sp" => Some(Self::Spur),
+            "slope" | "sl" => Some(Self::Slope),
+            "hollow" | "hl" => Some(Self::Hollow),
+            "footslope" | "fs" => Some(Self::Footslope),
+            "valley" | "vl" => Some(Self::Valley),
+            "pit" | "depression" | "pt" => Some(Self::Pit),
+            _ => None,
+        }
+    }
+
+    /// Canonical lowercase name of this geomorphon landform class.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Flat => "flat",
+            Self::Peak => "peak",
+            Self::Ridge => "ridge",
+            Self::Shoulder => "shoulder",
+            Self::Spur => "spur",
+            Self::Slope => "slope",
+            Self::Hollow => "hollow",
+            Self::Footslope => "footslope",
+            Self::Valley => "valley",
+            Self::Pit => "pit",
+        }
+    }
+
+    /// Jasiewicz & Stepinski (2013) Table 1 canonical lookup from `(pos, neg)` counts (`pos + neg <= 8`),
+    /// where `pos` is the number of compass directions strictly higher (`+`) and `neg` strictly lower (`-`).
+    pub fn from_counts(pos: usize, neg: usize) -> Self {
+        use GeomorphonClass::{
+            Flat as FL, Footslope as FS, Hollow as HL, Peak as PK, Pit as PT, Ridge as RI,
+            Shoulder as SH, Slope as SL, Spur as SP, Valley as VL,
+        };
+        const LUT: [[GeomorphonClass; 9]; 9] = [
+            // pos: 0   1   2   3   4   5   6   7   8
+            [FL, FL, FL, FS, FS, VL, VL, VL, PT], // neg = 0
+            [FL, FL, FS, FS, FS, VL, VL, VL, FL], // neg = 1
+            [FL, SH, SL, SL, HL, HL, VL, FL, FL], // neg = 2
+            [SH, SH, SL, SL, SL, HL, FL, FL, FL], // neg = 3
+            [SH, SH, SP, SL, SL, FL, FL, FL, FL], // neg = 4
+            [RI, RI, SP, SP, FL, FL, FL, FL, FL], // neg = 5
+            [RI, RI, RI, FL, FL, FL, FL, FL, FL], // neg = 6
+            [RI, RI, FL, FL, FL, FL, FL, FL, FL], // neg = 7
+            [PK, FL, FL, FL, FL, FL, FL, FL, FL], // neg = 8
+        ];
+        LUT[neg.min(8)][pos.min(8)]
+    }
+}
+
+/// Configuration for Jasiewicz & Stepinski (2013) 10-class Geomorphon landform classification.
+#[derive(Debug, Clone, Copy)]
+pub struct GeomorphonConfig {
+    /// Maximum line-of-sight lookup radius in meters (default `120.0`).
+    pub lookup_m: f32,
+    /// Angular flatness threshold in degrees (default `1.5`); gentler slopes classify as flat (`0`).
+    pub flatness_deg: f32,
+}
+
+impl Default for GeomorphonConfig {
+    fn default() -> Self {
+        Self {
+            lookup_m: 120.0,
+            flatness_deg: 1.5,
+        }
+    }
+}
+
+/// Complete 10-class Geomorphon landform map and per-class cell counts.
+#[derive(Debug, Clone)]
+pub struct GeomorphonField {
+    pub width: usize,
+    pub height: usize,
+    pub classes: Vec<GeomorphonClass>,
+    /// Cell counts for each of the 10 classes (`index = class as usize - 1`).
+    pub class_counts: [usize; 10],
+}
+
+impl GeomorphonField {
+    /// Returns the fraction of total grid cells belonging to `class` in `[0.0, 1.0]`.
+    pub fn class_fraction(&self, class: GeomorphonClass) -> f32 {
+        let total = self.classes.len().max(1) as f32;
+        self.class_counts[(class as usize) - 1] as f32 / total
+    }
+}
+
+/// Classifies every terrain cell into one of the 10 canonical Jasiewicz & Stepinski (2013)
+/// Geomorphon landform classes via 8-compass zenith/nadir ternary line-of-sight patterns.
+pub fn classify_geomorphons(hf: &HeightField, cfg: GeomorphonConfig) -> GeomorphonField {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    if w < 3 || h < 3 {
+        let mut counts = [0usize; 10];
+        counts[0] = n;
+        return GeomorphonField {
+            width: w,
+            height: h,
+            classes: vec![GeomorphonClass::Flat; n],
+            class_counts: counts,
+        };
+    }
+
+    let heights = hf.combined_heights();
+    let cell_m = hf.cell_size_m().max(0.25);
+    let max_dim = w.min(h) / 2;
+    let lookup_m = cfg.lookup_m.max(cell_m);
+    let max_steps = ((lookup_m / cell_m).ceil() as usize).clamp(1, max_dim.max(1));
+    let flat_rad = cfg.flatness_deg.clamp(0.1, 30.0).to_radians();
+
+    // 8 compass directions: E, NE, N, NW, W, SW, S, SE
+    const DIRS: [(isize, isize, f32); 8] = [
+        (1, 0, 1.0),
+        (1, -1, std::f32::consts::SQRT_2),
+        (0, -1, 1.0),
+        (-1, -1, std::f32::consts::SQRT_2),
+        (-1, 0, 1.0),
+        (-1, 1, std::f32::consts::SQRT_2),
+        (0, 1, 1.0),
+        (1, 1, std::f32::consts::SQRT_2),
+    ];
+
+    let mut classes = vec![GeomorphonClass::Flat; n];
+    par_for_each_row_mut(&mut classes, w, |y, row| {
+        let yi = y as isize;
+        let wi = w as isize;
+        let hi = h as isize;
+        for (x, dst) in row.iter_mut().enumerate() {
+            let xi = x as isize;
+            let h0 = heights[y * w + x];
+            let mut pos = 0usize;
+            let mut neg = 0usize;
+
+            for &(dx, dy, scale) in &DIRS {
+                let mut max_elev = f32::NEG_INFINITY;
+                let mut min_elev = f32::INFINITY;
+                let mut sampled = false;
+                let step_m = scale * cell_m;
+                for s in 1..=max_steps {
+                    let dist_m = (s as f32) * step_m;
+                    if s > 1 && dist_m > lookup_m {
+                        break;
+                    }
+                    let nx = xi + dx * (s as isize);
+                    let ny = yi + dy * (s as isize);
+                    if nx < 0 || nx >= wi || ny < 0 || ny >= hi {
+                        break;
+                    }
+                    let dh = heights[(ny as usize) * w + (nx as usize)] - h0;
+                    let ang = dh.atan2(dist_m);
+                    if ang > max_elev {
+                        max_elev = ang;
+                    }
+                    if ang < min_elev {
+                        min_elev = ang;
+                    }
+                    sampled = true;
+                }
+                if sampled {
+                    // Equivalent to 0.5 * (nadir - zenith) where zenith = pi/2 - max_elev, nadir = pi/2 + min_elev
+                    let diff = 0.5 * (max_elev + min_elev);
+                    if diff > flat_rad {
+                        pos += 1;
+                    } else if diff < -flat_rad {
+                        neg += 1;
+                    }
+                }
+            }
+
+            *dst = GeomorphonClass::from_counts(pos, neg);
+        }
+    });
+
+    let mut class_counts = [0usize; 10];
+    for &c in &classes {
+        class_counts[(c as usize) - 1] += 1;
+    }
+
+    GeomorphonField {
+        width: w,
+        height: h,
+        classes,
+        class_counts,
+    }
+}
+
+/// Procedural selector computing a `[0.0, 1.0]` Geomorphon landform mask.
+/// `class_spec` accepts a single class (`ridge`), comma/pipe-separated set (`peak,ridge`),
+/// or `all` (encodes classes `1..=10` uniformly into `[0.0, 1.0]`).
+pub fn mask_landform(
+    hf: &HeightField,
+    class_spec: &str,
+    cfg: GeomorphonConfig,
+) -> Result<MaskField, String> {
+    let trimmed = class_spec.trim();
+    if trimmed.is_empty() {
+        return Err("mask_landform requires a non-empty `class` specification".into());
+    }
+    let encode_all = trimmed.eq_ignore_ascii_case("all");
+    let mut selected = [false; 10];
+    if !encode_all {
+        for tok in trimmed.split([',', '|', '+']) {
+            let t = tok.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let cls = GeomorphonClass::from_str_name(t).ok_or_else(|| {
+                format!(
+                    "unknown geomorphon class `{t}` (expected: flat, peak, ridge, shoulder, spur, slope, hollow, footslope, valley, pit, or all)"
+                )
+            })?;
+            selected[(cls as usize) - 1] = true;
+        }
+        if !selected.iter().any(|&b| b) {
+            return Err("mask_landform `class` matched no valid landform classes".into());
+        }
+    }
+
+    let gf = classify_geomorphons(hf, cfg);
+    let values = if encode_all {
+        gf.classes
+            .iter()
+            .map(|&c| ((c as u8 - 1) as f32) / 9.0)
+            .collect()
+    } else {
+        gf.classes
+            .iter()
+            .map(|&c| if selected[(c as usize) - 1] { 1.0 } else { 0.0 })
+            .collect()
+    };
+
+    Ok(MaskField {
+        width: gf.width,
+        height: gf.height,
+        values,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1518,5 +1779,79 @@ mod tests {
         let m = mask_landslide(&hf_fail, cfg);
         assert_eq!(m.len(), 32 * 32);
         assert!(m.values.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+    }
+
+    #[test]
+    fn geomorphon_classifies_synthetic_cone_and_v_trough_accurately() {
+        let scale = WorldScale {
+            world_size_m: 640.0, // cell_m = 10.0m for 65x65
+            max_elevation_m: 1000.0,
+            sea_level_m: -100.0,
+            tileable: false,
+        };
+        let cfg = GeomorphonConfig {
+            lookup_m: 50.0,
+            flatness_deg: 1.5,
+        };
+
+        // 1. Synthetic symmetric cone: apex at (32, 32) -> Peak; smooth outer flank -> Slope
+        let mut cone = HeightField::new(65, 65, scale);
+        for y in 0..65 {
+            for x in 0..65 {
+                let r_m = ((x as f32 - 32.0).hypot(y as f32 - 32.0)) * 10.0;
+                let i = cone.idx(x, y);
+                cone.bedrock[i] = (500.0 - 0.35 * r_m).max(0.0);
+            }
+        }
+        let gf_cone = classify_geomorphons(&cone, cfg);
+        assert_eq!(
+            gf_cone.classes[32 * 65 + 32],
+            GeomorphonClass::Peak,
+            "cone apex must be classified as Peak"
+        );
+        assert_eq!(
+            gf_cone.classes[32 * 65 + 54],
+            GeomorphonClass::Slope,
+            "cone outer flank must be classified as Slope"
+        );
+        assert!(gf_cone.class_fraction(GeomorphonClass::Slope) > 0.35);
+
+        // 2. Synthetic periodic V-trough / ridge-valley-ridge waveform along X (invariant along Y):
+        //    trough bottom at x = 32 -> Valley; flanking crests at x = 16 and x = 48 -> Ridge
+        let mut trough = HeightField::new(65, 65, scale);
+        for y in 0..65 {
+            for x in 0..65 {
+                let d_valley = (x as f32 - 32.0).abs();
+                // Triangle wave peaking at x=16 and x=48, trough at x=32
+                let h = if d_valley <= 16.0 {
+                    100.0 + d_valley * 10.0 * 0.45
+                } else {
+                    100.0 + (32.0 - d_valley).max(0.0) * 10.0 * 0.45
+                };
+                let i = trough.idx(x, y);
+                trough.bedrock[i] = h;
+            }
+        }
+        let gf_trough = classify_geomorphons(&trough, cfg);
+        assert_eq!(
+            gf_trough.classes[32 * 65 + 32],
+            GeomorphonClass::Valley,
+            "V-trough floor must be classified as Valley"
+        );
+        assert_eq!(
+            gf_trough.classes[32 * 65 + 16],
+            GeomorphonClass::Ridge,
+            "left trough rim crest must be classified as Ridge"
+        );
+        assert_eq!(
+            gf_trough.classes[32 * 65 + 48],
+            GeomorphonClass::Ridge,
+            "right trough rim crest must be classified as Ridge"
+        );
+
+        let ridge_mask = mask_landform(&trough, "ridge", cfg).unwrap();
+        assert!((ridge_mask.values[32 * 65 + 16] - 1.0).abs() < 1e-6);
+        assert!((ridge_mask.values[32 * 65 + 32] - 0.0).abs() < 1e-6);
+        assert!(mask_landform(&trough, "bogus_class", cfg).is_err());
     }
 }
