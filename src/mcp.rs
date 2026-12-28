@@ -125,7 +125,7 @@ impl McpServer {
                         "\"volcano\",\"stratovolcano\",\"canyon\",\"canyon_river\",\"glacial_valley\",\"island\",\"highland\",\"karst_dissolve\",\"sand_dunes\",\"loch\",\"normalize\",",
                         "\"flatten_spline\",\"stamp_plateau\",\"grade_pad\",\"carve_corridor\",\"auto_road\",\"overhang_cliff\",\"carve_arch\",\"carve_cave\",",
                         "\"mask_height\",\"mask_slope\",\"mask_curvature\",\"mask_flow\",\"mask_cavity\",\"mask_insolation\",\"mask_watershed\",\"mask_snow_drift\",\"mask_viewshed\",\"mask_landslide\",\"mask_landform\",\"mask_flood\",\"mask_twi\",\"mask_wind_exposure\",\"mask_tpi\",\"mask_wildfire\",\"mask_soil_erosion\",\"mask_combine\",\"mask_blur\",\"apply_hardness\",",
-                        "\"erode_sw\",\"erode_drop\",\"thermal\",\"erode_glacial\",\"erode_coastal\",\"coastal_erosion\",\"erode_wind\",\"hydro\",\"plunge_pools\",\"river_meander\",\"biome\",\"scatter\",\"scatter_points\"]}}"
+                        "\"erode_sw\",\"erode_drop\",\"thermal\",\"erode_glacial\",\"glacial_carve\",\"erode_coastal\",\"coastal_erosion\",\"erode_wind\",\"hydro\",\"plunge_pools\",\"river_meander\",\"biome\",\"scatter\",\"scatter_points\"]}}"
                     ),
                     env!("CARGO_PKG_VERSION"),
                     escape_json_str(&dev.name),

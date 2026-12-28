@@ -1067,6 +1067,193 @@ pub fn extract_profile(
     })
 }
 
+/// Configuration for Point-to-Point RF / Drone Line-of-Sight & First Fresnel Zone link analysis (`strath los`).
+#[derive(Debug, Clone, Copy)]
+pub struct LosLinkConfig {
+    /// Transmitter antenna height above terrain at `(x0, y0)` in meters (default `30.0`).
+    pub tx_height_m: f32,
+    /// Receiver antenna height above terrain at `(x1, y1)` in meters (default `20.0`).
+    pub rx_height_m: f32,
+    /// RF carrier frequency in GHz (default `2.4` GHz).
+    pub freq_ghz: f32,
+    /// Apply ITU-R standard $k = 4/3$ effective Earth-curvature refraction bulge (default `false`).
+    pub earth_curvature: bool,
+    /// Number of profile samples along the link (`>= 3`, default `257`).
+    pub samples: usize,
+}
+
+impl Default for LosLinkConfig {
+    fn default() -> Self {
+        Self {
+            tx_height_m: 30.0,
+            rx_height_m: 20.0,
+            freq_ghz: 2.4,
+            earth_curvature: false,
+            samples: 257,
+        }
+    }
+}
+
+/// Point-to-point RF/optical Line-of-Sight & ITU-R First Fresnel Zone clearance report.
+#[derive(Debug, Clone)]
+pub struct LosLinkReport {
+    pub from_m: [f32; 2],
+    pub to_m: [f32; 2],
+    pub distance_m: f32,
+    pub tx_elev_m: f32,
+    pub rx_elev_m: f32,
+    pub freq_ghz: f32,
+    pub wavelength_m: f32,
+    pub earth_curvature: bool,
+    /// Maximum First Fresnel Zone radius $F_1$ at link midpoint in meters.
+    pub max_fresnel_radius_m: f32,
+    /// Minimum vertical clearance above effective terrain along interior stations in meters (`< 0` = blocked).
+    pub min_clearance_m: f32,
+    /// Minimum First Fresnel Zone clearance percentage (`clearance / F1 * 100%`; ITU-R `>= 60%` = clear).
+    pub min_fresnel_pct: f32,
+    /// World `(x_m, y_m)` of the most critical obstruction / tightest Fresnel pinch point.
+    pub worst_point_m: [f32; 2],
+    /// Distance from transmitter to the worst pinch/obstruction point in meters.
+    pub worst_distance_m: f32,
+    /// `true` if direct optical ray clears terrain everywhere (`min_clearance_m > 0`).
+    pub optical_clear: bool,
+    /// `true` if ITU-R 60% First Fresnel Zone criterion is met everywhere (`min_fresnel_pct >= 60%`).
+    pub fresnel_60_clear: bool,
+}
+
+impl LosLinkReport {
+    pub fn to_json(&self) -> String {
+        format!(
+            concat!(
+                "{{\n",
+                "  \"from_m\": [{:.3}, {:.3}],\n",
+                "  \"to_m\": [{:.3}, {:.3}],\n",
+                "  \"distance_m\": {:.3},\n",
+                "  \"tx_elev_m\": {:.3},\n",
+                "  \"rx_elev_m\": {:.3},\n",
+                "  \"freq_ghz\": {:.4},\n",
+                "  \"wavelength_m\": {:.6},\n",
+                "  \"earth_curvature\": {},\n",
+                "  \"max_fresnel_radius_m\": {:.4},\n",
+                "  \"min_clearance_m\": {:.3},\n",
+                "  \"min_fresnel_pct\": {:.2},\n",
+                "  \"worst_point_m\": [{:.3}, {:.3}],\n",
+                "  \"worst_distance_m\": {:.3},\n",
+                "  \"optical_clear\": {},\n",
+                "  \"fresnel_60_clear\": {}\n",
+                "}}"
+            ),
+            self.from_m[0],
+            self.from_m[1],
+            self.to_m[0],
+            self.to_m[1],
+            self.distance_m,
+            self.tx_elev_m,
+            self.rx_elev_m,
+            self.freq_ghz,
+            self.wavelength_m,
+            self.earth_curvature,
+            self.max_fresnel_radius_m,
+            self.min_clearance_m,
+            self.min_fresnel_pct,
+            self.worst_point_m[0],
+            self.worst_point_m[1],
+            self.worst_distance_m,
+            self.optical_clear,
+            self.fresnel_60_clear
+        )
+    }
+}
+
+/// Analyzes point-to-point RF / drone Line-of-Sight and ITU-R First Fresnel Zone clearance
+/// $F_1(d_1, d_2) = \sqrt{\lambda d_1 d_2 / (d_1 + d_2)}$ with optional $k = 4/3$ Earth-curvature
+/// refraction bulge $h_{\text{bulge}} = d_1 d_2 / (2 k R_E)$.
+pub fn analyze_los_link(
+    hf: &HeightField,
+    from_xy: [f32; 2],
+    to_xy: [f32; 2],
+    cfg: LosLinkConfig,
+) -> Result<LosLinkReport, String> {
+    if !cfg.tx_height_m.is_finite() || cfg.tx_height_m < 0.0 {
+        return Err("`tx_height` must be finite and >= 0".into());
+    }
+    if !cfg.rx_height_m.is_finite() || cfg.rx_height_m < 0.0 {
+        return Err("`rx_height` must be finite and >= 0".into());
+    }
+    if !cfg.freq_ghz.is_finite() || cfg.freq_ghz <= 0.0 {
+        return Err("`freq_ghz` must be finite and > 0".into());
+    }
+    let samples = cfg.samples.clamp(3, 4096);
+    let prof = extract_profile(hf, from_xy, to_xy, samples)?;
+    let total_d = prof.horizontal_length_m as f64;
+
+    // Exact speed of light (m/s) and ITU-R k = 4/3 effective Earth radius (m)
+    const C_MPS: f64 = 299_792_458.0;
+    const TWO_K_RE: f64 = 2.0 * (4.0 / 3.0) * 6_371_000.0;
+    let lambda = C_MPS / ((cfg.freq_ghz as f64) * 1e9);
+    let max_f1 = 0.5 * (lambda * total_d).sqrt();
+
+    let tx_base = prof.points.first().map(|p| p.elevation_m).unwrap_or(0.0);
+    let rx_base = prof.points.last().map(|p| p.elevation_m).unwrap_or(0.0);
+    let tx_elev = tx_base + cfg.tx_height_m;
+    let rx_elev = rx_base + cfg.rx_height_m;
+
+    let mut min_clearance = f64::INFINITY;
+    let mut min_fresnel_pct = f64::INFINITY;
+    let mut worst_pt = [
+        0.5 * (prof.from_m[0] + prof.to_m[0]),
+        0.5 * (prof.from_m[1] + prof.to_m[1]),
+    ];
+    let mut worst_dist = (total_d * 0.5) as f32;
+
+    for p in prof.points.iter().skip(1).take(prof.points.len().saturating_sub(2)) {
+        let d1 = p.distance_m as f64;
+        let d2 = (total_d - d1).max(0.0);
+        let t = d1 / total_d;
+        let los_z = (tx_elev as f64) + ((rx_elev - tx_elev) as f64) * t;
+        let bulge = if cfg.earth_curvature {
+            (d1 * d2) / TWO_K_RE
+        } else {
+            0.0
+        };
+        let eff_terrain = (p.elevation_m as f64) + bulge;
+        let clearance = los_z - eff_terrain;
+        let f1 = (lambda * d1 * d2 / total_d).sqrt();
+        let fpct = if f1 > 1e-6 {
+            (clearance / f1) * 100.0
+        } else {
+            1e6
+        };
+
+        if clearance < min_clearance {
+            min_clearance = clearance;
+        }
+        if fpct < min_fresnel_pct {
+            min_fresnel_pct = fpct;
+            worst_pt = [p.x_m, p.y_m];
+            worst_dist = p.distance_m;
+        }
+    }
+
+    Ok(LosLinkReport {
+        from_m: prof.from_m,
+        to_m: prof.to_m,
+        distance_m: prof.horizontal_length_m,
+        tx_elev_m: tx_elev,
+        rx_elev_m: rx_elev,
+        freq_ghz: cfg.freq_ghz,
+        wavelength_m: lambda as f32,
+        earth_curvature: cfg.earth_curvature,
+        max_fresnel_radius_m: max_f1 as f32,
+        min_clearance_m: min_clearance as f32,
+        min_fresnel_pct: min_fresnel_pct as f32,
+        worst_point_m: worst_pt,
+        worst_distance_m: worst_dist,
+        optical_clear: min_clearance > 0.0,
+        fresnel_60_clear: min_fresnel_pct >= 60.0,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1267,5 +1454,89 @@ mod tests {
 
         // Degenerate identical endpoints rejected cleanly
         assert!(extract_profile(&hf, [0.5, 0.5], [0.5, 0.5], 32).is_err());
+    }
+
+    #[test]
+    fn los_link_matches_analytical_fresnel_zone_and_detects_ridge_obstruction() {
+        // 10 km x 10 km flat plain: 2.4 GHz link from (0, 5000) to (10000, 5000)
+        let scale = WorldScale {
+            world_size_m: 10_000.0,
+            max_elevation_m: 1000.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let mut flat = HeightField::new(101, 101, scale);
+        flat.bedrock.fill(100.0);
+
+        // 1. Flat 10 km link at 2.4 GHz: analytical F1 = 0.5 * sqrt(lambda * 10000) = 17.6715 m (< 0.1% vs 17.666m)
+        let clear = analyze_los_link(
+            &flat,
+            [0.0, 5000.0],
+            [10_000.0, 5000.0],
+            LosLinkConfig {
+                tx_height_m: 30.0,
+                rx_height_m: 30.0,
+                freq_ghz: 2.4,
+                earth_curvature: false,
+                samples: 257,
+            },
+        )
+        .unwrap();
+        let expected_f1 = 0.5 * ((299_792_458.0f64 / 2.4e9) * 10_000.0).sqrt();
+        let f1_rel_err = ((clear.max_fresnel_radius_m as f64) - expected_f1).abs() / expected_f1;
+        assert!(
+            f1_rel_err < 0.001 && (clear.max_fresnel_radius_m - 17.666).abs() / 17.666 < 0.001,
+            "expected F1 ~ 17.67m, got {:.4}m",
+            clear.max_fresnel_radius_m
+        );
+        assert!(clear.optical_clear && clear.fresnel_60_clear);
+        assert!((clear.min_clearance_m - 30.0).abs() < 1e-3);
+
+        // 2. Earth curvature k=4/3 bulge at 10km midpoint: d1*d2/(2*k*Re) = 25e6 / 16989333.33 = 1.4715 m
+        let curved = analyze_los_link(
+            &flat,
+            [0.0, 5000.0],
+            [10_000.0, 5000.0],
+            LosLinkConfig {
+                tx_height_m: 30.0,
+                rx_height_m: 30.0,
+                freq_ghz: 2.4,
+                earth_curvature: true,
+                samples: 257,
+            },
+        )
+        .unwrap();
+        let bulge_diff = clear.min_clearance_m - curved.min_clearance_m;
+        assert!(
+            (bulge_diff - 1.4715).abs() < 0.02,
+            "expected k=4/3 earth bulge ~1.47m, got {bulge_diff:.4}m"
+        );
+
+        // 3. Raise central ridge (+55 m above plain at x = 50 => 5000 m) blocking optical LOS
+        let mut blocked_hf = flat;
+        for y in 0..101 {
+            let i = blocked_hf.idx(50, y);
+            blocked_hf.bedrock[i] = 155.0;
+        }
+        let blocked = analyze_los_link(
+            &blocked_hf,
+            [0.0, 5000.0],
+            [10_000.0, 5000.0],
+            LosLinkConfig {
+                tx_height_m: 30.0,
+                rx_height_m: 30.0,
+                freq_ghz: 2.4,
+                earth_curvature: false,
+                samples: 257,
+            },
+        )
+        .unwrap();
+        assert!(!blocked.optical_clear && !blocked.fresnel_60_clear);
+        assert!(blocked.min_clearance_m < -20.0);
+        assert!((blocked.worst_point_m[0] - 5000.0).abs() < 120.0);
+        assert!((blocked.worst_distance_m - 5000.0).abs() < 120.0);
+        let j = blocked.to_json();
+        assert!(j.contains("\"optical_clear\": false"));
+        assert!(j.contains("\"fresnel_60_clear\": false"));
     }
 }

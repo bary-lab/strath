@@ -9,8 +9,8 @@ use crate::biome::{
     ScatterInstance, compute_biomes, scatter_pcg_points, scatter_vegetation_masked,
 };
 use crate::erosion::{
-    CoastalConfig, CoastalErosionConfig, DropletConfig, GlacialConfig, ShallowWaterConfig,
-    ThermalConfig, WindConfig, apply_coastal_erosion,
+    CoastalConfig, CoastalErosionConfig, DropletConfig, GlacialCarveConfig, GlacialConfig,
+    ShallowWaterConfig, ThermalConfig, WindConfig, apply_coastal_erosion, apply_glacial_carve,
 };
 use crate::field::{HeightField, WorldScale};
 use crate::gpu::{
@@ -642,6 +642,7 @@ pub fn execute_pipeline(
                 | "highland"
                 | "karst_dissolve"
                 | "coastal_erosion"
+                | "glacial_carve"
                 | "river_meander"
                 | "sand_dunes"
                 | "loch"
@@ -1684,6 +1685,27 @@ pub fn execute_pipeline(
                     iterations: get_u32(&st.args, "iterations", get_u32(&st.args, "iters", d.iterations)),
                 };
                 apply_coastal_erosion(&mut hf, cfg);
+            }
+            "glacial_carve" => {
+                let d = GlacialCarveConfig::default();
+                let snowline_m = st
+                    .args
+                    .get("snowline")
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .filter(|v| v.is_finite());
+                let cfg = GlacialCarveConfig {
+                    snowline_m,
+                    ice_depth: get_f32(&st.args, "ice_depth", d.ice_depth),
+                    valley_width_m: get_f32(&st.args, "valley_width", d.valley_width_m),
+                    depth_m: get_f32(&st.args, "depth", d.depth_m),
+                    moraine: get_f32(&st.args, "moraine", d.moraine),
+                    iterations: get_u32(
+                        &st.args,
+                        "iterations",
+                        get_u32(&st.args, "iters", d.iterations),
+                    ),
+                };
+                apply_glacial_carve(&mut hf, cfg);
             }
             "river_meander" => {
                 let d = RiverMeanderConfig::default();

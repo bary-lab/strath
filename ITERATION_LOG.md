@@ -555,3 +555,16 @@
   - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
   - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**141/141**（112 单元测试 + 29 集成测试）全绿，正式达成 **$2^6 = 64$ 算子 + 140+ 双模式测试双里程碑**！
   - 双档 `release-lite` 体积：`lite` = **864.9 KiB (`885,696 B`, 仅增 `+32 B`, 严格 `<= 885 KiB` & `<= 900 KB`)**、`full` = **2.31 MiB (`2,421,136 B`, 仅增 `+32 B`, `<= 2.64 MiB`)**。
+
+## `v3.5.19` — 冰川 U 形槽谷与冰碛垄雕刻 (`glacial_carve`, 65 算子) & 第一菲涅耳区视距链路分析仪 (`strath los`)
+- **物理冰川 U 形谷、冰斗与冰碛垄雕刻算子 ([`src/erosion.rs`](./src/erosion.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs))**：
+  - 新增第 65 个 DSL 算子 `glacial_carve`（`GlacialCarveConfig`、`apply_glacial_carve`）：基于雪线以上高程排序冰流路由与沿冰流纵坡正交投影，适度下切谷心并重点刻蚀 V 形谷两翼拓宽为宽平坦抛物线 U 形冰川槽谷（严格受 `depth` 上限约束），同时在冰缘与末端沉积侧碛/终碛垄；支持 `mask=<name>` 局部调制，MCP `strath_list` 精确暴露 **65 算子**。
+  - 单元测试验证尖锐 V 形谷底显著展宽为平缓 U 形槽谷、最大下切严格 `<= depth`、正冰碛沉积且全图零 `NaN`。
+- **点对点通信/无人机视距与第一菲涅耳区净空分析仪 ([`src/eval.rs`](./src/eval.rs), [`src/main.rs`](./src/main.rs), [`src/wasm_api.rs`](./src/wasm_api.rs))**：
+  - 新增 `LosLinkConfig`、`LosLinkReport`、`analyze_los_link`、CLI 子命令 `strath los`（支持 `--from`/`--to`/`--tx-height`/`--rx-height`/`--freq-ghz`/`--earth-curvature`/`--json`）与 `wasm_api::analyze_los_link_json`：精确计算 $F_1(d_1,d_2) = \sqrt{\lambda d_1 d_2/(d_1+d_2)}$、ITU-R $k=4/3$ 地球曲率折射凸起 $d_1 d_2/(2kR_E)$、`min_clearance_m`、`min_fresnel_pct`、最严重遮挡点坐标及 `optical_clear` / `fresnel_60_clear` 判定。
+  - 黄金解析单元测试验证 10 km `2.4 GHz` 平地跨中 $F_1 = 17.6715\text{ m}$（相对误差 `< 0.1%`）、地球曲率凸起 `1.47 m` 精确匹配、跨中升起山脊精准检出负净空与遮挡坐标。
+- **全栈三目标验证、安全审计与体积核验**：
+  - `#![forbid(unsafe_code)]`：`0` `unsafe`、`0` 生产 `.unwrap()/.expect()`。
+  - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
+  - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**145/145**（115 单元测试 + 30 集成测试）全绿！
+  - 双档 `release-lite` 体积：`lite` = **881.2 KiB (`902,304 B`, `<= 900 KB`)**、`full` = **2.32 MiB (`2,437,744 B`, `<= 2.64 MiB`)**。

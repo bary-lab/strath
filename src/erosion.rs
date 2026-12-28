@@ -1101,6 +1101,254 @@ pub fn apply_coastal_erosion(hf: &mut HeightField, cfg: CoastalErosionConfig) {
     }
 }
 
+/// Configuration for Physical Glacial U-Shaped Valley, Cirque & Moraine Carving (`glacial_carve`).
+#[derive(Debug, Clone, Copy)]
+pub struct GlacialCarveConfig {
+    /// Equilibrium snowline elevation in meters (`None` = auto `lo + 0.55 * relief`).
+    pub snowline_m: Option<f32>,
+    /// Ice accumulation & discharge multiplier (`>= 0.1`, default `1.0`).
+    pub ice_depth: f32,
+    /// Characteristic parabolic U-valley width in meters (default `140.0`).
+    pub valley_width_m: f32,
+    /// Strict maximum cumulative glacial incision depth in meters (default `100.0`).
+    pub depth_m: f32,
+    /// Lateral & terminal moraine deposition strength in `[0.0, 2.0]` (default `0.3`).
+    pub moraine: f32,
+    /// Number of glacial flow & parabolic widening passes (default `8`).
+    pub iterations: u32,
+}
+
+impl Default for GlacialCarveConfig {
+    fn default() -> Self {
+        Self {
+            snowline_m: None,
+            ice_depth: 1.0,
+            valley_width_m: 140.0,
+            depth_m: 100.0,
+            moraine: 0.3,
+            iterations: 8,
+        }
+    }
+}
+
+/// Carves alpine V-shaped river valleys into classic Yosemite/fjord parabolic U-shaped glacial
+/// troughs along ice-flow trunks originating above `snowline_m`, and deposits lateral/terminal
+/// moraine ridges along the glacial margins & snout while strictly capping vertical incision at `depth_m`.
+pub fn apply_glacial_carve(hf: &mut HeightField, cfg: GlacialCarveConfig) {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    if w < 4 || h < 4 || cfg.iterations == 0 || cfg.depth_m <= 0.0 {
+        return;
+    }
+
+    let (lo_h, hi_h) = hf.elevation_range();
+    let snowline = cfg
+        .snowline_m
+        .unwrap_or(lo_h + (hi_h - lo_h) * 0.55);
+    let ice_mult = cfg.ice_depth.clamp(0.1, 5.0);
+    let half_w_m = (cfg.valley_width_m * 0.5).clamp(8.0, 1500.0);
+    let max_depth = cfg.depth_m.clamp(1.0, 1200.0);
+    let moraine_k = cfg.moraine.clamp(0.0, 2.0);
+    let iters = cfg.iterations.min(64);
+    let cell_m = hf.cell_size_m().max(0.25);
+
+    let r_cells = ((half_w_m / cell_m).ceil() as isize).clamp(1, 20);
+    let moraine_r = ((half_w_m * 1.38 / cell_m).ceil() as isize).clamp(r_cells + 1, 26);
+
+    // Precompute local kernel offsets for parabolic U-trough widening & lateral moraine ring
+    let mut u_kernel: Vec<(isize, isize, f32)> = Vec::new();
+    let mut m_kernel: Vec<(isize, isize, f32)> = Vec::new();
+    for oy in -moraine_r..=moraine_r {
+        for ox in -moraine_r..=moraine_r {
+            let d_m = ((ox * ox + oy * oy) as f32).sqrt() * cell_m;
+            let u = d_m / half_w_m;
+            if u <= 1.0 {
+                u_kernel.push((ox, oy, u));
+            } else if u <= 1.38 {
+                let w_m = 1.0 - ((u - 1.19).abs() / 0.19).clamp(0.0, 1.0);
+                if w_m > 0.05 {
+                    m_kernel.push((ox, oy, w_m));
+                }
+            }
+        }
+    }
+
+    let mut total_cut = vec![0.0f32; n];
+    let mut ice = vec![0.0f32; n];
+    let mut order: Vec<usize> = (0..n).collect();
+    let mut u_target = vec![f32::INFINITY; n];
+    let mut moraine_dep = vec![0.0f32; n];
+    let step_base = (max_depth / (iters as f32 * 1.25)).max(0.5);
+
+    for _ in 0..iters {
+        let heights = hf.combined_heights();
+        // 1. Top-down elevation-sorted glacial ice accumulation & downhill valley concentration
+        order.sort_unstable_by(|&a, &b| heights[b].total_cmp(&heights[a]));
+        for (i, &z) in heights.iter().enumerate() {
+            if z.is_finite() && z > snowline {
+                ice[i] = ice_mult * (0.4 + ((z - snowline) / 220.0).min(2.5));
+            } else {
+                ice[i] = 0.0;
+            }
+        }
+        for &i in &order {
+            let ic = ice[i];
+            if ic <= 0.02 {
+                continue;
+            }
+            let x = i % w;
+            let y = i / w;
+            let z = heights[i];
+            // Gradual ablation below snowline while keeping strong valley-tongue ice flux
+            let retain = if z >= snowline {
+                0.985
+            } else {
+                (0.965 - ((snowline - z) / 2200.0).clamp(0.0, 0.14)).max(0.80)
+            };
+            let flow_ice = ic * retain;
+            let mut weights = [0.0f32; 8];
+            let mut n_idx = [0usize; 8];
+            let mut w_sum = 0.0f32;
+            for (k, &(ox, oy, dist, _)) in OFFSETS_8.iter().enumerate() {
+                let nx = x as isize + ox;
+                let ny = y as isize + oy;
+                if nx < 0 || nx >= w as isize || ny < 0 || ny >= h as isize {
+                    continue;
+                }
+                let ni = (ny as usize) * w + (nx as usize);
+                let dz = z - heights[ni];
+                if dz > 1e-4 {
+                    // Concentrated power-2 slope routing funnels ice cleanly into the valley trunk
+                    let s = (dz / (dist * cell_m)).powi(2);
+                    weights[k] = s;
+                    n_idx[k] = ni;
+                    w_sum += s;
+                }
+            }
+            if w_sum > 0.0 {
+                let inv = flow_ice / w_sum;
+                for k in 0..8 {
+                    if weights[k] > 0.0 {
+                        ice[n_idx[k]] += weights[k] * inv;
+                    }
+                }
+            }
+        }
+
+        // Compute characteristic trunk ice scale
+        let max_ice = ice.iter().copied().fold(0.0f32, f32::max);
+        if max_ice < 0.5 {
+            break;
+        }
+        let trunk_thresh = (max_ice * 0.18).max(1.2);
+
+        // 2. Carve parabolic U-shaped trough around active glacial trunk cells & deposit moraines
+        u_target.fill(f32::INFINITY);
+        moraine_dep.fill(0.0);
+
+        for y in 1..h - 1 {
+            for x in 1..w - 1 {
+                let i = y * w + x;
+                let ic = ice[i];
+                if ic < trunk_thresh {
+                    continue;
+                }
+                let z0 = heights[i];
+                if !z0.is_finite() {
+                    continue;
+                }
+                // Local steepest downhill unit direction `(fx, fy)` and longitudinal bed slope `s_long <= 0`
+                let mut best_slope = 0.0f32;
+                let mut fx = 0.0f32;
+                let mut fy = 0.0f32;
+                for &(ox, oy, dist, _) in &OFFSETS_8 {
+                    let nx = x as isize + ox;
+                    let ny = y as isize + oy;
+                    if nx < 0 || nx >= w as isize || ny < 0 || ny >= h as isize {
+                        continue;
+                    }
+                    let ni = (ny as usize) * w + (nx as usize);
+                    let slp = (z0 - heights[ni]) / (dist * cell_m);
+                    if slp > best_slope {
+                        best_slope = slp;
+                        fx = ox as f32 / dist;
+                        fy = oy as f32 / dist;
+                    }
+                }
+                let has_dir = best_slope > 1e-4;
+                let s_long = -best_slope.min(0.6);
+
+                let strength = ((ic / max_ice).sqrt() * ice_mult).clamp(0.25, 1.8);
+                // Centerline deepens modestly while lower V-flanks are aggressively abraded to
+                // the same broad parabolic U-floor (classic Yosemite/fjord V -> U widening).
+                let base_drop = (step_base * 0.35 * strength).min(max_depth * 0.12);
+                let wall_rise = (half_w_m * 0.22).max(base_drop * 1.2);
+                for &(ox, oy, u_rad) in &u_kernel {
+                    let nx = x as isize + ox;
+                    let ny = y as isize + oy;
+                    if nx < 0 || nx >= w as isize || ny < 0 || ny >= h as isize {
+                        continue;
+                    }
+                    let (z_bed, u_perp) = if has_dir {
+                        let along = ox as f32 * fx + oy as f32 * fy;
+                        if along.abs() > 1.5 {
+                            continue;
+                        }
+                        let across_m = (-ox as f32 * fy + oy as f32 * fx).abs() * cell_m;
+                        let up = (across_m / half_w_m).min(1.0);
+                        (z0 + along * cell_m * s_long, up)
+                    } else {
+                        (z0, u_rad)
+                    };
+                    let ni = (ny as usize) * w + (nx as usize);
+                    let z_u = (z_bed - base_drop) + wall_rise * u_perp.powf(3.2);
+                    if z_u < u_target[ni] {
+                        u_target[ni] = z_u;
+                    }
+                }
+
+                // Lateral & snout moraine deposition along the glacial rim
+                if moraine_k > 0.0 {
+                    let snout_boost = if z0 < snowline { 1.6 } else { 0.85 };
+                    let dep_amt = (base_drop * 0.06 * moraine_k * snout_boost).min(cell_m * 0.18);
+                    for &(ox, oy, wm) in &m_kernel {
+                        let nx = x as isize + ox;
+                        let ny = y as isize + oy;
+                        if nx < 0 || nx >= w as isize || ny < 0 || ny >= h as isize {
+                            continue;
+                        }
+                        let ni = (ny as usize) * w + (nx as usize);
+                        let val = dep_amt * wm;
+                        if val > moraine_dep[ni] {
+                            moraine_dep[ni] = val;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Apply strictly bounded U-trough incision & moraine ridge deposition
+        for i in 0..n {
+            if u_target[i].is_finite() && heights[i] > u_target[i] {
+                let rem = (max_depth - total_cut[i]).max(0.0);
+                if rem > 0.0 {
+                    let cut = (heights[i] - u_target[i])
+                        .min(step_base * 1.35)
+                        .min(rem);
+                    if cut > 0.0 {
+                        let actual = hf.erode_cell(i, cut);
+                        total_cut[i] += actual;
+                        hf.glacial[i] += actual;
+                    }
+                }
+            } else if moraine_dep[i] > 0.0 {
+                hf.deposit_cell(i, moraine_dep[i]);
+            }
+        }
+    }
+}
+
 /// Configuration for directional Aeolian (wind) erosion & leeward drift/dune deposition.
 #[derive(Debug, Clone, Copy)]
 pub struct WindConfig {
@@ -1392,5 +1640,69 @@ mod tests {
             bay_sed_after > bay_sed_before + 1.0,
             "expected graded sandy beach sediment deposition in gentle bay: before={bay_sed_before:.2} after={bay_sed_after:.2}"
         );
+    }
+
+    #[test]
+    fn glacial_carve_widens_v_valley_into_u_trough_caps_depth_and_deposits_moraine() {
+        // Sharp V-shaped river valley descending from y=0 (snowfield) to y=64 (ablation zone)
+        let scale = WorldScale {
+            world_size_m: 1280.0, // 65x65 => cell_m = 20m
+            max_elevation_m: 800.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let mut hf = HeightField::new(65, 65, scale);
+        for y in 0..65 {
+            let floor_z = 480.0 - (y as f32) * 3.5;
+            for x in 0..65 {
+                let dx_m = (x as f32 - 32.0).abs() * 20.0;
+                let i = hf.idx(x, y);
+                hf.bedrock[i] = floor_z + 0.55 * dx_m;
+            }
+        }
+        let before = hf.combined_heights();
+
+        // Count V-valley floor cells within +12m of centerline at mid-valley y=36
+        let zc_before = hf.elevation(32, 36);
+        let width_before = (0..65)
+            .filter(|&x| hf.elevation(x, 36) <= zc_before + 12.0)
+            .count();
+
+        let max_depth = 60.0f32;
+        apply_glacial_carve(
+            &mut hf,
+            GlacialCarveConfig {
+                snowline_m: Some(360.0),
+                ice_depth: 1.4,
+                valley_width_m: 180.0,
+                depth_m: max_depth,
+                moraine: 0.35,
+                iterations: 8,
+            },
+        );
+        assert_eq!(hf.count_non_finite(), 0);
+
+        let after = hf.combined_heights();
+        let max_drop = before
+            .iter()
+            .zip(after.iter())
+            .map(|(&b, &a)| (b - a).max(0.0))
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_drop > 10.0 && max_drop <= max_depth + 1e-2,
+            "glacial incision ({max_drop:.2}m) must carve noticeably and stay strictly <= {max_depth}m"
+        );
+
+        let zc_after = hf.elevation(32, 36);
+        let width_after = (0..65)
+            .filter(|&x| hf.elevation(x, 36) <= zc_after + 12.0)
+            .count();
+        assert!(
+            width_after >= width_before + 3,
+            "glacial_carve must widen V-valley ({width_before} cells) into broad U-trough ({width_after} cells)"
+        );
+
+        let total_moraine: f32 = hf.sediment.iter().copied().sum();
+        assert!(total_moraine > 5.0, "expected lateral/terminal moraine deposition, got {total_moraine}");
     }
 }

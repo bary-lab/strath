@@ -5,7 +5,9 @@
 //! with zero filesystem calls, zero `unsafe`, and zero panics on malformed user input.
 
 use crate::dsl::{execute_pipeline, inspect_pipeline, parse_dsl, preset_dsl};
-use crate::eval::{compute_terrain_diff, evaluate_terrain, extract_profile};
+use crate::eval::{
+    LosLinkConfig, analyze_los_link, compute_terrain_diff, evaluate_terrain, extract_profile,
+};
 use crate::gpu::ComputeBackend;
 use crate::io::mesh::{
     build_rtin_lod_mesh, encode_glb_textured, encode_terrain_usda, encode_web_tile_json,
@@ -326,6 +328,23 @@ pub fn extract_profile_json(
     Ok(prof.to_json())
 }
 
+/// Generates a terrain world in memory and runs ITU-R First Fresnel Zone RF/drone Line-of-Sight
+/// link analysis between `from_xy` and `to_xy`, returning RFC 8259 JSON.
+pub fn analyze_los_link_json(
+    dsl_or_preset: &str,
+    resolution: usize,
+    from_xy: [f32; 2],
+    to_xy: [f32; 2],
+    cfg: LosLinkConfig,
+) -> Result<String, String> {
+    let res = resolution.clamp(32, 4096);
+    let src = resolve_dsl_source(dsl_or_preset, res, None)?;
+    let pipe = parse_dsl(&src)?;
+    let pkg = execute_pipeline(&pipe, ComputeBackend::Auto, Some(res))?;
+    let rep = analyze_los_link(&pkg.field, from_xy, to_xy, cfg)?;
+    Ok(rep.to_json())
+}
+
 /// Generates a terrain world in memory and splits it into a seamless `grid_x × grid_y` 16-bit
 /// world tile set with 1-pixel shared borders, returning `tiles_manifest.json`.
 pub fn export_world_tiles_manifest_json(
@@ -636,5 +655,41 @@ world res=64 size=1280 max_h=800 sea=0 seed=68
                 .unwrap_or(0.0)
                 > 25.0
         );
+    }
+
+    #[test]
+    fn wasm_api_runs_glacial_carve_and_fresnel_los_link_analysis() {
+        let dsl = "\
+world res=64 size=10000 max_h=1200 sea=0 seed=69
+| ridged freq=1.3 oct=4 sharp=2.0 amp=900 mode=replace
+| glacial_carve snowline=500 ice_depth=1.2 valley_width=240 depth=80 moraine=0.3 iterations=6
+| hydro fill_lakes=false
+| biome theme=alpine
+";
+        let out = analyze_los_link_json(
+            dsl,
+            64,
+            [0.0, 0.5],
+            [1.0, 0.5],
+            LosLinkConfig {
+                tx_height_m: 30.0,
+                rx_height_m: 20.0,
+                freq_ghz: 2.4,
+                earth_curvature: true,
+                samples: 257,
+            },
+        )
+        .unwrap();
+        let parsed = parse_json(&out).unwrap();
+        let f1 = parsed
+            .get("max_fresnel_radius_m")
+            .and_then(JsonVal::as_f64)
+            .unwrap_or(0.0);
+        assert!(
+            (f1 - 17.666).abs() / 17.666 < 0.001,
+            "10 km 2.4 GHz midpoint Fresnel F1 mismatch: {f1}"
+        );
+        assert!(parsed.get("optical_clear").and_then(JsonVal::as_bool).is_some());
+        assert!(parsed.get("fresnel_60_clear").and_then(JsonVal::as_bool).is_some());
     }
 }

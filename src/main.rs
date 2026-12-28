@@ -5,8 +5,8 @@ use std::time::Instant;
 use strath::dsl::{execute_pipeline, inspect_pipeline, parse_dsl, preset_dsl, preset_names};
 use strath::erosion::{DropletConfig, ShallowWaterConfig, ThermalConfig};
 use strath::eval::{
-    compute_terrain_diff, evaluate_and_autofix, evaluate_terrain, extract_profile,
-    render_diff_heatmap_rgb,
+    LosLinkConfig, analyze_los_link, compute_terrain_diff, evaluate_and_autofix, evaluate_terrain,
+    extract_profile, render_diff_heatmap_rgb,
 };
 use strath::field::{HeightField, WorldScale};
 use strath::gpu::{
@@ -62,6 +62,9 @@ fn print_usage() {
             "  strath diff    <before.strath> <after.strath> [--res <N>] [--cpu] [--json] [--out-png <file>]\n",
             "  strath profile [<file.strath> | --dsl <file> | --preset <name>] --from x0,y0 --to x1,y1\n",
             "                 [--res <N>] [--seed <S>] [--cpu] [--samples 128] [--format json|csv|svg] [--out <file>]\n",
+            "  strath los     [<file.strath> | --dsl <file> | --preset <name>] --from x0,y0 --to x1,y1\n",
+            "                 [--res <N>] [--seed <S>] [--cpu] [--tx-height 30] [--rx-height 20]\n",
+            "                 [--freq-ghz 2.4] [--samples 257] [--earth-curvature] [--json]\n",
             "  strath inspect [<file.strath> | --dsl <file> | --preset <name>] [--res <N>] [--json]\n",
             "  strath bench   [--sizes 1024,2048,4096] [--iters 200] [--droplets 250000] [--cpu-compare]\n",
             "  strath mcp\n"
@@ -1149,6 +1152,81 @@ fn cmd_profile(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_los(args: &[String]) -> Result<(), String> {
+    const VFLAGS: &[&str] = &[
+        "--preset",
+        "--dsl",
+        "--res",
+        "--seed",
+        "--from",
+        "--to",
+        "--tx-height",
+        "--rx-height",
+        "--freq-ghz",
+        "--samples",
+    ];
+    let (positional, flag_args) = split_positional_and_flags("los", args, VFLAGS)?;
+    let parsed = ParsedArgs::parse("los", &flag_args, VFLAGS, &["--cpu", "--earth-curvature", "--json"])?;
+
+    let from_raw = parsed
+        .str_opt("--from")
+        .ok_or_else(|| "missing required `--from x0,y0` in `strath los`".to_string())?;
+    let to_raw = parsed
+        .str_opt("--to")
+        .ok_or_else(|| "missing required `--to x1,y1` in `strath los`".to_string())?;
+    let from_xy = parse_xy_pair("--from", from_raw)?;
+    let to_xy = parse_xy_pair("--to", to_raw)?;
+    let cfg = LosLinkConfig {
+        tx_height_m: parsed.parse_f32("--tx-height", 30.0)?,
+        rx_height_m: parsed.parse_f32("--rx-height", 20.0)?,
+        freq_ghz: parsed.parse_f32("--freq-ghz", 2.4)?,
+        earth_curvature: parsed.has("--earth-curvature"),
+        samples: parsed.parse_usize("--samples", 257, 3, 4096)?,
+    };
+
+    let res = parsed.parse_usize("--res", 256, 32, 4096)?;
+    let dsl_src = if let Some(pos) = positional {
+        std::fs::read_to_string(pos).map_err(|e| format!("failed to read `{pos}`: {e}"))?
+    } else if parsed.str_opt("--dsl").is_some() || parsed.str_opt("--preset").is_some() {
+        load_dsl(&parsed, res)?
+    } else {
+        return Err(
+            "usage: `strath los [<file.strath> | --dsl <file> | --preset <name>] --from x0,y0 --to x1,y1 [--tx-height 30] [--rx-height 20] [--freq-ghz 2.4] [--earth-curvature] [--json]`"
+                .into(),
+        );
+    };
+
+    let pipe = parse_dsl(&dsl_src).map_err(|e| format!("DSL parse error: {e}"))?;
+    let pref = if parsed.has("--cpu") {
+        ComputeBackend::Cpu
+    } else {
+        ComputeBackend::Auto
+    };
+    let pkg = execute_pipeline(&pipe, pref, Some(res))
+        .map_err(|e| format!("pipeline execution error: {e}"))?;
+    let rep = analyze_los_link(&pkg.field, from_xy, to_xy, cfg)?;
+
+    if parsed.has("--json") {
+        println!("{}", rep.to_json());
+    } else {
+        println!(
+            "RF LOS Link ({:.1}m @ {:.3}GHz, earth_curv={}):\n  Max F1 Radius:  {:.3} m\n  Min Clearance:  {:.2} m ({:.1}% F1) at ({:.1}m, {:.1}m) [d={:.1}m]\n  Verdict:        optical_clear={} | fresnel_60_clear={}",
+            rep.distance_m,
+            rep.freq_ghz,
+            rep.earth_curvature,
+            rep.max_fresnel_radius_m,
+            rep.min_clearance_m,
+            rep.min_fresnel_pct,
+            rep.worst_point_m[0],
+            rep.worst_point_m[1],
+            rep.worst_distance_m,
+            rep.optical_clear,
+            rep.fresnel_60_clear
+        );
+    }
+    Ok(())
+}
+
 fn cmd_inspect(args: &[String]) -> Result<(), String> {
     const VFLAGS: &[&str] = &["--preset", "--dsl", "--res", "--seed"];
     let (positional, flag_args) = split_positional_and_flags("inspect", args, VFLAGS)?;
@@ -1381,6 +1459,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "eval" => cmd_eval(rest),
         "diff" => cmd_diff(rest),
         "profile" => cmd_profile(rest),
+        "los" => cmd_los(rest),
         "inspect" => cmd_inspect(rest),
         "bench" => cmd_bench(rest),
         "mcp" => {

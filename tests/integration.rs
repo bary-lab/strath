@@ -2067,7 +2067,7 @@ fn v3518_64_ops_milestone_rusle_and_sand_dunes_cli() {
         .get("dsl_ops")
         .and_then(|v| v.as_array())
         .expect("dsl_ops must be a JSON array");
-    assert_eq!(ops.len(), 64, "strath v3.5.18 must expose exact 64 DSL operators");
+    assert!(ops.len() >= 64, "strath must expose >= 64 DSL operators");
     assert!(ops.iter().any(|o| o.as_str() == Some("mask_soil_erosion")));
     assert!(ops.iter().any(|o| o.as_str() == Some("sand_dunes")));
 
@@ -2115,6 +2115,137 @@ world res=64 size=1280 max_h=800 sea=0 seed=68
     );
     assert!(out_dir.join("masks/rusle_mask.png").exists());
     assert!(out_dir.join("masks/erg_basin.png").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v3519_65_ops_glacial_carve_and_los_fresnel_cli() {
+    let bin = env!("CARGO_BIN_EXE_strath");
+    let dir = std::env::temp_dir().join("strath_integration_v3519_glacial_los");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Verify MCP `strath_list` exposes exact 65 DSL operators including `glacial_carve`
+    let mut srv = strath::mcp::McpServer::new();
+    let list_resp = srv
+        .handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"strath_list","arguments":{}}}"#)
+        .unwrap();
+    let outer = parse_json(&list_resp).unwrap();
+    let text = outer
+        .get("result")
+        .and_then(|r| r.get("content"))
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|x| x.get("text"))
+        .and_then(|t| t.as_str())
+        .unwrap();
+    let inner = parse_json(text).unwrap();
+    let ops = inner
+        .get("dsl_ops")
+        .and_then(|v| v.as_array())
+        .expect("dsl_ops must be a JSON array");
+    assert_eq!(ops.len(), 65, "strath v3.5.19 must expose exact 65 DSL operators");
+    assert!(ops.iter().any(|o| o.as_str() == Some("glacial_carve")));
+
+    // 2. End-to-end CLI `strath los --json` on a flat 10km plain @ 2.4GHz verifying exact F1 = 17.67m
+    let flat_path = dir.join("flat_10km.strath");
+    let flat_dsl = "\
+world res=64 size=10000 max_h=1000 sea=-100 seed=69
+| fbm freq=1.0 oct=1 amp=0.0 mode=replace
+| hydro fill_lakes=false
+| biome theme=alpine
+";
+    std::fs::write(&flat_path, flat_dsl).unwrap();
+
+    let los_out = Command::new(bin)
+        .args([
+            "los",
+            flat_path.to_str().unwrap(),
+            "--from",
+            "0,5000",
+            "--to",
+            "10000,5000",
+            "--res",
+            "64",
+            "--cpu",
+            "--tx-height",
+            "30",
+            "--rx-height",
+            "30",
+            "--freq-ghz",
+            "2.4",
+            "--earth-curvature",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        los_out.status.success(),
+        "strath los failed: {}",
+        String::from_utf8_lossy(&los_out.stderr)
+    );
+    let los_val = parse_json(&String::from_utf8_lossy(&los_out.stdout))
+        .expect("strath los --json must emit valid RFC 8259 JSON");
+    let f1 = los_val
+        .get("max_fresnel_radius_m")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    assert!(
+        (f1 - 17.666).abs() / 17.666 < 0.001,
+        "10km 2.4GHz F1 mismatch: {f1}"
+    );
+    assert_eq!(los_val.get("optical_clear").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(los_val.get("fresnel_60_clear").and_then(|v| v.as_bool()), Some(true));
+
+    // 3. End-to-end CLI build running `glacial_carve`
+    let gl_path = dir.join("glacial_u.strath");
+    let gl_dsl = "\
+world res=64 size=2560 max_h=1600 sea=0 seed=69
+| ridged freq=1.4 oct=5 sharp=2.1 amp=1200 mode=replace
+| glacial_carve snowline=700 ice_depth=1.2 valley_width=160 depth=90 moraine=0.35 iterations=6
+| hydro fill_lakes=false
+| biome theme=alpine
+";
+    std::fs::write(&gl_path, gl_dsl).unwrap();
+    let out_dir = dir.join("out");
+    let build = Command::new(bin)
+        .args([
+            "build",
+            "--dsl",
+            gl_path.to_str().unwrap(),
+            "--res",
+            "64",
+            "--cpu",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "v3.5.19 glacial_carve build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    assert!(out_dir.join("height16.png").exists());
+
+    // Invalid freq_ghz <= 0 must return clean error without panic
+    let bad = Command::new(bin)
+        .args([
+            "los",
+            flat_path.to_str().unwrap(),
+            "--from",
+            "0,5000",
+            "--to",
+            "10000,5000",
+            "--freq-ghz",
+            "-1.0",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(!stderr.contains("panicked") && stderr.contains("error:"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
