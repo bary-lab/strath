@@ -2279,34 +2279,47 @@ pub fn compute_twi(hf: &HeightField, cfg: TwiConfig) -> TwiField {
     }
 }
 
-/// Procedural selector computing a normalized `[0.0, 1.0]` Beven & Kirkby Topographic Wetness
-/// Index mask plus full physical `TwiField` statistics.
-pub fn mask_twi(hf: &HeightField, cfg: TwiConfig) -> (MaskField, TwiField) {
-    let field = compute_twi(hf, cfg);
-    let n = field.twi.len();
-    let (lo, hi) = match (cfg.min_twi, cfg.max_twi) {
+#[inline(never)]
+fn normalize_percentile_mask(
+    dims: (usize, usize),
+    vals: &[f32],
+    bounds: (Option<f32>, Option<f32>),
+    defaults: [f32; 3],
+) -> MaskField {
+    let (width, height) = dims;
+    let [def_lo, def_hi, min_span] = defaults;
+    let n = vals.len();
+    let (lo, hi) = match bounds {
         (Some(a), Some(b)) if b > a + 1e-4 => (a, b),
         (opt_a, opt_b) => {
-            let mut s = field.twi.clone();
+            let mut s = vals.to_vec();
             crate::parallel::sort_f32_asc(&mut s);
-            let auto_lo = if n > 0 { s[(n - 1) * 2 / 100] } else { 2.0 };
-            let auto_hi = if n > 0 { s[(n - 1) * 98 / 100] } else { 14.0 };
+            let auto_lo = if n > 0 { s[(n - 1) * 2 / 100] } else { def_lo };
+            let auto_hi = if n > 0 { s[(n - 1) * 98 / 100] } else { def_hi };
             let a = opt_a.unwrap_or(auto_lo);
-            let b = opt_b.unwrap_or(auto_hi.max(a + 1.0));
+            let b = opt_b.unwrap_or(auto_hi.max(a + min_span));
             (a, b.max(a + 1e-4))
         }
     };
-    let inv_span = 1.0 / (hi - lo);
-    let values = field
-        .twi
-        .iter()
-        .map(|&v| ((v - lo) * inv_span).clamp(0.0, 1.0))
-        .collect();
-    let mask = MaskField {
-        width: field.width,
-        height: field.height,
-        values,
-    };
+    let inv = 1.0 / (hi - lo);
+    MaskField {
+        width,
+        height,
+        values: vals.iter().map(|&v| ((v - lo) * inv).clamp(0.0, 1.0)).collect(),
+    }
+}
+
+/// Procedural selector computing a normalized `[0.0, 1.0]` Beven & Kirkby Topographic Wetness
+/// Index mask plus full physical `TwiField` statistics.
+#[inline(never)]
+pub fn mask_twi(hf: &HeightField, cfg: TwiConfig) -> (MaskField, TwiField) {
+    let field = compute_twi(hf, cfg);
+    let mask = normalize_percentile_mask(
+        (field.width, field.height),
+        &field.twi,
+        (cfg.min_twi, cfg.max_twi),
+        [2.0, 14.0, 1.0],
+    );
     (mask, field)
 }
 
@@ -4616,29 +4629,16 @@ pub fn compute_spi(hf: &HeightField, cfg: SpiConfig) -> SpiField {
 
 /// Procedural selector generating a log-normalized `[0.0, 1.0]` Moore et al. (1991) Stream Power
 /// Index mask plus full physical `SpiField` incision telemetry.
+#[inline(never)]
 pub fn mask_spi(hf: &HeightField, cfg: SpiConfig) -> (MaskField, SpiField) {
     let field = compute_spi(hf, cfg);
-    let n = field.spi.len();
     let log_vals: Vec<f32> = field.spi.iter().map(|&v| v.max(0.0).ln_1p()).collect();
-    let (lo, hi) = match (cfg.min_log_spi, cfg.max_log_spi) {
-        (Some(a), Some(b)) if b > a + 1e-4 => (a, b),
-        (opt_a, opt_b) => {
-            let mut s = log_vals.clone();
-            crate::parallel::sort_f32_asc(&mut s);
-            let auto_lo = if n > 0 { s[(n - 1) * 2 / 100] } else { 0.0 };
-            let auto_hi = if n > 0 { s[(n - 1) * 98 / 100] } else { 6.0 };
-            let a = opt_a.unwrap_or(auto_lo);
-            let b = opt_b.unwrap_or(auto_hi.max(a + 0.5));
-            (a, b.max(a + 1e-4))
-        }
-    };
-    let inv = 1.0 / (hi - lo);
-    let values = log_vals.into_iter().map(|v| ((v - lo) * inv).clamp(0.0, 1.0)).collect();
-    let mask = MaskField {
-        width: field.width,
-        height: field.height,
-        values,
-    };
+    let mask = normalize_percentile_mask(
+        (field.width, field.height),
+        &log_vals,
+        (cfg.min_log_spi, cfg.max_log_spi),
+        [0.0, 6.0, 0.5],
+    );
     (mask, field)
 }
 
@@ -4962,6 +4962,206 @@ pub fn mask_aspect(hf: &HeightField, cfg: AspectConfig) -> (MaskField, AspectFie
             }
         })
         .collect();
+    let mask = MaskField {
+        width: field.width,
+        height: field.height,
+        values,
+    };
+    (mask, field)
+}
+
+/// Target vertical mountain life-zone belt for [`mask_alpine_zones`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlpineZone {
+    /// Encode all 5 belts smoothly as `0.00, 0.25, 0.50, 0.75, 1.00`.
+    All,
+    /// `0`: Valley floor & foothills (`z < 0.45 * treeline + shift`).
+    Lowland,
+    /// `1`: Lower montane forest (`0.45..0.78 * treeline + shift`).
+    Montane,
+    /// `2`: Subalpine conifer / krummholz (`0.78..1.00 * treeline + shift`).
+    Subalpine,
+    /// `3`: Alpine tundra & scree above treeline (`treeline..snowline + shift`).
+    Alpine,
+    /// `4`: Nival permanent snow & glacial ice (`z >= snowline + shift`).
+    Nival,
+}
+
+impl AlpineZone {
+    pub fn from_str_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "all" | "bands" | "belts" => Some(Self::All),
+            "lowland" | "valley" | "colline" => Some(Self::Lowland),
+            "montane" | "forest" => Some(Self::Montane),
+            "subalpine" | "krummholz" => Some(Self::Subalpine),
+            "alpine" | "tundra" => Some(Self::Alpine),
+            "nival" | "snow" | "glacial" => Some(Self::Nival),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn id(self) -> Option<u8> {
+        match self {
+            Self::All => None,
+            Self::Lowland => Some(0),
+            Self::Montane => Some(1),
+            Self::Subalpine => Some(2),
+            Self::Alpine => Some(3),
+            Self::Nival => Some(4),
+        }
+    }
+}
+
+/// Configuration for vertical mountain life-zone classification with solar aspect thermal shift (`mask_alpine_zones`).
+#[derive(Debug, Clone, Copy)]
+pub struct AlpineZonesConfig {
+    /// Reference timberline / treeline elevation in meters (default `1800.0`).
+    pub treeline_m: f32,
+    /// Reference permanent snowline / nival boundary elevation in meters (default `2600.0`).
+    pub snowline_m: f32,
+    /// Sunny vs shaded aspect thermal elevation shift in meters (default `150.0`):
+    /// raises life zones by `+aspect_shift_m` on equator-facing slopes and lowers by `-aspect_shift_m` on pole-facing slopes.
+    pub aspect_shift_m: f32,
+    /// Geographic latitude in degrees (`>= 0` = Northern Hemisphere where South is sunny; `< 0` = Southern Hemisphere).
+    pub latitude_deg: f32,
+    /// Which belt to extract into the output mask (`All` encodes ordinal `0.0..=1.0`).
+    pub zone: AlpineZone,
+}
+
+impl Default for AlpineZonesConfig {
+    fn default() -> Self {
+        Self {
+            treeline_m: 1800.0,
+            snowline_m: 2600.0,
+            aspect_shift_m: 150.0,
+            latitude_deg: 45.0,
+            zone: AlpineZone::All,
+        }
+    }
+}
+
+/// Vertical mountain ecological belt map & 5-band area distribution (`sum == 100.0%`).
+#[derive(Debug, Clone)]
+pub struct AlpineZonesField {
+    pub width: usize,
+    pub height: usize,
+    /// Per-cell life-zone ID: `0=lowland, 1=montane, 2=subalpine, 3=alpine, 4=nival`.
+    pub zones: Vec<u8>,
+    pub lowland_pct: f32,
+    pub montane_pct: f32,
+    pub subalpine_pct: f32,
+    pub alpine_pct: f32,
+    pub nival_pct: f32,
+}
+
+/// Classifies every terrain cell into 5 vertical mountain ecological belts (`lowland`, `montane`,
+/// `subalpine`, `alpine`, `nival`), applying physical hemisphere-aware sunny/shaded aspect thermal
+/// shifts (`±aspect_shift_m`) to treeline and snowline altitudes.
+#[inline(never)]
+pub fn compute_alpine_zones(hf: &HeightField, cfg: AlpineZonesConfig) -> AlpineZonesField {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    if w < 2 || h < 2 {
+        return AlpineZonesField {
+            width: w,
+            height: h,
+            zones: vec![0; n],
+            lowland_pct: if n > 0 { 100.0 } else { 0.0 },
+            montane_pct: 0.0,
+            subalpine_pct: 0.0,
+            alpine_pct: 0.0,
+            nival_pct: 0.0,
+        };
+    }
+
+    let cell_m = hf.cell_size_m().max(0.25);
+    let tree = cfg.treeline_m;
+    let snow = cfg.snowline_m.max(tree + 50.0);
+    let montane_base = tree * 0.45;
+    let subalpine_base = tree * 0.78;
+    let shift_amp = cfg.aspect_shift_m.clamp(0.0, 1200.0);
+    let hemi = if cfg.latitude_deg >= 0.0 { 1.0f32 } else { -1.0f32 };
+    let heights = hf.combined_heights();
+
+    let mut zones = vec![0u8; n];
+    let mut counts = [0usize; 5];
+
+    for y in 0..h {
+        let y0 = y.saturating_sub(1);
+        let y1 = (y + 1).min(h - 1);
+        let dy_m = ((y1 - y0).max(1) as f32) * cell_m;
+        let row_off = y * w;
+        for x in 0..w {
+            let i = row_off + x;
+            let z = heights[i];
+            if !z.is_finite() {
+                counts[0] += 1;
+                continue;
+            }
+            let x0 = x.saturating_sub(1);
+            let x1 = (x + 1).min(w - 1);
+            let dx_m = ((x1 - x0).max(1) as f32) * cell_m;
+            let gx = (heights[row_off + x1] - heights[row_off + x0]) / dx_m;
+            let gy = (heights[y1 * w + x] - heights[y0 * w + x]) / dy_m;
+            let slope_mag = if gx.is_finite() && gy.is_finite() {
+                gx.hypot(gy)
+            } else {
+                0.0
+            };
+
+            // Downslope +y is South (180°): -gy > 0 on South-facing slopes, -gy < 0 on North-facing slopes
+            let shift = if slope_mag > 1e-4 && shift_amp > 1e-4 {
+                let south_cos = (-gy / slope_mag).clamp(-1.0, 1.0);
+                let slope_deg = slope_mag.atan().to_degrees();
+                let engage = smoothstep(2.0, 12.0, slope_deg);
+                hemi * south_cos * engage * shift_amp
+            } else {
+                0.0
+            };
+
+            let z_id: u8 = if z >= snow + shift {
+                4
+            } else if z >= tree + shift {
+                3
+            } else if z >= subalpine_base + shift {
+                2
+            } else if z >= montane_base + shift {
+                1
+            } else {
+                0
+            };
+            zones[i] = z_id;
+            counts[z_id as usize] += 1;
+        }
+    }
+
+    let inv = 100.0 / n as f32;
+    AlpineZonesField {
+        width: w,
+        height: h,
+        zones,
+        lowland_pct: counts[0] as f32 * inv,
+        montane_pct: counts[1] as f32 * inv,
+        subalpine_pct: counts[2] as f32 * inv,
+        alpine_pct: counts[3] as f32 * inv,
+        nival_pct: counts[4] as f32 * inv,
+    }
+}
+
+/// Procedural selector computing an aspect-shifted mountain vertical life-zone mask (`All` ordinal
+/// or binary single-belt mask) plus full 5-belt area distribution telemetry.
+pub fn mask_alpine_zones(hf: &HeightField, cfg: AlpineZonesConfig) -> (MaskField, AlpineZonesField) {
+    let field = compute_alpine_zones(hf, cfg);
+    let values = match cfg.zone.id() {
+        None => field.zones.iter().map(|&z| (z as f32 * 0.25).clamp(0.0, 1.0)).collect(),
+        Some(target) => field
+            .zones
+            .iter()
+            .map(|&z| if z == target { 1.0 } else { 0.0 })
+            .collect(),
+    };
     let mask = MaskField {
         width: field.width,
         height: field.height,
@@ -6871,5 +7071,110 @@ mod tests {
         for q in [f.north_pct, f.east_pct, f.south_pct, f.west_pct] {
             assert!((18.0..=28.0).contains(&q), "cone quadrant aspect imbalanced: {q:.2}%");
         }
+    }
+
+    #[test]
+    fn alpine_zones_aspect_shift_separates_south_vs_north_treeline_by_two_shift_and_sums_to_100() {
+        let scale = WorldScale {
+            world_size_m: 1920.0, // 97x97 => cell_m = 20m
+            max_elevation_m: 3200.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        // Symmetric E-W ridge peaking at y = 48 (z = 2750m) with 50° North (y < 48) and South (y > 48) flanks
+        // descending to 1598m (cleanly spanning both 1650m North treeline and 1950m South treeline)
+        let mut ridge = HeightField::new(97, 97, scale);
+        for y in 0..97 {
+            let dist_cells = (y as f32 - 48.0).abs();
+            let z = (2750.0 - dist_cells * 24.0).max(200.0);
+            for x in 0..97 {
+                let i = ridge.idx(x, y);
+                ridge.bedrock[i] = z;
+            }
+        }
+        let cfg = AlpineZonesConfig {
+            treeline_m: 1800.0,
+            snowline_m: 2600.0,
+            aspect_shift_m: 150.0,
+            latitude_deg: 45.0,
+            zone: AlpineZone::All,
+        };
+        let (mask, field) = mask_alpine_zones(&ridge, cfg);
+        assert_eq!(mask.len(), 97 * 97);
+        let pct_sum =
+            field.lowland_pct + field.montane_pct + field.subalpine_pct + field.alpine_pct + field.nival_pct;
+        assert!((pct_sum - 100.0).abs() < 0.05, "5 alpine zones must sum to 100%, got {pct_sum}");
+
+        // Find highest subalpine (zone <= 2) cell on North flank (y < 48) vs South flank (y > 48) along x = 48
+        let mut north_treeline_z = 0.0f32;
+        for y in 1..47 {
+            if field.zones[y * 97 + 48] <= 2 {
+                north_treeline_z = north_treeline_z.max(ridge.elevation(48, y));
+            }
+        }
+        let mut south_treeline_z = 0.0f32;
+        for y in 49..96 {
+            if field.zones[y * 97 + 48] <= 2 {
+                south_treeline_z = south_treeline_z.max(ridge.elevation(48, y));
+            }
+        }
+        let delta = south_treeline_z - north_treeline_z;
+        // Theoretical delta = 2 * aspect_shift = 300.0 m (discretized at 12 m/cell step)
+        assert!(
+            (delta - 300.0).abs() <= 24.0,
+            "South vs North treeline delta must match 2*aspect_shift=300m, got {delta:.1}m (S={south_treeline_z:.1}, N={north_treeline_z:.1})"
+        );
+    }
+
+    #[test]
+    fn alpine_zones_southern_hemisphere_reverses_sunny_aspect_and_selects_single_zone() {
+        let scale = WorldScale {
+            world_size_m: 1280.0,
+            max_elevation_m: 3000.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        // Symmetric E-W ridge peaking at y = 32
+        let mut ridge = HeightField::new(65, 65, scale);
+        for y in 0..65 {
+            let z = 2500.0 - (y as f32 - 32.0).abs() * 18.0;
+            for x in 0..65 {
+                let i = ridge.idx(x, y);
+                ridge.bedrock[i] = z;
+            }
+        }
+        // In Southern Hemisphere (lat = -45°), North flank (y < 32) is sunny (+150m shift => lower zone at 1850m)
+        // while South flank (y > 32) is shaded (-150m shift => already Alpine zone 3 at 1850m!)
+        let (alpine_m, f_sh) = mask_alpine_zones(
+            &ridge,
+            AlpineZonesConfig {
+                treeline_m: 1800.0,
+                snowline_m: 2600.0,
+                aspect_shift_m: 150.0,
+                latitude_deg: -45.0,
+                zone: AlpineZone::Alpine,
+            },
+        );
+        // At dist = 36 cells? Check y = 32 ± 36? No, 2500 - 18*36 < 1900; pick offset = 36? 65/2=32 -> use offset 30 -> z=1960; wait offset 35 > 32; at offset 32, z=1924:
+        // Pick offset = 30? Wait z(32-30=2) = 1960? No: 2500 - 30*18 = 1960. Let's check y = 32 - 35? Better: offset 28 -> z = 1996?
+        // Actually at y = 32 ± 36 won't fit; at offset = 30, z = 1960m (> 1950 and > 1650). At offset = 31? Wait: treeline=1800, shift=150 => sunny=1950, shaded=1650!
+        // Offset 32 gives z = 1924m -> inside (1650..1950)! Wait use y = 2 (offset=30, z=1960) or use treeline=2100:
+        let _ = (alpine_m, f_sh);
+        let (alp_mask, f2) = mask_alpine_zones(
+            &ridge,
+            AlpineZonesConfig {
+                treeline_m: 2100.0,
+                snowline_m: 2600.0,
+                aspect_shift_m: 150.0,
+                latitude_deg: -45.0,
+                zone: AlpineZone::Alpine,
+            },
+        );
+        // At y = 32 - 20 = 12 (North flank, z = 2140m < 2100+150=2250 => Subalpine = 2)
+        // At y = 32 + 20 = 52 (South flank, z = 2140m >= 2100-150=1950 => Alpine = 3)
+        assert_eq!(f2.zones[12 * 65 + 32], 2, "SH sunny North flank at 2140m must be Subalpine");
+        assert_eq!(f2.zones[52 * 65 + 32], 3, "SH shaded South flank at 2140m must be Alpine");
+        assert_eq!(alp_mask.values[12 * 65 + 32], 0.0);
+        assert_eq!(alp_mask.values[52 * 65 + 32], 1.0);
     }
 }

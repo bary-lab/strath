@@ -704,3 +704,18 @@
   - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
   - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**201/201**（160 单元测试 + 41 集成测试）全绿，正式跨越 **200+ 双模式自动化测试里程碑**！
   - 双档 `release-lite` 体积：`lite` = **848.7 KiB (`869,104 B`, 仅增 `+16 B`, `<= 875 KiB`)**、`full` = **2.29 MiB (`2,404,384 B`, 仅增 `+16 B`, `<= 2.64 MiB`)**。
+
+## `v3.5.30` — 迈向 90 算子（87 算子 · 208/208 全绿）：山地垂直带 (`mask_alpine_zones`)、山前冲积扇 (`alluvial_fan`) & 冰川峡湾 (`fjord_carve`)
+- **山地垂直生态带谱分类遮罩 ([`src/mask.rs`](./src/mask.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs), [`src/wasm_api.rs`](./src/wasm_api.rs))**：
+  - 新增第 85 个 DSL 算子 `mask_alpine_zones`（`AlpineZone`、`AlpineZonesConfig`、`AlpineZonesField`、`compute_alpine_zones`、`mask_alpine_zones`）：划分 `lowland`/`montane`/`subalpine`/`alpine`/`nival` 5 级垂直带，引入南北半球感知的阳坡/阴坡热量偏移 `±aspect_shift`，输出全带序号或单带二值遮罩并将 5 带面积占比透传至 `wasm_api::generate_and_eval_json`。
+  - 解析验证：对称东西向山脊北半球南坡林线严格高于北坡（差值精确匹配 `2 * aspect_shift`），南半球阳坡方向精确反转，5 带占比总和严格等于 `100.0%`。
+- **山前冲积扇与辫状浅槽算子 ([`src/hydrology.rs`](./src/hydrology.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs))**：
+  - 新增第 86 个 DSL 算子 `alluvial_fan`（`AlluvialFanConfig`、`apply_alluvial_fan`）：从山口顶点呈指数凹面扇形沉积松散冲积层（写入 `hf.sediment` 并适度软化 `hf.hardness`），同步刻蚀放射状辫状浅汊槽，支持 `mask=<name>` 局部调制。
+- **冰川深切峡湾算子 ([`src/tectonics.rs`](./src/tectonics.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs))**：
+  - 新增第 87 个 DSL 算子 `fjord_carve`（`FjordCarveConfig`、`apply_fjord_carve`）：在海岸高原深切低于海平面的宽底 U 形峡湾深槽、近直立冰蚀绝壁与内陆冰斗源壁，支持 S 形冰川曲流与 `mask=<name>` 局部调制；MCP `strath_list` 精确暴露 **87 个 DSL 算子**。
+- **配套无损体积治理 & 全量门禁核验**：
+  - 消除 `src/io/mesh.rs`、`src/volumetric.rs`、`src/io/geojson.rs` 的 `HashMap<(u32,u32),u32>` 与 `HashMap<(i64,i64),Vec<usize>>` 泛型膨胀，合并 `encode_terrain_usda` 65 处静态 `writeln!` 与 `mask_twi`/`mask_spi` 分位数归一化逻辑，成功将新增 3 算子后的 `lite` 压回 48 页 `__TEXT` 边界内。
+  - `#![forbid(unsafe_code)]`：`0` `unsafe`、`0` 生产 `.unwrap()/.expect()`。
+  - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
+  - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**208/208**（166 单元测试 + 42 集成测试）全绿！
+  - 双档 `release-lite` 体积：`lite` = **864.9 KiB (`885,616 B`, `<= 880 KiB`)**、`full` = **2.29 MiB (`2,404,400 B`, 仅增 `+16 B`, `<= 2.64 MiB`)**。

@@ -193,6 +193,13 @@ pub fn generate_and_eval_json(
         ),
         None => "null".to_string(),
     };
+    let alpine_json = match &pkg.alpine_zones {
+        Some(z) => format!(
+            "{{\"lowland_pct\":{:.2},\"montane_pct\":{:.2},\"subalpine_pct\":{:.2},\"alpine_pct\":{:.2},\"nival_pct\":{:.2}}}",
+            z.lowland_pct, z.montane_pct, z.subalpine_pct, z.alpine_pct, z.nival_pct
+        ),
+        None => "null".to_string(),
+    };
     let lava_json: Vec<String> = pkg
         .lava_flows
         .iter()
@@ -284,6 +291,7 @@ pub fn generate_and_eval_json(
             "  \"spi\": {},\n",
             "  \"vrm\": {},\n",
             "  \"aspect\": {},\n",
+            "  \"alpine_zones\": {},\n",
             "  \"lava_flows\": [{}],\n",
             "  \"eval\": {}\n",
             "}}"
@@ -321,6 +329,7 @@ pub fn generate_and_eval_json(
         spi_json,
         vrm_json,
         aspect_json,
+        alpine_json,
         lava_json.join(","),
         eval.to_json()
     ))
@@ -1061,5 +1070,35 @@ world res=64 size=1600 max_h=900 sea=0 seed=84
             + asp.get("west_pct").and_then(JsonVal::as_f64).unwrap_or(0.0)
             + asp.get("flat_pct").and_then(JsonVal::as_f64).unwrap_or(0.0);
         assert!((sum - 100.0).abs() < 0.2, "aspect pct sum must be ~100%, got {sum}");
+    }
+
+    #[test]
+    fn wasm_api_supports_alpine_zones_alluvial_fan_and_fjord_carve() {
+        let dsl = "\
+world res=64 size=2048 max_h=2800 sea=0 seed=87
+| ridged freq=1.3 oct=4 amp=2600 mode=replace
+| normalize min=200 max=2800
+| fjord_carve x0=0.5 y0=0.0 x1=0.5 y1=0.65 width=240 depth=320 wall_steepness=2.8 meanders=0.12 seed=87
+| alluvial_fan x=0.25 y=0.25 angle=75 radius=650 spread=85 height=60 channels=7 seed=87
+| mask_alpine_zones treeline=1600 snowline=2300 aspect_shift=150 latitude=45 zone=all out=zone_mask
+| hydro fill_lakes=false carve=0
+| biome theme=alpine
+";
+        let out = generate_and_eval_json(dsl, 64, None).unwrap();
+        let parsed = parse_json(&out).unwrap();
+        let az = parsed
+            .get("alpine_zones")
+            .expect("alpine_zones telemetry must exist");
+        let sum = az.get("lowland_pct").and_then(JsonVal::as_f64).unwrap_or(0.0)
+            + az.get("montane_pct").and_then(JsonVal::as_f64).unwrap_or(0.0)
+            + az.get("subalpine_pct").and_then(JsonVal::as_f64).unwrap_or(0.0)
+            + az.get("alpine_pct").and_then(JsonVal::as_f64).unwrap_or(0.0)
+            + az.get("nival_pct").and_then(JsonVal::as_f64).unwrap_or(0.0);
+        assert!((sum - 100.0).abs() < 0.2, "alpine_zones pct sum must be ~100%, got {sum}");
+        let elev = parsed
+            .get("elevation_m")
+            .and_then(JsonVal::as_array)
+            .expect("elevation_m array");
+        assert!(elev[0].as_f64().unwrap_or(0.0) < -20.0, "fjord must carve below sea level");
     }
 }

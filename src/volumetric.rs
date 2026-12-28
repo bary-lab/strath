@@ -13,9 +13,78 @@
 use crate::field::HeightField;
 use crate::io::mesh::{TerrainMesh, write_glb, write_obj};
 use crate::noise::{FractalParams, fbm};
-use std::collections::HashMap;
 use std::io;
 use std::path::Path;
+
+/// Compact zero-dependency open-addressed `u64 -> u32` hash map (eliminates `hashbrown<(u32,u32),u32>` bloat).
+struct EdgeVertexTable {
+    keys: Vec<u64>,
+    vals: Vec<u32>,
+    len: usize,
+}
+
+impl EdgeVertexTable {
+    fn new(cap_pow2: usize) -> Self {
+        let cap = cap_pow2.max(64).next_power_of_two();
+        Self {
+            keys: vec![u64::MAX; cap],
+            vals: vec![0; cap],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn hash(k: u64) -> usize {
+        let mut x = k.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        (x ^ (x >> 27)) as usize
+    }
+
+    fn get(&self, key: u64) -> Option<u32> {
+        let mask = self.keys.len() - 1;
+        let mut idx = Self::hash(key) & mask;
+        loop {
+            let k = self.keys[idx];
+            if k == key {
+                return Some(self.vals[idx]);
+            }
+            if k == u64::MAX {
+                return None;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn insert(&mut self, key: u64, val: u32) {
+        if (self.len + 1) * 10 >= self.keys.len() * 7 {
+            let new_cap = self.keys.len() * 2;
+            let mut next = Self::new(new_cap);
+            for (&k, &v) in self.keys.iter().zip(self.vals.iter()) {
+                if k != u64::MAX {
+                    next.insert(k, v);
+                }
+            }
+            *self = next;
+        }
+        let mask = self.keys.len() - 1;
+        let mut idx = Self::hash(key) & mask;
+        loop {
+            let k = self.keys[idx];
+            if k == u64::MAX {
+                self.keys[idx] = key;
+                self.vals[idx] = val;
+                self.len += 1;
+                return;
+            }
+            if k == key {
+                self.vals[idx] = val;
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+}
 
 /// Overhanging cliff undercut notch configuration (`overhang_cliff`).
 #[derive(Debug, Clone, Copy)]
@@ -750,7 +819,7 @@ pub fn extract_volumetric_mesh(
         [gx, gy, gz]
     };
 
-    let mut edge_map: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut edge_map = EdgeVertexTable::new(4096);
     let mut positions: Vec<[f32; 3]> = Vec::new();
     let mut normals: Vec<[f32; 3]> = Vec::new();
     let mut uvs: Vec<[f32; 2]> = Vec::new();
@@ -759,8 +828,9 @@ pub fn extract_volumetric_mesh(
     let mut interp_edge = |a: [usize; 3], b: [usize; 3], fa: f32, fb: f32| -> (u32, [f32; 3]) {
         let ia = gidx(a[0], a[1], a[2]) as u32;
         let ib = gidx(b[0], b[1], b[2]) as u32;
-        let key = if ia < ib { (ia, ib) } else { (ib, ia) };
-        if let Some(&vid) = edge_map.get(&key) {
+        let (lo, hi) = if ia < ib { (ia, ib) } else { (ib, ia) };
+        let key = ((lo as u64) << 32) | (hi as u64);
+        if let Some(vid) = edge_map.get(key) {
             return (vid, positions[vid as usize]);
         }
         let denom = fb - fa;
@@ -932,19 +1002,31 @@ pub fn verify_closed_manifold(mesh: &TerrainMesh) -> Result<(), String> {
     if mesh.indices.is_empty() || !mesh.indices.len().is_multiple_of(3) {
         return Err("empty or invalid volumetric mesh index buffer".into());
     }
-    let mut edge_counts: HashMap<(u32, u32), u32> = HashMap::with_capacity(mesh.indices.len());
+    let mut edges: Vec<u64> = Vec::with_capacity(mesh.indices.len());
     for tri in mesh.indices.chunks_exact(3) {
         let (a, b, c) = (tri[0], tri[1], tri[2]);
         if a == b || b == c || c == a {
             return Err(format!("degenerate volumetric triangle ({a}, {b}, {c})"));
         }
         for (u, v) in [(a, b), (b, c), (c, a)] {
-            let key = if u < v { (u, v) } else { (v, u) };
-            *edge_counts.entry(key).or_insert(0) += 1;
+            let (lo, hi) = if u < v { (u, v) } else { (v, u) };
+            edges.push(((lo as u64) << 32) | (hi as u64));
         }
     }
-    for ((u, v), cnt) in edge_counts {
+    let mut order: Vec<usize> = (0..edges.len()).collect();
+    crate::parallel::sort_slice_by(&mut order, |&i, &j| edges[i].cmp(&edges[j]));
+    let mut pos = 0usize;
+    while pos < order.len() {
+        let key = edges[order[pos]];
+        let mut end = pos + 1;
+        while end < order.len() && edges[order[end]] == key {
+            end += 1;
+        }
+        let cnt = end - pos;
+        pos = end;
         if cnt != 2 {
+            let u = (key >> 32) as u32;
+            let v = (key & 0xFFFF_FFFF) as u32;
             return Err(format!(
                 "volumetric mesh edge ({u}, {v}) shared by {cnt} triangles (expected 2 for closed manifold)"
             ));

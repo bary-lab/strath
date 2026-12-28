@@ -3009,7 +3009,7 @@ fn v3529_84_ops_200_tests_milestone_aspect_and_contour_terraces_cli() {
         .get("dsl_ops")
         .and_then(|v| v.as_array())
         .expect("dsl_ops must be a JSON array");
-    assert_eq!(ops.len(), 84, "strath v3.5.29 must expose exact 84 DSL operators");
+    assert!(ops.len() >= 84, "strath must expose >= 84 DSL operators");
     assert!(ops.iter().any(|o| o.as_str() == Some("mask_aspect")));
     assert!(ops.iter().any(|o| o.as_str() == Some("contour_terraces")));
 
@@ -3092,4 +3092,81 @@ fn full_preset_catalog_and_cli_boundary_regression_suite() {
             bad_args
         );
     }
+}
+
+#[test]
+fn v3530_87_ops_alpine_zones_alluvial_fan_and_fjord_carve_cli() {
+    let bin = env!("CARGO_BIN_EXE_strath");
+    let dir = std::env::temp_dir().join("strath_integration_v3530_87ops");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Verify MCP `strath_list` advertises exact 87 DSL operators
+    let mut srv = strath::mcp::McpServer::new();
+    let list_resp = srv
+        .handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"strath_list","arguments":{}}}"#)
+        .unwrap();
+    let outer = parse_json(&list_resp).unwrap();
+    let text = outer
+        .get("result")
+        .and_then(|r| r.get("content"))
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|x| x.get("text"))
+        .and_then(|t| t.as_str())
+        .unwrap();
+    let inner = parse_json(text).unwrap();
+    let ops = inner
+        .get("dsl_ops")
+        .and_then(|v| v.as_array())
+        .expect("dsl_ops must be a JSON array");
+    assert_eq!(ops.len(), 87, "strath v3.5.30 must expose exact 87 DSL operators");
+    assert!(ops.iter().any(|o| o.as_str() == Some("mask_alpine_zones")));
+    assert!(ops.iter().any(|o| o.as_str() == Some("alluvial_fan")));
+    assert!(ops.iter().any(|o| o.as_str() == Some("fjord_carve")));
+
+    // 2. End-to-end CLI inspect + build with fjord_carve + alluvial_fan + mask_alpine_zones
+    let dsl_path = dir.join("norway_fjord_zones.strath");
+    let dsl = "\
+world res=64 size=2048 max_h=2800 sea=0 seed=87
+| ridged freq=1.3 oct=4 amp=2600 mode=replace
+| normalize min=200 max=2800
+| fjord_carve x0=0.5 y0=0.0 x1=0.5 y1=0.72 width=220 depth=280 wall_steepness=2.6 meanders=0.14 seed=87
+| alluvial_fan x=0.25 y=0.25 angle=80 radius=650 spread=85 height=65 channels=7 seed=87
+| mask_alpine_zones treeline=1700 snowline=2400 aspect_shift=150 latitude=45 zone=all out=alpine_belts
+| hydro fill_lakes=false carve=0
+| biome theme=alpine
+";
+    std::fs::write(&dsl_path, dsl).unwrap();
+
+    let insp = Command::new(bin)
+        .args(["inspect", dsl_path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(insp.status.success());
+    assert!(String::from_utf8_lossy(&insp.stdout).contains("\"alpine_belts\""));
+
+    let out_dir = dir.join("out");
+    let build = Command::new(bin)
+        .args([
+            "build",
+            "--dsl",
+            dsl_path.to_str().unwrap(),
+            "--res",
+            "64",
+            "--cpu",
+            "--export-masks",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "v3.5.30 build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    assert!(out_dir.join("masks/alpine_belts.png").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

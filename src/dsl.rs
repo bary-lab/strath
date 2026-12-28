@@ -17,8 +17,9 @@ use crate::gpu::{
     ComputeBackend, GpuErosionOp, active_device_info, erode_fused_sequence,
 };
 use crate::hydrology::{
-    HydrologyConfig, HydrologyResult, RiverDeltaConfig, RiverMeanderConfig,
-    apply_plunge_pools_standalone, apply_river_delta, apply_river_meander, solve_hydrology,
+    AlluvialFanConfig, HydrologyConfig, HydrologyResult, RiverDeltaConfig, RiverMeanderConfig,
+    apply_alluvial_fan, apply_plunge_pools_standalone, apply_river_delta, apply_river_meander,
+    solve_hydrology,
 };
 use crate::io::dem::{
     DemFormat, DemImportConfig, import_dem_file, import_esri_asc_file, import_geotiff_file,
@@ -34,33 +35,33 @@ use crate::level::{
     route_road,
 };
 use crate::mask::{
-    AspectConfig, AspectField, AvalancheConfig, AvalancheField, CurvatureKind, CurvatureMode,
-    CurvatureZtConfig, CurvatureZtField, FloodConfig, FloodField, FloodMode, GeomorphonConfig,
-    HillshadeConfig, HillshadeField, HillshadeMode, InsolationConfig, InsolationField,
-    LandslideConfig, MaskCombineOp, MaskRegister, MultiViewshedConfig, MultiViewshedField,
-    MultiViewshedMode, OpennessConfig, OpennessField, OpennessMode, RusleConfig, RusleField,
-    SnowDriftConfig, SolarSeason, SpiConfig, SpiField, StreamDistanceConfig, StreamDistanceField,
-    SuitabilityConfig, SuitabilityField, SvfConfig, SvfField, TpiConfig, TpiField, TpiMode,
-    TwiConfig, TwiField, ViewshedConfig, VrmConfig, VrmField, WildfireConfig, WildfireField,
-    WindExposureConfig, WindExposureField, apply_hardness_mask, mask_aspect, mask_avalanche,
-    mask_blur, mask_cavity, mask_combine, mask_curvature, mask_curvature_zt,
-    mask_distance_to_stream, mask_flood, mask_flow, mask_height, mask_hillshade,
-    mask_insolation_with_config, mask_landform, mask_landslide, mask_openness, mask_slope,
-    mask_snow_drift, mask_soil_erosion, mask_spi, mask_suitability, mask_svf, mask_tpi, mask_twi,
-    mask_viewshed, mask_viewshed_multi, mask_vrm, mask_watershed, mask_wildfire,
-    mask_wind_exposure,
+    AlpineZone, AlpineZonesConfig, AlpineZonesField, AspectConfig, AspectField, AvalancheConfig,
+    AvalancheField, CurvatureKind, CurvatureMode, CurvatureZtConfig, CurvatureZtField, FloodConfig,
+    FloodField, FloodMode, GeomorphonConfig, HillshadeConfig, HillshadeField, HillshadeMode,
+    InsolationConfig, InsolationField, LandslideConfig, MaskCombineOp, MaskRegister,
+    MultiViewshedConfig, MultiViewshedField, MultiViewshedMode, OpennessConfig, OpennessField,
+    OpennessMode, RusleConfig, RusleField, SnowDriftConfig, SolarSeason, SpiConfig, SpiField,
+    StreamDistanceConfig, StreamDistanceField, SuitabilityConfig, SuitabilityField, SvfConfig,
+    SvfField, TpiConfig, TpiField, TpiMode, TwiConfig, TwiField, ViewshedConfig, VrmConfig,
+    VrmField, WildfireConfig, WildfireField, WindExposureConfig, WindExposureField,
+    apply_hardness_mask, mask_alpine_zones, mask_aspect, mask_avalanche, mask_blur, mask_cavity,
+    mask_combine, mask_curvature, mask_curvature_zt, mask_distance_to_stream, mask_flood,
+    mask_flow, mask_height, mask_hillshade, mask_insolation_with_config, mask_landform,
+    mask_landslide, mask_openness, mask_slope, mask_snow_drift, mask_soil_erosion, mask_spi,
+    mask_suitability, mask_svf, mask_tpi, mask_twi, mask_viewshed, mask_viewshed_multi, mask_vrm,
+    mask_watershed, mask_wildfire, mask_wind_exposure,
 };
 use crate::noise::FractalParams;
 use crate::tectonics::{
     BadlandsConfig, BlendMode, CanyonMeanderConfig, ContourTerracesConfig, FaultScarpConfig,
-    ImpactCraterConfig, KarstConfig, LavaFlowConfig, LavaFlowResult, LochConfig, MesaStrataConfig,
-    SandDunesConfig, StrataConfig, StratovolcanoConfig, TectonicConfig, VolcanoConfig,
-    apply_badlands, apply_canyon_meander, apply_canyon_river_ribbon, apply_contour_terraces,
-    apply_domain_warp, apply_fault_scarp, apply_fbm, apply_glacial_valley,
-    apply_highland_escarpment, apply_impact_crater, apply_island_archipelago, apply_karst_dissolve,
-    apply_lava_flow, apply_mesa_strata, apply_ridged, apply_river_or_loch_basin, apply_sand_dunes,
-    apply_strata_terrace, apply_stratovolcano, apply_swiss, apply_tectonic_voronoi,
-    apply_volcano_caldera,
+    FjordCarveConfig, ImpactCraterConfig, KarstConfig, LavaFlowConfig, LavaFlowResult, LochConfig,
+    MesaStrataConfig, SandDunesConfig, StrataConfig, StratovolcanoConfig, TectonicConfig,
+    VolcanoConfig, apply_badlands, apply_canyon_meander, apply_canyon_river_ribbon,
+    apply_contour_terraces, apply_domain_warp, apply_fault_scarp, apply_fbm, apply_fjord_carve,
+    apply_glacial_valley, apply_highland_escarpment, apply_impact_crater, apply_island_archipelago,
+    apply_karst_dissolve, apply_lava_flow, apply_mesa_strata, apply_ridged,
+    apply_river_or_loch_basin, apply_sand_dunes, apply_strata_terrace, apply_stratovolcano,
+    apply_swiss, apply_tectonic_voronoi, apply_volcano_caldera,
 };
 use crate::volumetric::{ArchConfig, CaveConfig, OverhangCliffConfig, VolumetricFeature};
 use std::collections::HashMap;
@@ -161,6 +162,8 @@ pub struct TerrainPackage {
     pub vrm: Option<VrmField>,
     /// Optional compass aspect sector & 8-direction rose distribution (`mask_aspect`) metrics.
     pub aspect: Option<AspectField>,
+    /// Optional aspect-shifted vertical mountain life-zone belt (`mask_alpine_zones`) metrics.
+    pub alpine_zones: Option<AlpineZonesField>,
     /// Terrain-routed viscous basalt lava flows (`lava_flow`) telemetry.
     pub lava_flows: Vec<LavaFlowResult>,
     pub theme: BiomeTheme,
@@ -607,6 +610,7 @@ pub fn execute_pipeline(
     let mut spi: Option<SpiField> = None;
     let mut vrm: Option<VrmField> = None;
     let mut aspect: Option<AspectField> = None;
+    let mut alpine_zones: Option<AlpineZonesField> = None;
     let mut lava_flows: Vec<LavaFlowResult> = Vec::new();
     let mut used_gpu = false;
     let mut stage_timings_ms = Vec::new();
@@ -766,6 +770,8 @@ pub fn execute_pipeline(
                 | "badlands"
                 | "fault_scarp"
                 | "contour_terraces"
+                | "alluvial_fan"
+                | "fjord_carve"
                 | "coastal_erosion"
                 | "glacial_carve"
                 | "river_meander"
@@ -1191,6 +1197,25 @@ pub fn execute_pipeline(
                 let (m, afield) = mask_aspect(&hf, cfg);
                 masks.insert(out_name, m);
                 aspect = Some(afield);
+            }
+            "mask_alpine_zones" => {
+                let out_name = arg_out(&st.args, "zone_mask");
+                let d = AlpineZonesConfig::default();
+                let zone = match get_arg(&st.args, "zone") {
+                    None => d.zone,
+                    Some(s) => AlpineZone::from_str_name(s)
+                        .ok_or_else(|| bad_enum("mask_alpine_zones zone", s, "all|lowland|montane|subalpine|alpine|nival"))?,
+                };
+                let cfg = AlpineZonesConfig {
+                    treeline_m: get_f32(&st.args, "treeline", d.treeline_m),
+                    snowline_m: get_f32(&st.args, "snowline", d.snowline_m),
+                    aspect_shift_m: get_f32(&st.args, "aspect_shift", d.aspect_shift_m),
+                    latitude_deg: get_f32(&st.args, "latitude", get_f32(&st.args, "lat", d.latitude_deg)),
+                    zone,
+                };
+                let (m, zfield) = mask_alpine_zones(&hf, cfg);
+                masks.insert(out_name, m);
+                alpine_zones = Some(zfield);
             }
             "mask_combine" => {
                 let a_name = req_arg(&st.args, "a", "mask_combine")?;
@@ -1884,6 +1909,36 @@ pub fn execute_pipeline(
                 };
                 apply_contour_terraces(&mut hf, cfg);
             }
+            "alluvial_fan" => {
+                let d = AlluvialFanConfig::default();
+                let cfg = AlluvialFanConfig {
+                    x: get_f32(&st.args, "x", d.x),
+                    y: get_f32(&st.args, "y", d.y),
+                    angle_deg: get_f32(&st.args, "angle", d.angle_deg),
+                    radius_m: get_f32(&st.args, "radius", d.radius_m),
+                    spread_deg: get_f32(&st.args, "spread", d.spread_deg),
+                    height_m: get_f32(&st.args, "height", d.height_m),
+                    channels: get_u32(&st.args, "channels", d.channels),
+                    seed: stage_seed,
+                };
+                apply_alluvial_fan(&mut hf, cfg);
+            }
+            "fjord_carve" => {
+                let d = FjordCarveConfig::default();
+                let cfg = FjordCarveConfig {
+                    x0: get_f32(&st.args, "x0", d.x0),
+                    y0: get_f32(&st.args, "y0", d.y0),
+                    x1: get_f32(&st.args, "x1", d.x1),
+                    y1: get_f32(&st.args, "y1", d.y1),
+                    width_m: get_f32(&st.args, "width", d.width_m),
+                    depth_m: get_f32(&st.args, "depth", d.depth_m),
+                    wall_steepness: get_f32(&st.args, "wall_steepness", d.wall_steepness),
+                    sea_level_m: get_f32(&st.args, "sea_level", hf.scale.sea_level_m),
+                    meanders: get_f32(&st.args, "meanders", d.meanders),
+                    seed: stage_seed,
+                };
+                apply_fjord_carve(&mut hf, cfg);
+            }
             other => {
                 return Err(format!("unknown DSL stage `{other}`"));
             }
@@ -1947,6 +2002,7 @@ pub fn execute_pipeline(
         spi,
         vrm,
         aspect,
+        alpine_zones,
         lava_flows,
         theme,
         backend_name: format!("{} ({})", dev.name, dev.backend),
@@ -2136,6 +2192,7 @@ pub fn inspect_pipeline(pipeline: &Pipeline, res_override: Option<usize>) -> Pip
             "mask_spi" => Some("spi_mask"),
             "mask_vrm" => Some("vrm_mask"),
             "mask_aspect" => Some("aspect_mask"),
+            "mask_alpine_zones" => Some("zone_mask"),
             _ => None,
         };
         if let Some(def_out) = default_mask_out {

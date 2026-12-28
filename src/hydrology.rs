@@ -1437,6 +1437,142 @@ pub fn apply_river_delta(hf: &mut HeightField, cfg: RiverDeltaConfig) {
     }
 }
 
+/// Configuration for piedmont alluvial fan & braided distributary rills (`alluvial_fan`).
+#[derive(Debug, Clone, Copy)]
+pub struct AlluvialFanConfig {
+    /// Mountain-mouth apex X (`0..=1` normalized UV or meters if `> 1.0`; default `0.5`).
+    pub x: f32,
+    /// Mountain-mouth apex Y (`0..=1` normalized UV or meters if `> 1.0`; default `0.2`).
+    pub y: f32,
+    /// Fan outflow axis direction in degrees (`0° = +x`, `90° = +y`; default `90.0`).
+    pub angle_deg: f32,
+    /// Radial reach of the alluvial apron in meters (default `700.0`).
+    pub radius_m: f32,
+    /// Angular fan sector spread in degrees (`20..=240`, default `85.0`).
+    pub spread_deg: f32,
+    /// Peak alluvial sediment cone thickness near the apex in meters (default `65.0`).
+    pub height_m: f32,
+    /// Number of radiating braided shallow distributary channels across the fan (default `7`).
+    pub channels: u32,
+    pub seed: u32,
+}
+
+impl Default for AlluvialFanConfig {
+    fn default() -> Self {
+        Self {
+            x: 0.5,
+            y: 0.2,
+            angle_deg: 90.0,
+            radius_m: 700.0,
+            spread_deg: 85.0,
+            height_m: 65.0,
+            channels: 7,
+            seed: 42,
+        }
+    }
+}
+
+/// Deposits a concave exponential piedmont alluvial fan apron (Death Valley / Kunlun piedmont)
+/// into loose `hf.sediment` while incising shallow radiating braided distributary channels.
+#[inline(never)]
+pub fn apply_alluvial_fan(hf: &mut HeightField, cfg: AlluvialFanConfig) {
+    let w = hf.width;
+    let h = hf.height;
+    if w < 3 || h < 3 || !cfg.radius_m.is_finite() || cfg.radius_m <= 1.0 || cfg.height_m <= 0.1 {
+        return;
+    }
+
+    let world = hf.scale.world_size_m.max(1.0);
+    let cell_m = hf.cell_size_m().max(0.25);
+    let to_m = |v: f32| -> f32 {
+        if (0.0..=1.0).contains(&v) {
+            v * world
+        } else {
+            v
+        }
+    };
+    let ax = to_m(cfg.x);
+    let ay = to_m(cfg.y);
+    let radius = cfg.radius_m.clamp(cell_m * 2.0, world * 1.5);
+    let height = cfg.height_m.clamp(0.1, 600.0);
+    let axis = cfg.angle_deg.to_radians();
+    let half_spread = (cfg.spread_deg.clamp(15.0, 260.0) * 0.5).to_radians();
+    let n_ch = cfg.channels.min(32) as usize;
+
+    // Deterministic per-channel angular spacing & braided meander phase
+    let mut ch_angles = Vec::with_capacity(n_ch);
+    let mut ch_phases = Vec::with_capacity(n_ch);
+    for c in 0..n_ch {
+        let hash = (c as u32)
+            .wrapping_mul(747_796_405)
+            .wrapping_add(cfg.seed.wrapping_mul(2_891_336_453));
+        let jitter = (((hash ^ (hash >> 15)) & 0xFFFF) as f32 / 65_535.0) - 0.5;
+        let frac = if n_ch == 1 {
+            0.0
+        } else {
+            (c as f32 / (n_ch - 1) as f32) * 2.0 - 1.0
+        };
+        ch_angles.push((frac * 0.78 + jitter * 0.14) * half_spread);
+        ch_phases.push(jitter * std::f32::consts::TAU);
+    }
+
+    let pi = std::f32::consts::PI;
+    let tau = std::f32::consts::TAU;
+    let ch_half_w = (half_spread / (n_ch.max(2) as f32 * 2.6)).max(0.025);
+
+    for y in 0..h {
+        let py = y as f32 * cell_m;
+        let row_off = y * w;
+        for x in 0..w {
+            let px = x as f32 * cell_m;
+            let dx = px - ax;
+            let dy = py - ay;
+            let r = dx.hypot(dy);
+            if r >= radius {
+                continue;
+            }
+            let rn = (r / radius).clamp(0.0, 1.0);
+            let mut rel = (dy.atan2(dx) - axis).rem_euclid(tau);
+            if rel > pi {
+                rel -= tau;
+            }
+            let abs_rel = rel.abs();
+            if abs_rel >= half_spread {
+                continue;
+            }
+
+            let ang_t = ((abs_rel - half_spread * 0.68) / (half_spread * 0.32).max(1e-4)).clamp(0.0, 1.0);
+            let ang_env = 1.0 - ang_t * ang_t * (3.0 - 2.0 * ang_t);
+            let toe_t = ((rn - 0.80) / 0.20).clamp(0.0, 1.0);
+            let toe_env = 1.0 - toe_t * toe_t * (3.0 - 2.0 * toe_t);
+            let cone = (1.0 - rn).powf(1.45) * toe_env * ang_env;
+            if cone <= 1e-4 {
+                continue;
+            }
+
+            // Radiating braided shallow distributary rills across the cone
+            let mut rill = 0.0f32;
+            for (&ca, &ph) in ch_angles.iter().zip(ch_phases.iter()) {
+                let meander = 0.045 * half_spread * (rn * tau * 2.2 + ph).sin();
+                let d_ang = (rel - (ca + meander)).abs();
+                if d_ang < ch_half_w {
+                    let u = 1.0 - d_ang / ch_half_w;
+                    rill = rill.max(u * u);
+                }
+            }
+
+            let net_dep = (height * cone * (1.0 - 0.26 * rill * (0.35 + 0.65 * rn))).max(0.0);
+            if net_dep > 1e-4 {
+                let i = row_off + x;
+                hf.sediment[i] += net_dep;
+                hf.deposition[i] += net_dep;
+                let soft = (net_dep / height).clamp(0.0, 1.0);
+                hf.hardness[i] = (hf.hardness[i] - 0.16 * soft).clamp(0.08, 1.0);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1796,5 +1932,55 @@ mod tests {
             channel_cells >= 3,
             "delta fan must carve multiple bifurcating distributary channels (<-2m), got {channel_cells}"
         );
+    }
+
+    #[test]
+    fn alluvial_fan_deposits_concave_sediment_apron_with_braided_rills_and_is_deterministic() {
+        let scale = WorldScale {
+            world_size_m: 1600.0, // 65x65 => cell_m = 25m
+            max_elevation_m: 800.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let mut a = HeightField::new(65, 65, scale);
+        a.bedrock.fill(100.0);
+        let mut b = a.clone();
+
+        let cfg = AlluvialFanConfig {
+            x: 0.5,
+            y: 0.15,
+            angle_deg: 90.0,
+            radius_m: 800.0,
+            spread_deg: 90.0,
+            height_m: 65.0,
+            channels: 7,
+            seed: 42,
+        };
+        apply_alluvial_fan(&mut a, cfg);
+        apply_alluvial_fan(&mut b, cfg);
+
+        assert_eq!(a.count_non_finite(), 0);
+        assert_eq!(a.sediment, b.sediment);
+
+        // Concave profile: sediment near apex (y=12) > mid-fan (y=24) > toe (y=38), and outside sector (y=4) == 0
+        let s_apex = a.sediment[a.idx(32, 12)];
+        let s_mid = a.sediment[a.idx(32, 24)];
+        let s_toe = a.sediment[a.idx(32, 38)];
+        let s_behind = a.sediment[a.idx(32, 4)];
+        assert!(
+            s_apex > s_mid && s_mid > s_toe && s_toe > 0.5,
+            "fan sediment must decrease smoothly down-cone: apex={s_apex:.1}, mid={s_mid:.1}, toe={s_toe:.1}"
+        );
+        assert!(s_behind < 1e-4, "behind apex must have zero deposit, got {s_behind}");
+
+        // Verify braided channel micro-relief across mid-fan arc (variance > 0 among interior sector cells)
+        let mut arc_min = f32::INFINITY;
+        let mut arc_max = f32::NEG_INFINITY;
+        for x in 24..=40 {
+            let s = a.sediment[a.idx(x, 24)];
+            arc_min = arc_min.min(s);
+            arc_max = arc_max.max(s);
+        }
+        assert!(arc_max - arc_min > 2.5, "braided rills should modulate fan arc: {arc_min:.2}..{arc_max:.2}");
     }
 }

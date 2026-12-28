@@ -13,7 +13,6 @@ use crate::level::{
 };
 use crate::mask::FloodField;
 use crate::parallel::par_for_each_row_mut;
-use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
@@ -747,16 +746,36 @@ fn stitch_segments(segments: &[([f32; 2], [f32; 2])]) -> Vec<Vec<[f32; 2]>> {
     if segments.is_empty() {
         return Vec::new();
     }
-    let mut adj: HashMap<(i64, i64), Vec<usize>> = HashMap::with_capacity(segments.len() * 2);
+    let mut keys: Vec<(i64, i64)> = Vec::with_capacity(segments.len() * 2);
+    let mut seg_ids: Vec<usize> = Vec::with_capacity(segments.len() * 2);
     for (idx, &(a, b)) in segments.iter().enumerate() {
         let ka = quantize_pt(a);
         let kb = quantize_pt(b);
         if ka == kb {
             continue;
         }
-        adj.entry(ka).or_default().push(idx);
-        adj.entry(kb).or_default().push(idx);
+        keys.push(ka);
+        seg_ids.push(idx);
+        keys.push(kb);
+        seg_ids.push(idx);
     }
+    let mut order: Vec<usize> = (0..keys.len()).collect();
+    crate::parallel::sort_slice_by(&mut order, |&i, &j| {
+        keys[i].cmp(&keys[j]).then_with(|| seg_ids[i].cmp(&seg_ids[j]))
+    });
+
+    let find_next = |key: (i64, i64), used: &[bool]| -> Option<usize> {
+        let pos = order.partition_point(|&i| keys[i] < key);
+        let mut p = pos;
+        while p < order.len() && keys[order[p]] == key {
+            let si = seg_ids[order[p]];
+            if !used[si] {
+                return Some(si);
+            }
+            p += 1;
+        }
+        None
+    };
 
     let mut used = vec![false; segments.len()];
     let mut polylines = Vec::new();
@@ -775,10 +794,7 @@ fn stitch_segments(segments: &[([f32; 2], [f32; 2])]) -> Vec<Vec<[f32; 2]>> {
         let mut forward = vec![sa, sb];
         while let Some(&last_pt) = forward.last() {
             let key = quantize_pt(last_pt);
-            let next_seg = adj
-                .get(&key)
-                .and_then(|list| list.iter().copied().find(|&si| !used[si]));
-            let Some(si) = next_seg else {
+            let Some(si) = find_next(key, &used) else {
                 break;
             };
             used[si] = true;
@@ -792,10 +808,7 @@ fn stitch_segments(segments: &[([f32; 2], [f32; 2])]) -> Vec<Vec<[f32; 2]>> {
         let mut cur_pt = sa;
         loop {
             let key = quantize_pt(cur_pt);
-            let next_seg = adj
-                .get(&key)
-                .and_then(|list| list.iter().copied().find(|&si| !used[si]));
-            let Some(si) = next_seg else {
+            let Some(si) = find_next(key, &used) else {
                 break;
             };
             used[si] = true;

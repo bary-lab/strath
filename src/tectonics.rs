@@ -2352,6 +2352,155 @@ pub fn apply_contour_terraces(hf: &mut HeightField, cfg: ContourTerracesConfig) 
     }
 }
 
+/// Configuration for deep glacial fjord & ice-scoured hanging-wall trough (`fjord_carve`).
+#[derive(Debug, Clone, Copy)]
+pub struct FjordCarveConfig {
+    /// Seaward mouth X (`0..=1` normalized UV or meters if `> 1.0`; default `0.5`).
+    pub x0: f32,
+    /// Seaward mouth Y (`0..=1` normalized UV or meters if `> 1.0`; default `0.0`).
+    pub y0: f32,
+    /// Inland cirque headwall X (`0..=1` normalized UV or meters if `> 1.0`; default `0.5`).
+    pub x1: f32,
+    /// Inland cirque headwall Y (`0..=1` normalized UV or meters if `> 1.0`; default `0.8`).
+    pub y1: f32,
+    /// Full U-trough width at plateau rim in meters (default `220.0`).
+    pub width_m: f32,
+    /// Glacial trough excavation depth in meters (default `260.0`).
+    pub depth_m: f32,
+    /// U-profile wall steepness exponent (`2.0` parabolic U, `3.5+` sheer Norwegian fjord walls; default `2.5`).
+    pub wall_steepness: f32,
+    /// Sea level reference in meters (trough floor carves below sea level to form deep sea-water fjord; default `0.0`).
+    pub sea_level_m: f32,
+    /// Lateral S-curve meander amplitude as a fraction of fjord length (default `0.15`).
+    pub meanders: f32,
+    pub seed: u32,
+}
+
+impl Default for FjordCarveConfig {
+    fn default() -> Self {
+        Self {
+            x0: 0.5,
+            y0: 0.0,
+            x1: 0.5,
+            y1: 0.8,
+            width_m: 220.0,
+            depth_m: 260.0,
+            wall_steepness: 2.5,
+            sea_level_m: 0.0,
+            meanders: 0.15,
+            seed: 42,
+        }
+    }
+}
+
+/// Carves a deep Norwegian / Milford Sound glacial fjord: a flat-bottomed, sub-sea-level U-shaped
+/// trough with steep ice-scoured granite walls, gentle glacial meanders, and an inland cirque headwall.
+#[inline(never)]
+pub fn apply_fjord_carve(hf: &mut HeightField, cfg: FjordCarveConfig) {
+    let w = hf.width;
+    let h = hf.height;
+    if w < 3 || h < 3 || !cfg.width_m.is_finite() || cfg.width_m <= 1.0 || cfg.depth_m <= 1.0 {
+        return;
+    }
+
+    let world = hf.scale.world_size_m.max(1.0);
+    let cell_m = hf.cell_size_m().max(0.25);
+    let to_m = |v: f32| -> f32 {
+        if (0.0..=1.0).contains(&v) {
+            v * world
+        } else {
+            v
+        }
+    };
+    let ax = to_m(cfg.x0);
+    let ay = to_m(cfg.y0);
+    let bx = to_m(cfg.x1);
+    let by = to_m(cfg.y1);
+    let dx = bx - ax;
+    let dy = by - ay;
+    let seg_len = dx.hypot(dy);
+    if seg_len < cell_m {
+        return;
+    }
+    let tx = dx / seg_len;
+    let ty = dy / seg_len;
+    let nx = -ty;
+    let ny = tx;
+
+    let half_w = (cfg.width_m * 0.5).clamp(cell_m, world * 0.45);
+    let depth = cfg.depth_m.clamp(5.0, 2000.0);
+    let steep = cfg.wall_steepness.clamp(1.2, 8.0);
+    let meander_amp = cfg.meanders.clamp(0.0, 0.45) * seg_len;
+    let sub_sea_floor = cfg.sea_level_m - depth * 0.35;
+
+    let ph1 = ((cfg.seed.wrapping_mul(1_664_525) & 0xFFFF) as f32 / 65_535.0) * std::f32::consts::TAU;
+    let ph2 = ((cfg.seed.wrapping_mul(2_269_547) & 0xFFFF) as f32 / 65_535.0) * std::f32::consts::TAU;
+    let heights = hf.combined_heights();
+
+    for y in 0..h {
+        let py = y as f32 * cell_m;
+        let row_off = y * w;
+        for x in 0..w {
+            let px = x as f32 * cell_m;
+            let rx = px - ax;
+            let ry = py - ay;
+            let along = rx * tx + ry * ty;
+            let t = along / seg_len;
+            if !(-0.10..=1.12).contains(&t) {
+                continue;
+            }
+
+            let tc = t.clamp(0.0, 1.0);
+            // Smooth inland cirque headwall closure past t = 0.85..1.08, open at seaward mouth t <= 0
+            let head_env = 1.0 - smoothstep(0.84, 1.08, t);
+            let mouth_env = smoothstep(-0.10, 0.0, t);
+            let long_env = (head_env * mouth_env).clamp(0.0, 1.0);
+            if long_env <= 1e-4 {
+                continue;
+            }
+
+            let m_taper = (1.0 - tc * tc).max(0.0);
+            let lat_shift = meander_amp
+                * m_taper
+                * (0.68 * (std::f32::consts::PI * tc * 1.6 + ph1).sin()
+                    + 0.32 * (std::f32::consts::PI * tc * 3.2 + ph2).sin());
+            let perp = (rx * nx + ry * ny) - lat_shift;
+
+            // Slight natural trumpet widening toward the seaward mouth
+            let local_hw = half_w * (1.12 - 0.24 * tc);
+            let u = (perp.abs() / local_hw).clamp(0.0, 1.5);
+            if u >= 1.0 {
+                continue;
+            }
+            // Flat-bottomed U-shaped glacial fjord profile: (1 - u^steepness)
+            let u_prof = (1.0 - u.powf(steep)).clamp(0.0, 1.0);
+            let strength = u_prof * long_env;
+            if strength <= 1e-4 {
+                continue;
+            }
+
+            let i = row_off + x;
+            let z = heights[i];
+            if !z.is_finite() {
+                continue;
+            }
+            let target_z = (z - depth).min(sub_sea_floor);
+            let new_z = z + (target_z - z) * strength;
+            let cut = (z - new_z).max(0.0);
+            if cut > 1e-4 {
+                let take_sed = hf.sediment[i].min(cut);
+                hf.sediment[i] -= take_sed;
+                hf.bedrock[i] -= cut - take_sed;
+                hf.glacial[i] += cut;
+                hf.wear[i] += cut;
+                // Harden exposed ice-scoured fjord walls
+                let wall_band = 4.0 * u_prof * (1.0 - u_prof);
+                hf.hardness[i] = (hf.hardness[i] + 0.22 * wall_band).clamp(0.15, 0.98);
+            }
+        }
+    }
+}
+
 #[inline]
 pub fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
@@ -3146,5 +3295,72 @@ mod tests {
         let before = cliff.combined_heights();
         apply_contour_terraces(&mut cliff, cfg);
         assert!((cliff.elevation(16, 16) - before[16 * 33 + 16]).abs() < 1e-4);
+    }
+
+    #[test]
+    fn fjord_carve_cuts_deep_sub_sea_u_trough_with_steep_walls_and_headwall() {
+        let scale = WorldScale {
+            world_size_m: 1600.0, // 81x81 => cell_m = 20m
+            max_elevation_m: 1200.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let mut hf = HeightField::new(81, 81, scale);
+        hf.bedrock.fill(220.0); // Coastal granite plateau at +220m
+
+        apply_fjord_carve(
+            &mut hf,
+            FjordCarveConfig {
+                x0: 0.5,
+                y0: 0.0,
+                x1: 0.5,
+                y1: 0.78,
+                width_m: 240.0,
+                depth_m: 260.0,
+                wall_steepness: 3.0,
+                sea_level_m: 0.0,
+                meanders: 0.0,
+                seed: 42,
+            },
+        );
+        assert_eq!(hf.count_non_finite(), 0);
+        // Center of fjord trough (x=40, y=30) must excavate deeply below sea level (< -40m)
+        let floor_z = hf.elevation(40, 30);
+        assert!(floor_z < -40.0, "fjord trough floor must be deep sub-sea, got {floor_z:.1}m");
+        // Flat U-bottom: adjacent center cell (x=42, +40m from axis) also deeply submerged
+        assert!(hf.elevation(42, 30) < -30.0);
+        // Steep glaciated wall along rim (x=45..47) vs untouched plateau (x=65)
+        assert!((hf.elevation(65, 30) - 220.0).abs() < 1e-4);
+        let wall_slope = (44..=47)
+            .map(|x| hf.slope_rad(x, 30).to_degrees())
+            .fold(0.0f32, f32::max);
+        assert!(wall_slope > 45.0, "fjord wall must be steep (>45°), got {wall_slope:.1}°");
+        // Behind cirque headwall (y=75, t=0.94/0.78 > 1.15) stays high plateau
+        assert!((hf.elevation(40, 75) - 220.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn fjord_carve_is_deterministic_finite_and_preserves_distant_plateau() {
+        let scale = WorldScale {
+            world_size_m: 1600.0,
+            max_elevation_m: 1000.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let mut a = HeightField::new(65, 65, scale);
+        a.bedrock.fill(260.0);
+        let mut b = a.clone();
+        let cfg = FjordCarveConfig {
+            meanders: 0.15,
+            seed: 87,
+            ..FjordCarveConfig::default()
+        };
+        apply_fjord_carve(&mut a, cfg);
+        apply_fjord_carve(&mut b, cfg);
+        assert_eq!(a.count_non_finite(), 0);
+        assert_eq!(a.bedrock, b.bedrock);
+        assert_eq!(a.glacial, b.glacial);
+        assert!((a.elevation(2, 32) - 260.0).abs() < 1e-4);
+        assert!(a.elevation_range().0 < -40.0);
     }
 }

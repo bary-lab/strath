@@ -189,6 +189,7 @@ impl<'a> ParsedArgs<'a> {
     }
 }
 
+#[inline(never)]
 fn parse_render_size(raw: Option<&str>) -> Result<(usize, usize), String> {
     let Some(s) = raw else {
         return Ok((1280, 720));
@@ -211,6 +212,7 @@ fn parse_render_size(raw: Option<&str>) -> Result<(usize, usize), String> {
     Ok((w, h))
 }
 
+#[inline(never)]
 fn parse_grid(raw: Option<&str>) -> Result<(usize, usize), String> {
     let Some(s) = raw else {
         return Ok((4, 4));
@@ -235,6 +237,7 @@ fn parse_grid(raw: Option<&str>) -> Result<(usize, usize), String> {
     Ok((gx, gy))
 }
 
+#[inline(never)]
 fn load_dsl(parsed: &ParsedArgs<'_>, res: usize) -> Result<String, String> {
     if let Some(path) = parsed.str_opt("--dsl") {
         std::fs::read_to_string(path).map_err(|e| format!("failed to read `{path}`: {e}"))
@@ -292,6 +295,17 @@ fn cmd_presets(args: &[String]) -> Result<(), String> {
 #[inline(never)]
 fn io_err(action: &str, path: &Path, err: std::io::Error) -> String {
     format!("failed to {action} `{}`: {err}", path.display())
+}
+
+#[inline(never)]
+fn check_write<T>(dir: &Path, name: &str, r: std::io::Result<T>) -> Result<T, String> {
+    r.map_err(|e| io_err("write", &dir.join(name), e))
+}
+
+#[inline(never)]
+fn write_text_file(dir: &Path, name: &str, text: &str) -> Result<(), String> {
+    let p = dir.join(name);
+    std::fs::write(&p, text).map_err(|e| io_err("write", &p, e))
 }
 
 #[inline(never)]
@@ -441,12 +455,9 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     let dir = variant_dir.as_path();
     std::fs::create_dir_all(dir).map_err(|e| io_err("create directory", dir, e))?;
 
-    let p_h16 = dir.join("height16.png");
-    write_heightmap_png(&p_h16, &pkg.field).map_err(|e| io_err("write", &p_h16, e))?;
-    let p_rep = dir.join("eval_report.json");
-    std::fs::write(&p_rep, report.to_json()).map_err(|e| io_err("write", &p_rep, e))?;
-    let p_pipe = dir.join("pipeline.strath");
-    std::fs::write(&p_pipe, &dsl_src).map_err(|e| io_err("write", &p_pipe, e))?;
+    check_write(dir, "height16.png", write_heightmap_png(&dir.join("height16.png"), &pkg.field))?;
+    write_text_file(dir, "eval_report.json", &report.to_json())?;
+    write_text_file(dir, "pipeline.strath", &dsl_src)?;
 
     let mut mesh_summary = String::new();
     if do_export_all {
@@ -507,26 +518,18 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         for (lvl, m) in [&mesh0, &mesh1, &mesh2, &mesh3].iter().enumerate() {
             m.verify_watertight()
                 .map_err(|e| format!("LOD{lvl} watertight check failed: {e}"))?;
-            let p_glb = dir.join(format!("terrain_lod{lvl}.glb"));
-            write_glb(&p_glb, m).map_err(|e| io_err("write", &p_glb, e))?;
+            let fname = format!("terrain_lod{lvl}.glb");
+            check_write(dir, &fname, write_glb(&dir.join(&fname), m))?;
         }
-        let p_pbr = dir.join("terrain_pbr_lod0.glb");
-        write_glb_textured(&p_pbr, &mesh0, &pkg.field, &pkg.biomes)
-            .map_err(|e| io_err("write", &p_pbr, e))?;
-        let p_obj = dir.join("terrain_lod0.obj");
-        write_obj(&p_obj, &mesh0).map_err(|e| io_err("write", &p_obj, e))?;
-        let p_usd = dir.join("terrain_lod0.usda");
-        write_usda(&p_usd, &mesh0).map_err(|e| io_err("write", &p_usd, e))?;
+        check_write(dir, "terrain_pbr_lod0.glb", write_glb_textured(&dir.join("terrain_pbr_lod0.glb"), &mesh0, &pkg.field, &pkg.biomes))?;
+        check_write(dir, "terrain_lod0.obj", write_obj(&dir.join("terrain_lod0.obj"), &mesh0))?;
+        check_write(dir, "terrain_lod0.usda", write_usda(&dir.join("terrain_lod0.usda"), &mesh0))?;
         let (lo_e, hi_e) = pkg.field.elevation_range();
         let default_ci = if (hi_e - lo_e) > 1600.0 { 100.0 } else { 50.0 };
         let ci = contour_interval_opt.unwrap_or(default_ci);
-        let p_cnt = dir.join("contours.geojson");
-        export_contours_geojson(&p_cnt, &pkg.field, ci).map_err(|e| io_err("write", &p_cnt, e))?;
-        let p_asc = dir.join("height32.asc");
-        write_esri_asc(&p_asc, &pkg.field).map_err(|e| io_err("write", &p_asc, e))?;
-        let p_ws = dir.join("watersheds.json");
-        let ws_json = compute_watersheds(&pkg.field, 16).to_json();
-        std::fs::write(&p_ws, ws_json).map_err(|e| io_err("write", &p_ws, e))?;
+        check_write(dir, "contours.geojson", export_contours_geojson(&dir.join("contours.geojson"), &pkg.field, ci))?;
+        check_write(dir, "height32.asc", write_esri_asc(&dir.join("height32.asc"), &pkg.field))?;
+        write_text_file(dir, "watersheds.json", &compute_watersheds(&pkg.field, 16).to_json())?;
 
         mesh_summary = format!(
             " | export={:.1}ms LOD0={}tris LOD1={}tris LOD2={}tris LOD3={}tris (watertight+PBR)",
@@ -542,9 +545,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         mesh0
             .verify_watertight()
             .map_err(|e| format!("LOD0 watertight check failed: {e}"))?;
-        let p_pbr = dir.join("terrain_pbr_lod0.glb");
-        write_glb_textured(&p_pbr, &mesh0, &pkg.field, &pkg.biomes)
-            .map_err(|e| io_err("write", &p_pbr, e))?;
+        check_write(dir, "terrain_pbr_lod0.glb", write_glb_textured(&dir.join("terrain_pbr_lod0.glb"), &mesh0, &pkg.field, &pkg.biomes))?;
         mesh_summary = format!(
             " | textured_glb={:.1}ms LOD0={}tris (watertight+PBR)",
             t_exp.elapsed().as_secs_f64() * 1000.0,
@@ -558,14 +559,10 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         mesh0
             .verify_watertight()
             .map_err(|e| format!("LOD0 watertight check failed: {e}"))?;
-        let p_alb = dir.join("albedo.png");
-        let p_nrm = dir.join("normal.png");
-        let p_orm = dir.join("orm.png");
-        write_albedo_png(&p_alb, &pkg.field, &pkg.biomes).map_err(|e| io_err("write", &p_alb, e))?;
-        write_normal_map_png(&p_nrm, &pkg.field).map_err(|e| io_err("write", &p_nrm, e))?;
-        write_orm_png(&p_orm, &pkg.field, &pkg.biomes).map_err(|e| io_err("write", &p_orm, e))?;
-        let p_usd = dir.join("terrain_lod0.usda");
-        export_terrain_usda(&p_usd, &mesh0).map_err(|e| io_err("write", &p_usd, e))?;
+        check_write(dir, "albedo.png", write_albedo_png(&dir.join("albedo.png"), &pkg.field, &pkg.biomes))?;
+        check_write(dir, "normal.png", write_normal_map_png(&dir.join("normal.png"), &pkg.field))?;
+        check_write(dir, "orm.png", write_orm_png(&dir.join("orm.png"), &pkg.field, &pkg.biomes))?;
+        check_write(dir, "terrain_lod0.usda", export_terrain_usda(&dir.join("terrain_lod0.usda"), &mesh0))?;
         let _ = write!(
             mesh_summary,
             " | usda={:.1}ms LOD0={}tris (OpenUSD PBR)",
@@ -591,33 +588,24 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     if !do_export_all
         && let Some(ci) = contour_interval_opt
     {
-        let p_cnt = dir.join("contours.geojson");
-        let n_cnt = export_contours_geojson(&p_cnt, &pkg.field, ci)
-            .map_err(|e| io_err("write", &p_cnt, e))?;
+        let n_cnt = check_write(dir, "contours.geojson", export_contours_geojson(&dir.join("contours.geojson"), &pkg.field, ci))?;
         let _ = write!(mesh_summary, " | contours={n_cnt}lines(@{ci:.0}m)");
     }
 
     if !do_export_all && do_export_asc {
-        let p_asc = dir.join("height32.asc");
-        write_esri_asc(&p_asc, &pkg.field).map_err(|e| io_err("write", &p_asc, e))?;
-        let p_ws = dir.join("watersheds.json");
-        let ws_json = compute_watersheds(&pkg.field, 16).to_json();
-        std::fs::write(&p_ws, ws_json).map_err(|e| io_err("write", &p_ws, e))?;
+        check_write(dir, "height32.asc", write_esri_asc(&dir.join("height32.asc"), &pkg.field))?;
+        write_text_file(dir, "watersheds.json", &compute_watersheds(&pkg.field, 16).to_json())?;
     }
 
     if do_export_roads || (do_export_all && !pkg.roads.is_empty()) {
-        let p_rd = dir.join("roads.geojson");
-        let n_rd =
-            export_roads_geojson(&p_rd, &pkg.roads).map_err(|e| io_err("write", &p_rd, e))?;
+        let n_rd = check_write(dir, "roads.geojson", export_roads_geojson(&dir.join("roads.geojson"), &pkg.roads))?;
         let _ = write!(mesh_summary, " | roads={n_rd}");
     }
 
     if let Some(ref ffield) = pkg.flood
         && (do_export_all || do_export_masks)
     {
-        let p_fl = dir.join("flood_zones.geojson");
-        let n_fl = export_flood_zones_geojson(&p_fl, ffield, pkg.field.scale.world_size_m)
-            .map_err(|e| io_err("write", &p_fl, e))?;
+        let n_fl = check_write(dir, "flood_zones.geojson", export_flood_zones_geojson(&dir.join("flood_zones.geojson"), ffield, pkg.field.scale.world_size_m))?;
         let _ = write!(
             mesh_summary,
             " | flood={}({:.1}%,vol={:.0}m3,contours={n_fl})",
@@ -628,9 +616,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     }
 
     if !pkg.pcg_points.is_empty() || do_export_all {
-        let p_sc = dir.join("scatter.geojson");
-        let n_sc = export_scatter_geojson(&p_sc, &pkg.pcg_points, pkg.field.scale.world_size_m)
-            .map_err(|e| io_err("write", &p_sc, e))?;
+        let n_sc = check_write(dir, "scatter.geojson", export_scatter_geojson(&dir.join("scatter.geojson"), &pkg.pcg_points, pkg.field.scale.world_size_m))?;
         if !pkg.pcg_points.is_empty() {
             let _ = write!(mesh_summary, " | pcg_scatter={n_sc}pts");
         }
@@ -638,14 +624,10 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
 
     if do_volumetric || (do_export_all && !pkg.volumetric_features.is_empty()) {
         let vcfg = VolumetricMeshConfig::default();
-        let p_vglb = dir.join("terrain_volumetric.glb");
-        let p_vobj = dir.join("terrain_volumetric.obj");
-        let vmesh = export_volumetric_glb(&p_vglb, &pkg.field, &pkg.volumetric_features, vcfg)
-            .map_err(|e| io_err("write", &p_vglb, e))?;
+        let vmesh = check_write(dir, "terrain_volumetric.glb", export_volumetric_glb(&dir.join("terrain_volumetric.glb"), &pkg.field, &pkg.volumetric_features, vcfg))?;
         verify_closed_manifold(&vmesh)
             .map_err(|e| format!("volumetric mesh manifold check failed: {e}"))?;
-        export_volumetric_obj(&p_vobj, &pkg.field, &pkg.volumetric_features, vcfg)
-            .map_err(|e| io_err("write", &p_vobj, e))?;
+        check_write(dir, "terrain_volumetric.obj", export_volumetric_obj(&dir.join("terrain_volumetric.obj"), &pkg.field, &pkg.volumetric_features, vcfg))?;
         let _ = write!(
             mesh_summary,
             " | volumetric3d={}tris (closed manifold)",
@@ -714,17 +696,14 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
                 [&ch_r, &ch_g, &ch_b, &ch_a],
                 splatmap_sharpness,
             )?;
-            mesh_summary.push_str(&format!(" | splatmap={} (R+G+B+A=255)", spec.trim()));
+            let _ = write!(mesh_summary, " | splatmap={} (R+G+B+A=255)", spec.trim());
         }
     } else if do_export_all {
-        let p_sp = dir.join("splatmap.png");
-        export_default_splatmap(&p_sp, &pkg.field, &pkg.biomes, splatmap_sharpness)
-            .map_err(|e| io_err("write", &p_sp, e))?;
+        check_write(dir, "splatmap.png", export_default_splatmap(&dir.join("splatmap.png"), &pkg.field, &pkg.biomes, splatmap_sharpness))?;
     }
 
     if do_html {
-        let p_html = dir.join("inspector.html");
-        write_html_inspector(&p_html, &pkg, &report).map_err(|e| io_err("write", &p_html, e))?;
+        check_write(dir, "inspector.html", write_html_inspector(&dir.join("inspector.html"), &pkg, &report))?;
     }
 
     let mut render_summary = String::new();
@@ -755,8 +734,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         } else {
             render_aerial(&pkg.field, &pkg.biomes, acfg)
         };
-        let p_aer = dir.join("aerial.png");
-        write_rgb8_png(&p_aer, rw, rh, &aerial).map_err(|e| io_err("write", &p_aer, e))?;
+        check_write(dir, "aerial.png", write_rgb8_png(&dir.join("aerial.png"), rw, rh, &aerial))?;
 
         let sat_sz = rh.min(1024);
         let sat = render_satellite(
@@ -767,13 +745,11 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
             acfg.sun_elev_deg + 10.0,
             acfg.sun_azimuth_deg,
         );
-        let p_sat = dir.join("satellite.png");
-        write_rgb8_png(&p_sat, sat_sz, sat_sz, &sat).map_err(|e| io_err("write", &p_sat, e))?;
+        check_write(dir, "satellite.png", write_rgb8_png(&dir.join("satellite.png"), sat_sz, sat_sz, &sat))?;
 
         let diag = render_diagnostic(&pkg.field, sat_sz, sat_sz);
         let dw = (sat_sz / 2) * 2;
-        let p_diag = dir.join("diagnostic.png");
-        write_rgb8_png(&p_diag, dw, dw, &diag).map_err(|e| io_err("write", &p_diag, e))?;
+        check_write(dir, "diagnostic.png", write_rgb8_png(&dir.join("diagnostic.png"), dw, dw, &diag))?;
         render_summary = format!(
             " | render={:.1}ms ({rw}x{rh} {})",
             t_ren.elapsed().as_secs_f64() * 1000.0,

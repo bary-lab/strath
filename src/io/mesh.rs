@@ -4,7 +4,6 @@
 use crate::biome::BiomeMap;
 use crate::field::HeightField;
 use crate::io::raster::{encode_albedo_png, encode_normal_map_png, encode_orm_png};
-use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
@@ -40,26 +39,37 @@ impl TerrainMesh {
         if self.indices.is_empty() || !self.indices.len().is_multiple_of(3) {
             return Err("invalid index buffer length".into());
         }
-        let mut edge_counts: HashMap<(u32, u32), u32> = HashMap::with_capacity(self.indices.len());
+        let mut edges: Vec<u64> = Vec::with_capacity(self.indices.len());
         for tri in self.indices.chunks_exact(3) {
             let (a, b, c) = (tri[0], tri[1], tri[2]);
             if a == b || b == c || c == a {
                 return Err(format!("degenerate triangle ({a}, {b}, {c})"));
             }
             for (u, v) in [(a, b), (b, c), (c, a)] {
-                let key = if u < v { (u, v) } else { (v, u) };
-                *edge_counts.entry(key).or_insert(0) += 1;
+                let (lo, hi) = if u < v { (u, v) } else { (v, u) };
+                edges.push(((lo as u64) << 32) | (hi as u64));
             }
         }
+        let mut order: Vec<usize> = (0..edges.len()).collect();
+        crate::parallel::sort_slice_by(&mut order, |&i, &j| edges[i].cmp(&edges[j]));
         let eps = 1e-3;
-        for ((u, v), count) in edge_counts {
+        let mut pos = 0usize;
+        while pos < order.len() {
+            let key = edges[order[pos]];
+            let mut end = pos + 1;
+            while end < order.len() && edges[order[end]] == key {
+                end += 1;
+            }
+            let count = end - pos;
+            pos = end;
             if count == 2 {
                 continue;
             }
+            let u = (key >> 32) as usize;
+            let v = (key & 0xFFFF_FFFF) as usize;
             if count == 1 {
-                // Must lie along one of the 4 outer domain boundaries (u == 0 || u == 1 || v == 0 || v == 1)
-                let uvu = self.uvs[u as usize];
-                let uvv = self.uvs[v as usize];
+                let uvu = self.uvs[u];
+                let uvv = self.uvs[v];
                 let on_same_border = (uvu[0] < eps && uvv[0] < eps)
                     || ((1.0 - uvu[0]).abs() < eps && (1.0 - uvv[0]).abs() < eps)
                     || (uvu[1] < eps && uvv[1] < eps)
@@ -372,165 +382,111 @@ pub fn encode_terrain_usda(
     let mut out = String::with_capacity(
         mesh.positions.len() * 48 + mesh.indices.len() * 8 + 2048,
     );
-    let _ = writeln!(out, "#usda 1.0");
-    let _ = writeln!(out, "(");
-    let _ = writeln!(out, "    defaultPrim = \"TerrainRoot\"");
-    let _ = writeln!(out, "    metersPerUnit = 1.0");
-    let _ = writeln!(out, "    upAxis = \"Y\"");
-    let _ = writeln!(out, ")\n");
-    let _ = writeln!(out, "def Xform \"TerrainRoot\" {{");
-    let _ = writeln!(
-        out,
-        "    def Mesh \"Terrain\" (\n        prepend apiSchemas = [\"MaterialBindingAPI\"]\n    ) {{"
+    out.push_str(
+        "#usda 1.0\n\
+(\n\
+    defaultPrim = \"TerrainRoot\"\n\
+    metersPerUnit = 1.0\n\
+    upAxis = \"Y\"\n\
+)\n\n\
+def Xform \"TerrainRoot\" {\n\
+    def Mesh \"Terrain\" (\n\
+        prepend apiSchemas = [\"MaterialBindingAPI\"]\n\
+    ) {\n\
+        rel material:binding = </TerrainRoot/Looks/TerrainPBR>\n\
+        int[] faceVertexCounts = [",
     );
-    let _ = writeln!(
-        out,
-        "        rel material:binding = </TerrainRoot/Looks/TerrainPBR>"
-    );
-
-    let _ = write!(out, "        int[] faceVertexCounts = [");
     for i in 0..tri_count {
         if i > 0 {
             out.push(',');
         }
         out.push('3');
     }
-    let _ = writeln!(out, "]");
-
-    let _ = write!(out, "        int[] faceVertexIndices = [");
+    out.push_str("]\n        int[] faceVertexIndices = [");
     for (i, &idx) in mesh.indices.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
         let _ = write!(out, "{idx}");
     }
-    let _ = writeln!(out, "]");
-
-    let _ = write!(out, "        point3f[] points = [");
+    out.push_str("]\n        point3f[] points = [");
     for (i, p) in mesh.positions.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
         let _ = write!(out, "({:.3},{:.3},{:.3})", p[0], p[1], p[2]);
     }
-    let _ = writeln!(out, "]");
-
-    let _ = write!(out, "        normal3f[] normals = [");
+    out.push_str("]\n        normal3f[] normals = [");
     for (i, n) in mesh.normals.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
         let _ = write!(out, "({:.4},{:.4},{:.4})", n[0], n[1], n[2]);
     }
-    let _ = writeln!(out, "] ( interpolation = \"vertex\" )");
-
-    let _ = write!(out, "        texCoord2f[] primvars:st = [");
+    out.push_str("] ( interpolation = \"vertex\" )\n        texCoord2f[] primvars:st = [");
     for (i, uv) in mesh.uvs.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
         let _ = write!(out, "({:.5},{:.5})", uv[0], uv[1]);
     }
-    let _ = writeln!(out, "] ( interpolation = \"vertex\" )");
-
-    let _ = writeln!(out, "        uniform token subdivisionScheme = \"none\"");
-    let _ = writeln!(out, "    }}");
-    let _ = writeln!(out);
-    let _ = writeln!(out, "    def Scope \"Looks\" {{");
-    let _ = writeln!(out, "        def Material \"TerrainPBR\" {{");
-    let _ = writeln!(
+    let _ = write!(
         out,
-        "            token outputs:surface.connect = </TerrainRoot/Looks/TerrainPBR/PreviewSurface.outputs:surface>"
+        "] ( interpolation = \"vertex\" )\n\
+        uniform token subdivisionScheme = \"none\"\n\
+    }}\n\n\
+    def Scope \"Looks\" {{\n\
+        def Material \"TerrainPBR\" {{\n\
+            token outputs:surface.connect = </TerrainRoot/Looks/TerrainPBR/PreviewSurface.outputs:surface>\n\n\
+            def Shader \"PreviewSurface\" {{\n\
+                uniform token info:id = \"UsdPreviewSurface\"\n\
+                color3f inputs:diffuseColor.connect = </TerrainRoot/Looks/TerrainPBR/AlbedoTex.outputs:rgb>\n\
+                normal3f inputs:normal.connect = </TerrainRoot/Looks/TerrainPBR/NormalTex.outputs:rgb>\n\
+                float inputs:occlusion.connect = </TerrainRoot/Looks/TerrainPBR/OrmTex.outputs:r>\n\
+                float inputs:roughness.connect = </TerrainRoot/Looks/TerrainPBR/OrmTex.outputs:g>\n\
+                float inputs:metallic = 0\n\
+                token outputs:surface\n\
+            }}\n\n\
+            def Shader \"STReader\" {{\n\
+                uniform token info:id = \"UsdPrimvarReader_float2\"\n\
+                token inputs:varname = \"st\"\n\
+                float2 outputs:result\n\
+            }}\n\n\
+            def Shader \"AlbedoTex\" {{\n\
+                uniform token info:id = \"UsdUVTexture\"\n\
+                asset inputs:file = @{albedo_rel}@\n\
+                token inputs:sourceColorSpace = \"sRGB\"\n\
+                float2 inputs:st.connect = </TerrainRoot/Looks/TerrainPBR/STReader.outputs:result>\n\
+                token inputs:wrapS = \"clamp\"\n\
+                token inputs:wrapT = \"clamp\"\n\
+                float3 outputs:rgb\n\
+            }}\n\n\
+            def Shader \"NormalTex\" {{\n\
+                uniform token info:id = \"UsdUVTexture\"\n\
+                asset inputs:file = @{normal_rel}@\n\
+                token inputs:sourceColorSpace = \"raw\"\n\
+                float4 inputs:scale = (2, 2, 2, 1)\n\
+                float4 inputs:bias = (-1, -1, -1, 0)\n\
+                float2 inputs:st.connect = </TerrainRoot/Looks/TerrainPBR/STReader.outputs:result>\n\
+                token inputs:wrapS = \"clamp\"\n\
+                token inputs:wrapT = \"clamp\"\n\
+                float3 outputs:rgb\n\
+            }}\n\n\
+            def Shader \"OrmTex\" {{\n\
+                uniform token info:id = \"UsdUVTexture\"\n\
+                asset inputs:file = @{orm_rel}@\n\
+                token inputs:sourceColorSpace = \"raw\"\n\
+                float2 inputs:st.connect = </TerrainRoot/Looks/TerrainPBR/STReader.outputs:result>\n\
+                token inputs:wrapS = \"clamp\"\n\
+                token inputs:wrapT = \"clamp\"\n\
+                float outputs:r\n\
+                float outputs:g\n\
+                float outputs:b\n\
+            }}\n\
+        }}\n\
+    }}\n\
+}}\n"
     );
-    let _ = writeln!(out);
-    let _ = writeln!(out, "            def Shader \"PreviewSurface\" {{");
-    let _ = writeln!(
-        out,
-        "                uniform token info:id = \"UsdPreviewSurface\""
-    );
-    let _ = writeln!(
-        out,
-        "                color3f inputs:diffuseColor.connect = </TerrainRoot/Looks/TerrainPBR/AlbedoTex.outputs:rgb>"
-    );
-    let _ = writeln!(
-        out,
-        "                normal3f inputs:normal.connect = </TerrainRoot/Looks/TerrainPBR/NormalTex.outputs:rgb>"
-    );
-    let _ = writeln!(
-        out,
-        "                float inputs:occlusion.connect = </TerrainRoot/Looks/TerrainPBR/OrmTex.outputs:r>"
-    );
-    let _ = writeln!(
-        out,
-        "                float inputs:roughness.connect = </TerrainRoot/Looks/TerrainPBR/OrmTex.outputs:g>"
-    );
-    let _ = writeln!(out, "                float inputs:metallic = 0");
-    let _ = writeln!(out, "                token outputs:surface");
-    let _ = writeln!(out, "            }}");
-    let _ = writeln!(out);
-    let _ = writeln!(out, "            def Shader \"STReader\" {{");
-    let _ = writeln!(
-        out,
-        "                uniform token info:id = \"UsdPrimvarReader_float2\""
-    );
-    let _ = writeln!(out, "                token inputs:varname = \"st\"");
-    let _ = writeln!(out, "                float2 outputs:result");
-    let _ = writeln!(out, "            }}");
-    let _ = writeln!(out);
-    let _ = writeln!(out, "            def Shader \"AlbedoTex\" {{");
-    let _ = writeln!(out, "                uniform token info:id = \"UsdUVTexture\"");
-    let _ = writeln!(out, "                asset inputs:file = @{albedo_rel}@");
-    let _ = writeln!(
-        out,
-        "                token inputs:sourceColorSpace = \"sRGB\""
-    );
-    let _ = writeln!(
-        out,
-        "                float2 inputs:st.connect = </TerrainRoot/Looks/TerrainPBR/STReader.outputs:result>"
-    );
-    let _ = writeln!(out, "                token inputs:wrapS = \"clamp\"");
-    let _ = writeln!(out, "                token inputs:wrapT = \"clamp\"");
-    let _ = writeln!(out, "                float3 outputs:rgb");
-    let _ = writeln!(out, "            }}");
-    let _ = writeln!(out);
-    let _ = writeln!(out, "            def Shader \"NormalTex\" {{");
-    let _ = writeln!(out, "                uniform token info:id = \"UsdUVTexture\"");
-    let _ = writeln!(out, "                asset inputs:file = @{normal_rel}@");
-    let _ = writeln!(
-        out,
-        "                token inputs:sourceColorSpace = \"raw\""
-    );
-    let _ = writeln!(out, "                float4 inputs:scale = (2, 2, 2, 1)");
-    let _ = writeln!(out, "                float4 inputs:bias = (-1, -1, -1, 0)");
-    let _ = writeln!(
-        out,
-        "                float2 inputs:st.connect = </TerrainRoot/Looks/TerrainPBR/STReader.outputs:result>"
-    );
-    let _ = writeln!(out, "                token inputs:wrapS = \"clamp\"");
-    let _ = writeln!(out, "                token inputs:wrapT = \"clamp\"");
-    let _ = writeln!(out, "                float3 outputs:rgb");
-    let _ = writeln!(out, "            }}");
-    let _ = writeln!(out);
-    let _ = writeln!(out, "            def Shader \"OrmTex\" {{");
-    let _ = writeln!(out, "                uniform token info:id = \"UsdUVTexture\"");
-    let _ = writeln!(out, "                asset inputs:file = @{orm_rel}@");
-    let _ = writeln!(
-        out,
-        "                token inputs:sourceColorSpace = \"raw\""
-    );
-    let _ = writeln!(
-        out,
-        "                float2 inputs:st.connect = </TerrainRoot/Looks/TerrainPBR/STReader.outputs:result>"
-    );
-    let _ = writeln!(out, "                token inputs:wrapS = \"clamp\"");
-    let _ = writeln!(out, "                token inputs:wrapT = \"clamp\"");
-    let _ = writeln!(out, "                float outputs:r");
-    let _ = writeln!(out, "                float outputs:g");
-    let _ = writeln!(out, "                float outputs:b");
-    let _ = writeln!(out, "            }}");
-    let _ = writeln!(out, "        }}");
-    let _ = writeln!(out, "    }}");
-    let _ = writeln!(out, "}}");
     out
 }
 
