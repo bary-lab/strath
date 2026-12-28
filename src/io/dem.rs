@@ -328,6 +328,9 @@ pub fn parse_geotiff_bytes(bytes: &[u8]) -> Result<DemGrid, String> {
     }
     let ifd_off = rd_u32(4)? as usize;
     let entry_count = rd_u16(ifd_off)? as usize;
+    if entry_count == 0 || entry_count > 4096 {
+        return Err(format!("invalid TIFF IFD entry count {entry_count}"));
+    }
 
     let mut width = 0usize;
     let mut height = 0usize;
@@ -447,7 +450,7 @@ pub fn parse_geotiff_bytes(bytes: &[u8]) -> Result<DemGrid, String> {
     let mut samples = Vec::with_capacity(n);
     let mut valid_mask = Vec::with_capacity(n);
     let mut min_valid = f32::INFINITY;
-    let mut any_invalid = false;
+    let mut nodata_repaired = 0usize;
 
     for i in 0..n {
         let p = &raw_pixels[i * stride..i * stride + bps_bytes];
@@ -495,12 +498,21 @@ pub fn parse_geotiff_bytes(bytes: &[u8]) -> Result<DemGrid, String> {
 
         let is_nd = !val.is_finite()
             || gdal_nodata
-                .map(|nd| (val - nd).abs() <= 1e-4 * nd.abs().max(1.0))
+                .map(|nd| {
+                    let cmp = if sample_format == 1 && bits_per_sample == 16 && nd > 1.0 {
+                        nd / 65535.0
+                    } else if sample_format == 1 && bits_per_sample == 8 && nd > 1.0 {
+                        nd / 255.0
+                    } else {
+                        nd
+                    };
+                    (val - cmp).abs() <= 1e-4 * cmp.abs().max(1.0)
+                })
                 .unwrap_or(false);
         if is_nd {
             samples.push(0.0);
             valid_mask.push(false);
-            any_invalid = true;
+            nodata_repaired += 1;
         } else {
             samples.push(val);
             valid_mask.push(true);
@@ -510,7 +522,7 @@ pub fn parse_geotiff_bytes(bytes: &[u8]) -> Result<DemGrid, String> {
         }
     }
 
-    if any_invalid {
+    if nodata_repaired > 0 {
         fill_nodata_holes(&mut samples, &mut valid_mask, width, height, min_valid);
     }
 
@@ -522,7 +534,7 @@ pub fn parse_geotiff_bytes(bytes: &[u8]) -> Result<DemGrid, String> {
         cell_size_m,
         xll: None,
         yll: None,
-        nodata_repaired: 0,
+        nodata_repaired,
     })
 }
 
@@ -822,6 +834,40 @@ pub fn import_png_file(
     import_png_bytes(hf, &bytes, cfg)
 }
 
+/// Decodes an in-memory Baseline GeoTIFF (`Float32` / `Float64` / `UInt16` / `Int16` / `UInt8`,
+/// Little-Endian `II` or Big-Endian `MM`), repairs `GDAL_NODATA` holes, optionally restores
+/// `hf.scale.world_size_m` from `ModelPixelScaleTag (33550)`, and resamples into `hf`.
+/// Zero file I/O (WASM-safe).
+pub fn import_geotiff_bytes(
+    hf: &mut HeightField,
+    bytes: &[u8],
+    cfg: &DemImportConfig,
+    sync_world_scale: bool,
+) -> Result<DemGrid, String> {
+    let grid = parse_geotiff_bytes(bytes)?;
+    if sync_world_scale && let Some(cs) = grid.cell_size_m {
+        let span = cs * (grid.width.max(grid.height).saturating_sub(1)).max(1) as f32;
+        if span.is_finite() && span >= 16.0 {
+            hf.scale.world_size_m = span;
+        }
+    }
+    apply_dem_to_heightfield(hf, &grid, cfg);
+    Ok(grid)
+}
+
+/// Loads a Baseline GeoTIFF (`.tif` / `.tiff`) file from disk, repairs `GDAL_NODATA` holes,
+/// optionally restores physical scale from `ModelPixelScaleTag (33550)`, and resamples into `hf`.
+pub fn import_geotiff_file(
+    hf: &mut HeightField,
+    path: &Path,
+    cfg: &DemImportConfig,
+    sync_world_scale: bool,
+) -> Result<DemGrid, String> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("failed to read GeoTIFF `{}`: {e}", path.display()))?;
+    import_geotiff_bytes(hf, &bytes, cfg, sync_world_scale)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1084,6 +1130,115 @@ NODATA_value -9999
         assert!(import_r16_bytes(&mut dst_be, &[0u8; 20], &cfg).is_err()); // 10 samples not square
         assert!(import_png_bytes(&mut dst_be, b"NOT_A_PNG_FILE", &cfg).is_err());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn geotiff_f32_and_be_u16_import_closed_loop_within_1e4_syncs_scale_and_repairs_nodata() {
+        use crate::io::raster::write_geotiff;
+
+        // 1. Float32 GeoTIFF roundtrip via write_geotiff -> import_geotiff_file with sync_scale=true
+        let scale = WorldScale {
+            world_size_m: 1890.0, // 64x64 => cell_m = 30.0m exact
+            max_elevation_m: 1500.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let mut src = HeightField::new(64, 64, scale);
+        for y in 0..64 {
+            for x in 0..64 {
+                let u = x as f32 / 63.0;
+                let v = y as f32 / 63.0;
+                let i = src.idx(x, y);
+                src.bedrock[i] = -25.5 + 840.25 * u + 412.75 * v + 60.0 * (u * 5.0).sin() * (v * 4.0).cos();
+            }
+        }
+        let dir = std::env::temp_dir().join("strath_geotiff_v3523_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tif_path = dir.join("world_f32.tif");
+        write_geotiff(&tif_path, &src).unwrap();
+
+        let mut dst = HeightField::new(64, 64, WorldScale::default());
+        let grid = import_geotiff_file(&mut dst, &tif_path, &DemImportConfig::default(), true).unwrap();
+        assert_eq!((grid.width, grid.height), (64, 64));
+        assert!(grid.is_metric);
+        assert!(
+            (dst.scale.world_size_m - 1890.0).abs() < 1e-3,
+            "sync_scale must restore 1890.0m world size, got {}",
+            dst.scale.world_size_m
+        );
+        let mut max_err = 0.0f32;
+        for i in 0..src.len() {
+            max_err = max_err.max((src.bedrock[i] - dst.bedrock[i]).abs());
+        }
+        assert!(
+            max_err < 1e-4,
+            "Float32 GeoTIFF roundtrip max error {max_err:.6}m exceeds 1e-4m"
+        );
+
+        // 2. Synthesize a Big-Endian (`MM`) UInt16 GeoTIFF with GDAL_NODATA (65535) & ModelPixelScaleTag (25m)
+        let w = 4usize;
+        let h = 4usize;
+        let mut be = Vec::new();
+        be.extend_from_slice(b"MM");
+        be.extend_from_slice(&42u16.to_be_bytes());
+        be.extend_from_slice(&8u32.to_be_bytes()); // IFD at offset 8
+        let entries: u16 = 9;
+        be.extend_from_slice(&entries.to_be_bytes());
+        let extra_off = 8 + 2 + (entries as usize) * 12 + 4; // 122
+        let scale_off = extra_off as u32; // 24 bytes (3 f64)
+        let nodata_str = b"65535\0"; // 6 bytes
+        let nodata_off = scale_off + 24;
+        let pixel_off = nodata_off + nodata_str.len() as u32;
+        let push_entry = |buf: &mut Vec<u8>, tag: u16, ty: u16, count: u32, val: u32| {
+            buf.extend_from_slice(&tag.to_be_bytes());
+            buf.extend_from_slice(&ty.to_be_bytes());
+            buf.extend_from_slice(&count.to_be_bytes());
+            if ty == 3 && count == 1 {
+                buf.extend_from_slice(&(val as u16).to_be_bytes());
+                buf.extend_from_slice(&0u16.to_be_bytes());
+            } else {
+                buf.extend_from_slice(&val.to_be_bytes());
+            }
+        };
+        push_entry(&mut be, 256, 4, 1, w as u32);
+        push_entry(&mut be, 257, 4, 1, h as u32);
+        push_entry(&mut be, 258, 3, 1, 16);
+        push_entry(&mut be, 259, 3, 1, 1);
+        push_entry(&mut be, 273, 4, 1, pixel_off);
+        push_entry(&mut be, 277, 3, 1, 1);
+        push_entry(&mut be, 279, 4, 1, (w * h * 2) as u32);
+        push_entry(&mut be, 33550, 12, 3, scale_off);
+        push_entry(&mut be, 42113, 2, nodata_str.len() as u32, nodata_off);
+        be.extend_from_slice(&0u32.to_be_bytes()); // next IFD
+        for v in [25.0f64, 25.0, 0.0] {
+            be.extend_from_slice(&v.to_be_bytes());
+        }
+        be.extend_from_slice(nodata_str);
+        for y in 0..h {
+            for x in 0..w {
+                let q: u16 = if x == 1 && y == 1 { 65535 } else { 32768 };
+                be.extend_from_slice(&q.to_be_bytes());
+            }
+        }
+        let mut dst_be = HeightField::new(8, 8, WorldScale::default());
+        let cfg_u16 = DemImportConfig {
+            min_elevation_m: Some(0.0),
+            max_elevation_m: Some(1000.0),
+            ..DemImportConfig::default()
+        };
+        let gbe = import_geotiff_bytes(&mut dst_be, &be, &cfg_u16, true).unwrap();
+        assert_eq!(gbe.nodata_repaired, 1);
+        assert!((dst_be.scale.world_size_m - 75.0).abs() < 1e-3);
+        assert_eq!(dst_be.count_non_finite(), 0);
+        for &z in &dst_be.bedrock {
+            assert!((z - 500.0).abs() < 0.05, "repaired UInt16 void must stay ~500m, got {z}");
+        }
+
+        // 3. Corrupt / truncated / non-TIFF inputs return clean Err with zero panics
+        assert!(import_geotiff_bytes(&mut dst_be, b"NOT_A_TIFF", &cfg_u16, false).is_err());
+        assert!(import_geotiff_bytes(&mut dst_be, b"II\x2a\x00\x08\x00\x00\x00\x00\x00", &cfg_u16, false).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

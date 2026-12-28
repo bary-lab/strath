@@ -1191,6 +1191,179 @@ pub fn mask_viewshed(hf: &HeightField, cfg: ViewshedConfig) -> MaskField {
     }
 }
 
+/// Aggregation mode for multi-observer 3D viewshed analysis (`mask_viewshed_multi`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MultiViewshedMode {
+    /// Binary union coverage: `1.0` if visible from at least one observer, else `0.0`.
+    Union,
+    /// Normalized overlap density: `visible_observer_count / total_observers` in `[0.0, 1.0]`.
+    Count,
+}
+
+impl MultiViewshedMode {
+    pub fn from_str_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "union" | "any" | "coverage" => Some(Self::Union),
+            "count" | "overlap" | "redundancy" => Some(Self::Count),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Union => "union",
+            Self::Count => "count",
+        }
+    }
+}
+
+/// Configuration for multi-tower 3D viewshed coverage & blind-spot analysis (`mask_viewshed_multi`).
+#[derive(Debug, Clone)]
+pub struct MultiViewshedConfig {
+    /// Observer positions (`[0, 1]` UV or `> 1.0` physical meters; `1..=64` observers).
+    pub observers_uv: Vec<[f32; 2]>,
+    /// Observer tower height above ground in meters (default `30.0`).
+    pub observer_height_m: f32,
+    /// Target / receiver height above ground in meters (default `2.0`).
+    pub target_height_m: f32,
+    /// Maximum line-of-sight range per tower in meters (`<= 0` = unlimited; default `2000.0`).
+    pub radius_m: f32,
+    /// Aggregation output mode (`Union` or `Count`).
+    pub mode: MultiViewshedMode,
+}
+
+impl Default for MultiViewshedConfig {
+    fn default() -> Self {
+        Self {
+            observers_uv: vec![[0.2, 0.2], [0.8, 0.8]],
+            observer_height_m: 30.0,
+            target_height_m: 2.0,
+            radius_m: 2000.0,
+            mode: MultiViewshedMode::Union,
+        }
+    }
+}
+
+/// Multi-observer 3D viewshed coverage, blind-spot, and redundancy overlap field.
+#[derive(Debug, Clone)]
+pub struct MultiViewshedField {
+    pub width: usize,
+    pub height: usize,
+    pub mode: MultiViewshedMode,
+    pub observers: usize,
+    /// Exact count of observers with unobstructed line-of-sight to each cell.
+    pub counts: Vec<u16>,
+    /// Normalized `[0.0, 1.0]` output mask according to `mode`.
+    pub values: Vec<f32>,
+    /// Percentage of terrain cells covered by at least 1 observer (`0.0..=100.0`).
+    pub coverage_pct: f32,
+    /// Percentage of terrain cells in complete blind spot (`100.0 - coverage_pct`).
+    pub blind_spot_pct: f32,
+    /// Percentage of terrain cells covered by `>= 2` observers (redundant overlap zone).
+    pub overlap_pct: f32,
+}
+
+/// Computes multi-observer joint 3D viewshed coverage, blind spots, and multi-tower overlap.
+#[inline(never)]
+pub fn compute_viewshed_multi(
+    hf: &HeightField,
+    cfg: &MultiViewshedConfig,
+) -> Result<MultiViewshedField, String> {
+    if cfg.observers_uv.is_empty() {
+        return Err("mask_viewshed_multi requires at least 1 observer point".into());
+    }
+    if cfg.observers_uv.len() > 64 {
+        return Err("mask_viewshed_multi supports at most 64 observers".into());
+    }
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    let world = hf.scale.world_size_m.max(1.0);
+    let mut counts = vec![0u16; n];
+    let obs_count = cfg.observers_uv.len();
+
+    for &[ox, oy] in &cfg.observers_uv {
+        if !ox.is_finite() || !oy.is_finite() {
+            return Err("mask_viewshed_multi observer coordinate must be finite".into());
+        }
+        let u = if (0.0..=1.0).contains(&ox) {
+            ox
+        } else {
+            (ox / world).clamp(0.0, 1.0)
+        };
+        let v = if (0.0..=1.0).contains(&oy) {
+            oy
+        } else {
+            (oy / world).clamp(0.0, 1.0)
+        };
+        let vf = compute_viewshed(
+            hf,
+            ViewshedConfig {
+                observer_uv: [u, v],
+                observer_height_m: cfg.observer_height_m,
+                target_height_m: cfg.target_height_m,
+                radius_m: cfg.radius_m,
+            },
+        );
+        for (dst, &vis) in counts.iter_mut().zip(vf.visibility.iter()) {
+            if vis > 0.5 {
+                *dst = dst.saturating_add(1);
+            }
+        }
+    }
+
+    let inv_obs = 1.0 / obs_count as f32;
+    let mut values = Vec::with_capacity(n);
+    let mut covered = 0usize;
+    let mut overlap = 0usize;
+    for &c in &counts {
+        if c >= 1 {
+            covered += 1;
+        }
+        if c >= 2 {
+            overlap += 1;
+        }
+        let val = match cfg.mode {
+            MultiViewshedMode::Union => {
+                if c >= 1 { 1.0 } else { 0.0 }
+            }
+            MultiViewshedMode::Count => (c as f32 * inv_obs).clamp(0.0, 1.0),
+        };
+        values.push(val);
+    }
+
+    let total = n.max(1) as f32;
+    let coverage_pct = (covered as f32 * 100.0) / total;
+    let blind_spot_pct = (100.0 - coverage_pct).max(0.0);
+    let overlap_pct = (overlap as f32 * 100.0) / total;
+
+    Ok(MultiViewshedField {
+        width: w,
+        height: h,
+        mode: cfg.mode,
+        observers: obs_count,
+        counts,
+        values,
+        coverage_pct,
+        blind_spot_pct,
+        overlap_pct,
+    })
+}
+
+/// Procedural selector computing a `[0.0, 1.0]` multi-observer 3D viewshed mask (`Union` or `Count`).
+pub fn mask_viewshed_multi(
+    hf: &HeightField,
+    cfg: &MultiViewshedConfig,
+) -> Result<(MaskField, MultiViewshedField), String> {
+    let field = compute_viewshed_multi(hf, cfg)?;
+    let mask = MaskField {
+        width: field.width,
+        height: field.height,
+        values: field.values.clone(),
+    };
+    Ok((mask, field))
+}
+
 /// Configuration for the geotechnical Infinite-Slope Landslide Factor-of-Safety model (`mask_landslide`).
 #[derive(Debug, Clone, Copy)]
 pub struct LandslideConfig {
@@ -4697,5 +4870,135 @@ mod tests {
         assert!(f_prof.curv[32 * 65 + 42] > 1e-4 && f_plan.curv[32 * 65 + 42] > 1e-4);
         assert!(m_prof.values.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
         assert!(m_plan.values.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+    }
+
+    #[test]
+    fn multi_viewshed_dual_towers_overcome_ridge_blind_spot_and_map_overlap() {
+        let scale = WorldScale {
+            world_size_m: 1280.0, // 65x65 => cell_m = 20m
+            max_elevation_m: 500.0,
+            sea_level_m: -50.0,
+            tileable: false,
+        };
+        // Flat plain at 100m with a tall central North-South blocking ridge along x = 32 (height 260m)
+        let mut hf = HeightField::new(65, 65, scale);
+        for y in 0..65 {
+            for x in 0..65 {
+                let dx = (x as f32 - 32.0).abs();
+                let ridge = if dx < 4.0 {
+                    160.0 * (1.0 - dx / 4.0)
+                } else {
+                    0.0
+                };
+                let i = hf.idx(x, y);
+                hf.bedrock[i] = 100.0 + ridge;
+            }
+        }
+
+        let single_w = compute_viewshed_multi(
+            &hf,
+            &MultiViewshedConfig {
+                observers_uv: vec![[0.15, 0.5]],
+                observer_height_m: 25.0,
+                target_height_m: 2.0,
+                radius_m: 2000.0,
+                mode: MultiViewshedMode::Union,
+            },
+        )
+        .unwrap();
+        let single_e = compute_viewshed_multi(
+            &hf,
+            &MultiViewshedConfig {
+                observers_uv: vec![[0.85, 0.5]],
+                observer_height_m: 25.0,
+                target_height_m: 2.0,
+                radius_m: 2000.0,
+                mode: MultiViewshedMode::Union,
+            },
+        )
+        .unwrap();
+        let dual_union = compute_viewshed_multi(
+            &hf,
+            &MultiViewshedConfig {
+                observers_uv: vec![[0.15, 0.5], [0.85, 0.5]],
+                observer_height_m: 25.0,
+                target_height_m: 2.0,
+                radius_m: 2000.0,
+                mode: MultiViewshedMode::Union,
+            },
+        )
+        .unwrap();
+        let dual_count = compute_viewshed_multi(
+            &hf,
+            &MultiViewshedConfig {
+                observers_uv: vec![[0.15, 0.5], [0.85, 0.5]],
+                observer_height_m: 25.0,
+                target_height_m: 2.0,
+                radius_m: 2000.0,
+                mode: MultiViewshedMode::Count,
+            },
+        )
+        .unwrap();
+
+        assert!(
+            single_w.coverage_pct < 70.0 && single_e.coverage_pct < 70.0,
+            "single tower must suffer shadow blind spot behind ridge: W={:.1}% E={:.1}%",
+            single_w.coverage_pct,
+            single_e.coverage_pct
+        );
+        assert!(
+            dual_union.coverage_pct > single_w.coverage_pct + 25.0
+                && dual_union.coverage_pct > single_e.coverage_pct + 25.0
+                && dual_union.coverage_pct > 95.0,
+            "dual-tower union ({:.1}%) must eliminate ridge blind spot",
+            dual_union.coverage_pct
+        );
+        assert!((dual_union.coverage_pct + dual_union.blind_spot_pct - 100.0).abs() < 1e-3);
+        // Ridge crest at (32, 32) is visible to BOTH towers => count == 2, normalized == 1.0
+        let crest = 32 * 65 + 32;
+        let west_flank = 32 * 65 + 10;
+        let east_flank = 32 * 65 + 54;
+        assert_eq!(dual_count.counts[crest], 2);
+        assert!((dual_count.values[crest] - 1.0).abs() < 1e-5);
+        assert_eq!(dual_count.counts[west_flank], 1);
+        assert_eq!(dual_count.counts[east_flank], 1);
+        assert!((dual_count.values[west_flank] - 0.5).abs() < 1e-5);
+        assert!(dual_count.overlap_pct > 1.0);
+    }
+
+    #[test]
+    fn multi_viewshed_rejects_empty_observers_and_supports_metric_coords() {
+        let scale = WorldScale {
+            world_size_m: 1000.0,
+            max_elevation_m: 500.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let mut hf = HeightField::new(33, 33, scale);
+        hf.bedrock.fill(50.0);
+        assert!(
+            compute_viewshed_multi(
+                &hf,
+                &MultiViewshedConfig {
+                    observers_uv: vec![],
+                    ..MultiViewshedConfig::default()
+                },
+            )
+            .is_err()
+        );
+        let res = compute_viewshed_multi(
+            &hf,
+            &MultiViewshedConfig {
+                observers_uv: vec![[250.0, 500.0], [750.0, 500.0]],
+                observer_height_m: 20.0,
+                target_height_m: 0.0,
+                radius_m: 2000.0,
+                mode: MultiViewshedMode::Count,
+            },
+        )
+        .unwrap();
+        assert_eq!(res.observers, 2);
+        assert!((res.coverage_pct - 100.0).abs() < 1e-3);
+        assert!((res.overlap_pct - 100.0).abs() < 1e-3);
     }
 }

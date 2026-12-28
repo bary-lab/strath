@@ -21,8 +21,8 @@ use crate::hydrology::{
     apply_river_meander, solve_hydrology,
 };
 use crate::io::dem::{
-    DemFormat, DemImportConfig, import_dem_file, import_esri_asc_file, import_png_file,
-    import_r16_file,
+    DemFormat, DemImportConfig, import_dem_file, import_esri_asc_file, import_geotiff_file,
+    import_png_file, import_r16_file,
 };
 use crate::io::geojson::{
     GeoCoordSpace, GeoJsonImportConfig, GeoJsonMode, import_geojson_file,
@@ -36,13 +36,14 @@ use crate::level::{
 use crate::mask::{
     CurvatureKind, CurvatureMode, CurvatureZtConfig, CurvatureZtField, FloodConfig, FloodField,
     FloodMode, GeomorphonConfig, InsolationConfig, InsolationField, LandslideConfig, MaskCombineOp,
-    MaskRegister, OpennessConfig, OpennessField, OpennessMode, RusleConfig, RusleField,
-    SnowDriftConfig, SolarSeason, SvfConfig, SvfField, TpiConfig, TpiField, TpiMode, TwiConfig,
-    TwiField, ViewshedConfig, WildfireConfig, WildfireField, WindExposureConfig, WindExposureField,
-    apply_hardness_mask, mask_blur, mask_cavity, mask_combine, mask_curvature, mask_curvature_zt,
-    mask_flood, mask_flow, mask_height, mask_insolation_with_config, mask_landform, mask_landslide,
-    mask_openness, mask_slope, mask_snow_drift, mask_soil_erosion, mask_svf, mask_tpi, mask_twi,
-    mask_viewshed, mask_watershed, mask_wildfire, mask_wind_exposure,
+    MaskRegister, MultiViewshedConfig, MultiViewshedField, MultiViewshedMode, OpennessConfig,
+    OpennessField, OpennessMode, RusleConfig, RusleField, SnowDriftConfig, SolarSeason, SvfConfig,
+    SvfField, TpiConfig, TpiField, TpiMode, TwiConfig, TwiField, ViewshedConfig, WildfireConfig,
+    WildfireField, WindExposureConfig, WindExposureField, apply_hardness_mask, mask_blur,
+    mask_cavity, mask_combine, mask_curvature, mask_curvature_zt, mask_flood, mask_flow,
+    mask_height, mask_insolation_with_config, mask_landform, mask_landslide, mask_openness,
+    mask_slope, mask_snow_drift, mask_soil_erosion, mask_svf, mask_tpi, mask_twi, mask_viewshed,
+    mask_viewshed_multi, mask_watershed, mask_wildfire, mask_wind_exposure,
 };
 use crate::noise::FractalParams;
 use crate::tectonics::{
@@ -137,6 +138,8 @@ pub struct TerrainPackage {
     pub openness: Option<OpennessField>,
     /// Optional Zevenbergen & Thorne (1987) 2nd-order differential curvature (`mask_curvature` / `mask_curvature_zt`) metrics.
     pub curvature_zt: Option<CurvatureZtField>,
+    /// Optional multi-observer 3D viewshed coverage & overlap (`mask_viewshed_multi`) metrics.
+    pub multi_viewshed: Option<MultiViewshedField>,
     pub theme: BiomeTheme,
     pub backend_name: String,
     pub used_gpu: bool,
@@ -354,65 +357,55 @@ fn get_opt_usize(args: &HashMap<String, String>, key: &str) -> Option<usize> {
     args.get(key).and_then(|s| s.parse::<usize>().ok())
 }
 
-fn parse_spline_points(spec: &str) -> Result<Vec<[f32; 2]>, String> {
-    let mut pts = Vec::new();
-    for pair in spec.split(';') {
-        let p = pair.trim();
-        if p.is_empty() {
-            continue;
-        }
-        let (us, vs) = p
-            .split_once(',')
-            .ok_or_else(|| format!("invalid spline point `{p}` (expected u,v)"))?;
-        let u = us
-            .trim()
-            .parse::<f32>()
-            .map_err(|e| format!("invalid spline u `{us}`: {e}"))?;
-        let v = vs
-            .trim()
-            .parse::<f32>()
-            .map_err(|e| format!("invalid spline v `{vs}`: {e}"))?;
-        pts.push([u, v]);
-    }
-    if pts.len() < 2 {
-        return Err("flatten_spline requires at least 2 `u,v` points separated by `;`".into());
-    }
-    Ok(pts)
-}
-
-fn parse_corridor_points(spec: &str) -> Result<Vec<[f32; 2]>, String> {
+#[inline(never)]
+fn parse_point_list(spec: &str, min_pts: usize, op: &str) -> Result<Vec<[f32; 2]>, String> {
     let trimmed = spec.trim();
+    let mut pts = Vec::new();
     if trimmed.starts_with('[') {
         let val = crate::json::parse_json(trimmed)
-            .map_err(|e| format!("invalid carve_corridor JSON points: {e}"))?;
+            .map_err(|e| format!("invalid {op} JSON points: {e}"))?;
         let arr = val
             .as_array()
-            .ok_or_else(|| "carve_corridor `points` must be a JSON array of [x,y] pairs".to_string())?;
-        let mut pts = Vec::with_capacity(arr.len());
+            .ok_or_else(|| format!("{op} `points` must be a JSON array of [x,y] pairs"))?;
         for item in arr {
             let pair = item
                 .as_array()
-                .ok_or_else(|| "each carve_corridor point must be a [x,y] array".to_string())?;
+                .ok_or_else(|| format!("each {op} point must be a [x,y] array"))?;
             if pair.len() < 2 {
-                return Err("each carve_corridor point must contain at least 2 coordinates".into());
+                return Err(format!("each {op} point must contain at least 2 coordinates"));
             }
             let x = pair[0]
                 .as_f64()
-                .ok_or_else(|| "carve_corridor point x must be numeric".to_string())?
-                as f32;
+                .ok_or_else(|| format!("{op} point x must be numeric"))? as f32;
             let y = pair[1]
                 .as_f64()
-                .ok_or_else(|| "carve_corridor point y must be numeric".to_string())?
-                as f32;
+                .ok_or_else(|| format!("{op} point y must be numeric"))? as f32;
             pts.push([x, y]);
         }
-        if pts.len() < 2 {
-            return Err("carve_corridor requires at least 2 points".into());
-        }
-        Ok(pts)
     } else {
-        parse_spline_points(trimmed)
+        for pair in trimmed.split(';') {
+            let p = pair.trim();
+            if p.is_empty() {
+                continue;
+            }
+            let (us, vs) = p
+                .split_once(',')
+                .ok_or_else(|| format!("invalid {op} point `{p}` (expected x,y)"))?;
+            let u = us
+                .trim()
+                .parse::<f32>()
+                .map_err(|e| format!("invalid {op} x `{us}`: {e}"))?;
+            let v = vs
+                .trim()
+                .parse::<f32>()
+                .map_err(|e| format!("invalid {op} y `{vs}`: {e}"))?;
+            pts.push([u, v]);
+        }
     }
+    if pts.len() < min_pts {
+        return Err(format!("{op} requires at least {min_pts} point(s)"));
+    }
+    Ok(pts)
 }
 
 #[inline(never)]
@@ -511,6 +504,7 @@ pub fn execute_pipeline(
     let mut svf: Option<SvfField> = None;
     let mut openness: Option<OpennessField> = None;
     let mut curvature_zt: Option<CurvatureZtField> = None;
+    let mut multi_viewshed: Option<MultiViewshedField> = None;
     let mut used_gpu = false;
     let mut stage_timings_ms = Vec::new();
 
@@ -816,6 +810,33 @@ pub fn execute_pipeline(
                     radius_m: get_f32(&st.args, "radius", d.radius_m),
                 };
                 masks.insert(out_name, mask_viewshed(&hf, cfg));
+            }
+            "mask_viewshed_multi" => {
+                let out_name = arg_out(&st.args, "cov_mask");
+                let d = MultiViewshedConfig::default();
+                let observers_uv = match st.args.get("points") {
+                    Some(ps) => parse_point_list(ps, 1, "mask_viewshed_multi")?,
+                    None => d.observers_uv,
+                };
+                let mode = match st.args.get("mode") {
+                    None => d.mode,
+                    Some(ms) => MultiViewshedMode::from_str_name(ms).ok_or_else(|| {
+                        format!("unknown mask_viewshed_multi mode `{ms}` (expected union|count)")
+                    })?,
+                };
+                let target_height_m = get_opt_f32(&st.args, "target_height")
+                    .or_else(|| get_opt_f32(&st.args, "target_h"))
+                    .unwrap_or(d.target_height_m);
+                let cfg = MultiViewshedConfig {
+                    observers_uv,
+                    observer_height_m: get_f32(&st.args, "height", d.observer_height_m),
+                    target_height_m,
+                    radius_m: get_f32(&st.args, "radius", d.radius_m),
+                    mode,
+                };
+                let (m, mv_field) = mask_viewshed_multi(&hf, &cfg)?;
+                masks.insert(out_name, m);
+                multi_viewshed = Some(mv_field);
             }
             "mask_landslide" => {
                 let out_name = arg_out(&st.args, "hazard");
@@ -1133,6 +1154,32 @@ pub fn execute_pipeline(
                 };
                 let _ = import_png_file(&mut hf, std::path::Path::new(path_str), &cfg)?;
             }
+            "import_geotiff" => {
+                let path_str = st
+                    .args
+                    .get("path")
+                    .ok_or_else(|| "import_geotiff requires `path=<file.tif>`".to_string())?;
+                let sync_scale = get_bool(&st.args, "sync_scale", false);
+                let cfg = DemImportConfig {
+                    format: DemFormat::GeoTiff,
+                    min_elevation_m: get_opt_f32(&st.args, "min_h")
+                        .or_else(|| get_opt_f32(&st.args, "min")),
+                    max_elevation_m: get_opt_f32(&st.args, "max_h")
+                        .or_else(|| get_opt_f32(&st.args, "max")),
+                    z_scale: get_f32(&st.args, "scale", 1.0),
+                    z_offset_m: get_f32(&st.args, "offset", 0.0),
+                    src_width: None,
+                    src_height: None,
+                    big_endian: false,
+                    blend: get_blend(&st.args, BlendMode::Replace),
+                };
+                let _ = import_geotiff_file(
+                    &mut hf,
+                    std::path::Path::new(path_str),
+                    &cfg,
+                    sync_scale,
+                )?;
+            }
             "import_geojson" => {
                 let path_str = st
                     .args
@@ -1432,7 +1479,7 @@ pub fn execute_pipeline(
                     .args
                     .get("points")
                     .ok_or_else(|| "flatten_spline requires `points=u0,v0;u1,v1;...`".to_string())?;
-                let points = parse_spline_points(pts_spec)?;
+                let points = parse_point_list(pts_spec, 2, "flatten_spline")?;
                 let cfg = SplineFlattenConfig {
                     points,
                     width_m: get_f32(&st.args, "width", 28.0),
@@ -1509,7 +1556,7 @@ pub fn execute_pipeline(
                         mode,
                     )?
                 } else if let Some(pts_spec) = st.args.get("points") {
-                    let points = parse_corridor_points(pts_spec)?;
+                    let points = parse_point_list(pts_spec, 2, "carve_corridor")?;
                     apply_carve_corridor(
                         &mut hf,
                         &CorridorConfig {
@@ -1830,6 +1877,7 @@ pub fn execute_pipeline(
         svf,
         openness,
         curvature_zt,
+        multi_viewshed,
         theme,
         backend_name: format!("{} ({})", dev.name, dev.backend),
         used_gpu,
@@ -2001,6 +2049,7 @@ pub fn inspect_pipeline(pipeline: &Pipeline, res_override: Option<usize>) -> Pip
             "mask_watershed" => Some("basins"),
             "mask_snow_drift" => Some("snow_depth"),
             "mask_viewshed" => Some("viewshed"),
+            "mask_viewshed_multi" => Some("cov_mask"),
             "mask_landslide" => Some("hazard"),
             "mask_landform" => Some("landform"),
             "mask_flood" | "flood_sim" => Some("flood_mask"),

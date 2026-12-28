@@ -608,3 +608,16 @@
   - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
   - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**161/161**（128 单元测试 + 33 集成测试）全绿，正式达成 **70 DSL 算子 + 160+ 双模式测试双里程碑**！
   - 双档 `release-lite` 体积：`lite` = **865.0 KiB (`885,744 B`, 仅增 `+32 B`, `<= 900 KiB`)**、`full` = **2.29 MiB (`2,404,608 B`, 仅增 `+32 B`, `<= 2.64 MiB`)**。
+
+## `v3.5.23` — 多观测塔联合 3D 视域 (`mask_viewshed_multi`) & 原生 Baseline GeoTIFF 导入闭环 (`import_geotiff`，72 算子 · 166/166 测试)
+- **多站点联合视域与覆盖重叠度分析 ([`src/mask.rs`](./src/mask.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs), [`src/wasm_api.rs`](./src/wasm_api.rs))**：
+  - 新增第 71 个 DSL 算子 `mask_viewshed_multi`（`MultiViewshedMode`、`MultiViewshedConfig`、`MultiViewshedField`、`compute_viewshed_multi`、`mask_viewshed_multi`）：支持 `1..=64` 个观测站点（JSON 数组 `points=[[0.2,0.2],[0.8,0.8],...]` 或分号格式，自动兼容归一化 UV 与米制坐标），提供 `union`（联合覆盖率/盲区）与 `count`（多塔冗余重叠度热图）双模式，并将 `observers`/`coverage_pct`/`blind_spot_pct`/`overlap_pct` 透传至 `wasm_api::generate_and_eval_json`；同时将 `dsl.rs` 中多处点列解析器统一合并为共享 `parse_point_list` 辅助函数。
+  - 解析单元测试验证：单山脊两侧各布设 1 座观测塔时，双塔联合覆盖率严格高于任意单塔（彻底消除山脊背侧盲区），且 `count` 模式精确标出山脊顶部双塔重叠区（`counts == 2`）与单侧单塔覆盖区（`counts == 1`）。
+- **原生 Baseline GeoTIFF (`Float32` / `UInt16`) 无损导入闭环 ([`src/io/dem.rs`](./src/io/dem.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs))**：
+  - 新增第 72 个 DSL 算子 `import_geotiff`（`import_geotiff_bytes`、`import_geotiff_file`），并加固 `parse_geotiff_bytes`（精确计数 `nodata_repaired`、兼容归一化 `UInt16`/`UInt8` 的 `GDAL_NODATA (42113)` 阈值与 IFD 条目数安全上限）；支持 `II` (LE) / `MM` (BE)、`Float32`/`Float64`/`UInt16`/`Int16`/`UInt8`、自动解析 `ModelPixelScaleTag (33550)` 与 `sync_scale=true` 还原物理世界尺度；MCP `strath_list` 精确暴露 **72 个 DSL 算子**。
+  - 解析与端到端闭环验证：`write_geotiff` → `import_geotiff sync_scale=true` 逐像元高程最大误差 `< 1e-4 m`、世界尺度精确还原、`MM` 大端 `UInt16` + `GDAL_NODATA` 空洞自动修复、畸形/截断文件零 Panic 报错。
+- **全栈三目标验证、安全审计与体积核验**：
+  - `#![forbid(unsafe_code)]`：`0` `unsafe`、`0` 生产 `.unwrap()/.expect()`。
+  - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
+  - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**166/166**（132 单元测试 + 34 集成测试）全绿！
+  - 双档 `release-lite` 体积：`lite` = **865.0 KiB (`885,760 B`, 仅增 `+16 B`, `<= 900 KiB`)**、`full` = **2.31 MiB (`2,421,136 B`, `<= 2.64 MiB`)**。

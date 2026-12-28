@@ -119,6 +119,13 @@ pub fn generate_and_eval_json(
         ),
         None => "null".to_string(),
     };
+    let mv_json = match &pkg.multi_viewshed {
+        Some(mv) => format!(
+            "{{\"observers\":{},\"coverage_pct\":{:.2},\"blind_spot_pct\":{:.2},\"overlap_pct\":{:.2}}}",
+            mv.observers, mv.coverage_pct, mv.blind_spot_pct, mv.overlap_pct
+        ),
+        None => "null".to_string(),
+    };
     let pads_json: Vec<String> = pkg
         .graded_pads
         .iter()
@@ -186,6 +193,7 @@ pub fn generate_and_eval_json(
             "  \"svf\": {},\n",
             "  \"openness\": {},\n",
             "  \"curvature_zt\": {},\n",
+            "  \"multi_viewshed\": {},\n",
             "  \"eval\": {}\n",
             "}}"
         ),
@@ -214,6 +222,7 @@ pub fn generate_and_eval_json(
         svf_json,
         openness_json,
         curv_zt_json,
+        mv_json,
         eval.to_json()
     ))
 }
@@ -797,5 +806,26 @@ world res=64 size=2560 max_h=1000 sea=0 seed=72
         assert!(c.get("std_curv").and_then(JsonVal::as_f64).unwrap_or(0.0) > 1e-5);
         assert!(c.get("convex_pct").and_then(JsonVal::as_f64).unwrap_or(0.0) > 5.0);
         assert!(c.get("concave_pct").and_then(JsonVal::as_f64).unwrap_or(0.0) > 5.0);
+    }
+
+    #[test]
+    fn wasm_api_supports_multi_viewshed_coverage_and_overlap() {
+        let dsl = "\
+world res=64 size=2000 max_h=800 sea=0 seed=73
+| ridged freq=1.4 oct=4 amp=550 mode=replace
+| mask_viewshed_multi points=[[0.2,0.2],[0.8,0.8],[0.5,0.5]] height=35 target_height=2 radius=2500 mode=count out=cov_mask
+| hydro fill_lakes=false
+| biome theme=alpine
+";
+        let out = generate_and_eval_json(dsl, 64, None).unwrap();
+        let parsed = parse_json(&out).unwrap();
+        let mv = parsed
+            .get("multi_viewshed")
+            .expect("multi_viewshed telemetry must exist");
+        assert_eq!(mv.get("observers").and_then(JsonVal::as_f64), Some(3.0));
+        let cov = mv.get("coverage_pct").and_then(JsonVal::as_f64).unwrap_or(0.0);
+        let blind = mv.get("blind_spot_pct").and_then(JsonVal::as_f64).unwrap_or(0.0);
+        assert!(cov > 20.0 && cov <= 100.0);
+        assert!((cov + blind - 100.0).abs() < 0.05);
     }
 }

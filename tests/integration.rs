@@ -2440,7 +2440,7 @@ fn v3522_70_ops_milestone_zt_curvature_and_impact_crater_cli() {
         .get("dsl_ops")
         .and_then(|v| v.as_array())
         .expect("dsl_ops must be a JSON array");
-    assert_eq!(ops.len(), 70, "strath v3.5.22 must expose exact 70 DSL operators");
+    assert!(ops.len() >= 70, "strath v3.5.22 must expose >= 70 DSL operators");
     assert!(ops.iter().any(|o| o.as_str() == Some("mask_curvature_zt")));
     assert!(ops.iter().any(|o| o.as_str() == Some("impact_crater")));
 
@@ -2488,6 +2488,115 @@ world res=64 size=2560 max_h=1200 sea=0 seed=72
     );
     assert!(out_dir.join("masks/gauss_curv.png").exists());
     assert!(out_dir.join("masks/prof_curv.png").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v3523_72_ops_multi_viewshed_and_geotiff_import_closed_loop_cli() {
+    let bin = env!("CARGO_BIN_EXE_strath");
+    let dir = std::env::temp_dir().join("strath_integration_v3523_viewshed_geotiff");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Verify MCP `strath_list` advertises exact 72 DSL operators
+    let mut srv = strath::mcp::McpServer::new();
+    let list_resp = srv
+        .handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"strath_list","arguments":{}}}"#)
+        .unwrap();
+    let outer = parse_json(&list_resp).unwrap();
+    let text = outer
+        .get("result")
+        .and_then(|r| r.get("content"))
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|x| x.get("text"))
+        .and_then(|t| t.as_str())
+        .unwrap();
+    let inner = parse_json(text).unwrap();
+    let ops = inner
+        .get("dsl_ops")
+        .and_then(|v| v.as_array())
+        .expect("dsl_ops must be a JSON array");
+    assert_eq!(ops.len(), 72, "strath v3.5.23 must expose exact 72 DSL operators");
+    assert!(ops.iter().any(|o| o.as_str() == Some("mask_viewshed_multi")));
+    assert!(ops.iter().any(|o| o.as_str() == Some("import_geotiff")));
+
+    // 2. Write a real 32-bit Float32 GeoTIFF with metric cell scale and re-import via `import_geotiff`
+    let tif_path = dir.join("source_dem.tif");
+    let src_scale = strath::field::WorldScale {
+        world_size_m: 1575.0, // 64x64 => exact 25.0 m/cell
+        max_elevation_m: 1200.0,
+        sea_level_m: 0.0,
+        tileable: false,
+    };
+    let mut src_hf = strath::field::HeightField::new(64, 64, src_scale);
+    for y in 0..64 {
+        for x in 0..64 {
+            let i = src_hf.idx(x, y);
+            let ridge = 220.0 * (-((x as f32 - 32.0) / 4.5).powi(2)).exp();
+            src_hf.bedrock[i] = 120.0 + ridge + (y as f32) * 0.5;
+        }
+    }
+    strath::io::raster::write_geotiff(&tif_path, &src_hf).unwrap();
+
+    // 3. End-to-end DSL pipeline: import_geotiff (sync_scale=true) -> mask_viewshed_multi (union + count)
+    let dsl_path = dir.join("radio_coverage.strath");
+    let dsl = format!(
+        "world res=64 size=4096 max_h=1200 sea=0 seed=73\n\
+| import_geotiff path=\"{}\" sync_scale=true\n\
+| mask_viewshed_multi points=[[0.15,0.5],[0.85,0.5]] height=30 target_height=2 radius=2500 mode=union out=cov_union\n\
+| mask_viewshed_multi points=[[0.15,0.5],[0.85,0.5]] height=30 target_height=2 radius=2500 mode=count out=cov_count\n\
+| hydro fill_lakes=false carve=0 min_flow=999999\n\
+| biome theme=alpine\n",
+        tif_path.display()
+    );
+    std::fs::write(&dsl_path, &dsl).unwrap();
+
+    // Verify lossless elevation + world scale restoration in library execution
+    let pipe = strath::dsl::parse_dsl(&dsl).unwrap();
+    let pkg = strath::dsl::execute_pipeline(&pipe, strath::gpu::ComputeBackend::Cpu, Some(64)).unwrap();
+    assert!((pkg.field.scale.world_size_m - 1575.0).abs() < 1e-3);
+    let mut max_err = 0.0f32;
+    for i in 0..src_hf.len() {
+        max_err = max_err.max((src_hf.bedrock[i] - pkg.field.bedrock[i]).abs());
+    }
+    assert!(max_err < 1e-4, "CLI GeoTIFF closed-loop max error {max_err:.6}m >= 1e-4m");
+    let mv = pkg.multi_viewshed.as_ref().expect("multi_viewshed must be populated");
+    assert_eq!(mv.observers, 2);
+    assert!(mv.coverage_pct > 90.0);
+
+    // Verify CLI inspect & build --export-masks
+    let insp = Command::new(bin)
+        .args(["inspect", dsl_path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(insp.status.success());
+    let insp_txt = String::from_utf8_lossy(&insp.stdout);
+    assert!(insp_txt.contains("\"cov_union\"") && insp_txt.contains("\"cov_count\""));
+
+    let out_dir = dir.join("out");
+    let build = Command::new(bin)
+        .args([
+            "build",
+            "--dsl",
+            dsl_path.to_str().unwrap(),
+            "--res",
+            "64",
+            "--cpu",
+            "--export-masks",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "v3.5.23 build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    assert!(out_dir.join("masks/cov_union.png").exists());
+    assert!(out_dir.join("masks/cov_count.png").exists());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
