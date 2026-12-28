@@ -76,6 +76,12 @@ pub struct DemGrid {
     pub is_metric: bool,
     /// Optional GIS cell spacing in meters parsed from `.asc` `cellsize`.
     pub cell_size_m: Option<f32>,
+    /// Optional lower-left X coordinate parsed from `.asc` `xllcorner` / `xllcenter`.
+    pub xll: Option<f64>,
+    /// Optional lower-left Y coordinate parsed from `.asc` `yllcorner` / `yllcenter`.
+    pub yll: Option<f64>,
+    /// Count of `NODATA_value` or non-finite pixels safely repaired via neighbor interpolation.
+    pub nodata_repaired: usize,
 }
 
 /// Parses an ESRI ASCII Grid (`.asc`) GIS DEM file, repairing any `NODATA_value` cells via
@@ -83,6 +89,8 @@ pub struct DemGrid {
 pub fn parse_esri_ascii_grid(text: &str) -> Result<DemGrid, String> {
     let mut ncols: Option<usize> = None;
     let mut nrows: Option<usize> = None;
+    let mut xll: Option<f64> = None;
+    let mut yll: Option<f64> = None;
     let mut cellsize: Option<f32> = None;
     let mut nodata: f32 = -9999.0;
 
@@ -111,19 +119,44 @@ pub fn parse_esri_ascii_grid(text: &str) -> Result<DemGrid, String> {
                         .map_err(|e| format!("invalid `nrows` `{v}`: {e}"))?,
                 );
             }
-            "xllcorner" | "xllcenter" | "yllcorner" | "yllcenter" => {
+            "xllcorner" | "xllcenter" => {
                 tokens.next();
-                let _ = tokens.next();
+                let v = tokens
+                    .next()
+                    .ok_or_else(|| format!("missing value after `{lower}`"))?;
+                let parsed = v
+                    .parse::<f64>()
+                    .map_err(|e| format!("invalid `{lower}` `{v}`: {e}"))?;
+                if !parsed.is_finite() {
+                    return Err(format!("non-finite `{lower}` value"));
+                }
+                xll = Some(parsed);
+            }
+            "yllcorner" | "yllcenter" => {
+                tokens.next();
+                let v = tokens
+                    .next()
+                    .ok_or_else(|| format!("missing value after `{lower}`"))?;
+                let parsed = v
+                    .parse::<f64>()
+                    .map_err(|e| format!("invalid `{lower}` `{v}`: {e}"))?;
+                if !parsed.is_finite() {
+                    return Err(format!("non-finite `{lower}` value"));
+                }
+                yll = Some(parsed);
             }
             "cellsize" => {
                 tokens.next();
                 let v = tokens
                     .next()
                     .ok_or_else(|| "missing value after `cellsize`".to_string())?;
-                cellsize = Some(
-                    v.parse::<f32>()
-                        .map_err(|e| format!("invalid `cellsize` `{v}`: {e}"))?,
-                );
+                let parsed = v
+                    .parse::<f32>()
+                    .map_err(|e| format!("invalid `cellsize` `{v}`: {e}"))?;
+                if !parsed.is_finite() || parsed <= 0.0 {
+                    return Err(format!("`cellsize` must be finite and > 0, got `{v}`"));
+                }
+                cellsize = Some(parsed);
             }
             "nodata_value" => {
                 tokens.next();
@@ -148,7 +181,7 @@ pub fn parse_esri_ascii_grid(text: &str) -> Result<DemGrid, String> {
     let mut samples = Vec::with_capacity(n);
     let mut valid_mask = Vec::with_capacity(n);
     let mut min_valid = f32::INFINITY;
-    let mut any_invalid = false;
+    let mut nodata_repaired = 0usize;
 
     for tok in tokens.take(n) {
         let v = tok
@@ -158,7 +191,7 @@ pub fn parse_esri_ascii_grid(text: &str) -> Result<DemGrid, String> {
         if is_nodata {
             samples.push(0.0);
             valid_mask.push(false);
-            any_invalid = true;
+            nodata_repaired += 1;
         } else {
             samples.push(v);
             valid_mask.push(true);
@@ -176,7 +209,7 @@ pub fn parse_esri_ascii_grid(text: &str) -> Result<DemGrid, String> {
     }
 
     // Iteratively fill any NODATA holes from valid 4-neighbors
-    if any_invalid {
+    if nodata_repaired > 0 {
         fill_nodata_holes(&mut samples, &mut valid_mask, w, h, min_valid);
     }
 
@@ -186,6 +219,9 @@ pub fn parse_esri_ascii_grid(text: &str) -> Result<DemGrid, String> {
         samples,
         is_metric: true,
         cell_size_m: cellsize,
+        xll,
+        yll,
+        nodata_repaired,
     })
 }
 
@@ -199,7 +235,8 @@ fn fill_nodata_holes(
     let fallback = if min_valid.is_finite() { min_valid } else { 0.0 };
     let mut next_samples = samples.to_vec();
     let mut next_valid = valid_mask.to_vec();
-    for _pass in 0..32 {
+    let max_passes = w.max(h).clamp(32, 512);
+    for _pass in 0..max_passes {
         let mut remaining = 0usize;
         for y in 0..h {
             for x in 0..w {
@@ -483,6 +520,9 @@ pub fn parse_geotiff_bytes(bytes: &[u8]) -> Result<DemGrid, String> {
         samples,
         is_metric,
         cell_size_m,
+        xll: None,
+        yll: None,
+        nodata_repaired: 0,
     })
 }
 
@@ -540,6 +580,9 @@ pub fn parse_r16_bytes(
         samples,
         is_metric: false,
         cell_size_m: None,
+        xll: None,
+        yll: None,
+        nodata_repaired: 0,
     })
 }
 
@@ -582,6 +625,9 @@ pub fn load_dem_file(path: &Path, cfg: &DemImportConfig) -> Result<DemGrid, Stri
                 samples: img.values,
                 is_metric: false,
                 cell_size_m: None,
+                xll: None,
+                yll: None,
+                nodata_repaired: 0,
             })
         }
         DemFormat::Raw16 => parse_r16_bytes(&bytes, cfg.src_width, cfg.src_height, cfg.big_endian),
@@ -686,6 +732,38 @@ pub fn import_dem_file(
     let grid = load_dem_file(path, cfg)?;
     apply_dem_to_heightfield(hf, &grid, cfg);
     Ok(())
+}
+
+/// Parses an in-memory ESRI ASCII Grid (`.asc`) string, optionally synchronizes `hf.scale.world_size_m`
+/// from `cellsize`, and bilinearly resamples it into `hf`. Zero file I/O (WASM-compatible).
+pub fn import_esri_asc_str(
+    hf: &mut HeightField,
+    asc_text: &str,
+    cfg: &DemImportConfig,
+    sync_world_scale: bool,
+) -> Result<DemGrid, String> {
+    let grid = parse_esri_ascii_grid(asc_text)?;
+    if sync_world_scale && let Some(cs) = grid.cell_size_m {
+        let span = cs * (grid.width.max(grid.height).saturating_sub(1)).max(1) as f32;
+        if span.is_finite() && span >= 16.0 {
+            hf.scale.world_size_m = span;
+        }
+    }
+    apply_dem_to_heightfield(hf, &grid, cfg);
+    Ok(grid)
+}
+
+/// Loads an ESRI ASCII Grid (`.asc`) DEM file from disk, repairs `NODATA_value` voids,
+/// optionally synchronizes world scale from `cellsize`, and resamples directly into `hf`.
+pub fn import_esri_asc_file(
+    hf: &mut HeightField,
+    path: &Path,
+    cfg: &DemImportConfig,
+    sync_world_scale: bool,
+) -> Result<DemGrid, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read ESRI `.asc` `{}`: {e}", path.display()))?;
+    import_esri_asc_str(hf, &text, cfg, sync_world_scale)
 }
 
 #[cfg(test)]
@@ -802,6 +880,73 @@ NODATA_value  -9999
         for (&a, &b) in src_hf.bedrock.iter().zip(dst_hf.bedrock.iter()) {
             assert!((a - b).abs() < 1e-5, "GeoTIFF f32 mismatch: {a} vs {b}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn esri_asc_roundtrip_via_write_and_import_asc_preserves_elevations_and_repairs_nodata() {
+        use crate::io::raster::write_esri_asc;
+
+        let mut src_hf = HeightField::new(
+            33,
+            33,
+            WorldScale {
+                world_size_m: 960.0, // cell_m = 30.0m
+                max_elevation_m: 1500.0,
+                sea_level_m: 0.0,
+                tileable: false,
+            },
+        );
+        for y in 0..33 {
+            for x in 0..33 {
+                let i = src_hf.idx(x, y);
+                src_hf.bedrock[i] = 120.5 + (x as f32) * 18.25 + (y as f32) * 11.75;
+            }
+        }
+        let dir = std::env::temp_dir().join("strath_asc_closed_loop_v359");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p_asc = dir.join("terrain.asc");
+        write_esri_asc(&p_asc, &src_hf).unwrap();
+
+        let mut dst_hf = HeightField::new(33, 33, WorldScale::default());
+        let grid = import_esri_asc_file(&mut dst_hf, &p_asc, &DemImportConfig::default(), true)
+            .expect("import_esri_asc_file must succeed");
+        assert_eq!(grid.width, 33);
+        assert_eq!(grid.height, 33);
+        assert_eq!(grid.nodata_repaired, 0);
+        assert!((dst_hf.scale.world_size_m - 960.0).abs() < 1e-3);
+        for (&a, &b) in src_hf.bedrock.iter().zip(dst_hf.bedrock.iter()) {
+            assert!((a - b).abs() < 1e-3, "ASC roundtrip mismatch: {a} vs {b}");
+        }
+
+        // Verify xllcenter/yllcenter, NODATA void repair, and malformed-header zero-panic errors
+        let asc_void = "\
+ncols 5
+nrows 5
+xllcenter 100.0
+yllcenter 200.0
+cellsize 25.0
+NODATA_value -9999
+100 100 100 100 100
+100 -9999 -9999 100 100
+100 -9999 -9999 100 100
+100 100 100 100 100
+100 100 100 100 100
+";
+        let mut void_hf = HeightField::new(16, 16, WorldScale::default());
+        let vgrid = import_esri_asc_str(&mut void_hf, asc_void, &DemImportConfig::default(), true)
+            .unwrap();
+        assert_eq!(vgrid.nodata_repaired, 4);
+        assert_eq!(vgrid.xll, Some(100.0));
+        assert_eq!(vgrid.yll, Some(200.0));
+        assert!((void_hf.scale.world_size_m - 100.0).abs() < 1e-3);
+        assert_eq!(void_hf.count_non_finite(), 0);
+        for &z in &void_hf.bedrock {
+            assert!((z - 100.0).abs() < 1e-3, "repaired void must stay at 100m, got {z}");
+        }
+
+        assert!(parse_esri_ascii_grid("ncols 4\nnrows 4\ncellsize -5\n").is_err());
+        assert!(parse_esri_ascii_grid("ncols 4\nnrows 4\n1 2 3").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

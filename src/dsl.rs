@@ -18,7 +18,9 @@ use crate::gpu::{
 use crate::hydrology::{
     HydrologyConfig, HydrologyResult, apply_plunge_pools_standalone, solve_hydrology,
 };
-use crate::io::dem::{DemFormat, DemImportConfig, import_dem_file};
+use crate::io::dem::{
+    DemFormat, DemImportConfig, import_dem_file, import_esri_asc_file,
+};
 use crate::io::geojson::{
     GeoCoordSpace, GeoJsonImportConfig, GeoJsonMode, import_geojson_file,
 };
@@ -27,10 +29,10 @@ use crate::level::{
     apply_stamp_plateau, route_road,
 };
 use crate::mask::{
-    CurvatureMode, GeomorphonConfig, LandslideConfig, MaskCombineOp, MaskRegister,
-    SnowDriftConfig, ViewshedConfig, apply_hardness_mask, mask_blur, mask_cavity, mask_combine,
-    mask_curvature, mask_flow, mask_height, mask_insolation, mask_landform, mask_landslide,
-    mask_slope, mask_snow_drift, mask_viewshed, mask_watershed,
+    CurvatureMode, FloodConfig, FloodField, FloodMode, GeomorphonConfig, LandslideConfig,
+    MaskCombineOp, MaskRegister, SnowDriftConfig, ViewshedConfig, apply_hardness_mask, mask_blur,
+    mask_cavity, mask_combine, mask_curvature, mask_flood, mask_flow, mask_height, mask_insolation,
+    mask_landform, mask_landslide, mask_slope, mask_snow_drift, mask_viewshed, mask_watershed,
 };
 use crate::noise::FractalParams;
 use crate::tectonics::{
@@ -97,6 +99,8 @@ pub struct TerrainPackage {
     pub volumetric_features: Vec<VolumetricFeature>,
     /// Least-cost A* routed terrain roads (`auto_road`) exportable as `roads.geojson`.
     pub roads: Vec<RoutedRoad>,
+    /// Optional physical flood inundation simulation (`mask_flood` / `flood_sim`) exportable as `flood_zones.geojson`.
+    pub flood: Option<FloodField>,
     pub theme: BiomeTheme,
     pub backend_name: String,
     pub used_gpu: bool,
@@ -411,6 +415,7 @@ pub fn execute_pipeline(
     let mut masks = MaskRegister::new();
     let mut volumetric_features: Vec<VolumetricFeature> = Vec::new();
     let mut roads: Vec<RoutedRoad> = Vec::new();
+    let mut flood: Option<FloodField> = None;
     let mut used_gpu = false;
     let mut stage_timings_ms = Vec::new();
 
@@ -728,6 +733,29 @@ pub fn execute_pipeline(
                 };
                 masks.insert(out_name, mask_landform(&hf, class_spec, cfg)?);
             }
+            "mask_flood" | "flood_sim" => {
+                let out_name = st
+                    .args
+                    .get("out")
+                    .cloned()
+                    .unwrap_or_else(|| "flood_mask".to_string());
+                let mode_str = st
+                    .args
+                    .get("mode")
+                    .map(String::as_str)
+                    .unwrap_or("lake");
+                let mode = FloodMode::from_str_name(mode_str).ok_or_else(|| {
+                    format!("unknown mask_flood mode `{mode_str}` (expected surge|lake|pluvial)")
+                })?;
+                let cfg = FloodConfig {
+                    mode,
+                    level_m: get_f32(&st.args, "level", hf.scale.sea_level_m + 20.0),
+                    max_depth_m: get_opt_f32(&st.args, "max_depth"),
+                };
+                let (m, ffield) = mask_flood(&hf, cfg);
+                masks.insert(out_name, m);
+                flood = Some(ffield);
+            }
             "mask_combine" => {
                 let a_name = st
                     .args
@@ -790,7 +818,7 @@ pub fn execute_pipeline(
                 };
                 apply_hardness_mask(&mut hf, &mf, min_h, max_h);
             }
-            "import_dem" => {
+            "import_dem" | "load_dem" => {
                 let path_str = st
                     .args
                     .get("path")
@@ -819,6 +847,30 @@ pub fn execute_pipeline(
                     blend: get_blend(&st.args, BlendMode::Replace),
                 };
                 import_dem_file(&mut hf, std::path::Path::new(path_str), &cfg)?;
+            }
+            "import_asc" => {
+                let path_str = st
+                    .args
+                    .get("path")
+                    .ok_or_else(|| "import_asc requires `path=<file.asc>`".to_string())?;
+                let sync_scale = get_bool(&st.args, "sync_scale", false);
+                let cfg = DemImportConfig {
+                    format: DemFormat::EsriAscii,
+                    min_elevation_m: get_opt_f32(&st.args, "min"),
+                    max_elevation_m: get_opt_f32(&st.args, "max"),
+                    z_scale: get_f32(&st.args, "scale", 1.0),
+                    z_offset_m: get_f32(&st.args, "offset", 0.0),
+                    src_width: None,
+                    src_height: None,
+                    big_endian: false,
+                    blend: get_blend(&st.args, BlendMode::Replace),
+                };
+                let _ = import_esri_asc_file(
+                    &mut hf,
+                    std::path::Path::new(path_str),
+                    &cfg,
+                    sync_scale,
+                )?;
             }
             "import_geojson" => {
                 let path_str = st
@@ -1241,6 +1293,7 @@ pub fn execute_pipeline(
         masks,
         volumetric_features,
         roads,
+        flood,
         theme,
         backend_name: format!("{} ({})", dev.name, dev.backend),
         used_gpu,
@@ -1464,6 +1517,12 @@ pub fn inspect_pipeline(pipeline: &Pipeline, res_override: Option<usize>) -> Pip
             }
             "mask_landform" => {
                 let n = st.args.get("out").cloned().unwrap_or_else(|| "landform".into());
+                if !masks_created.contains(&n) {
+                    masks_created.push(n);
+                }
+            }
+            "mask_flood" | "flood_sim" => {
+                let n = st.args.get("out").cloned().unwrap_or_else(|| "flood_mask".into());
                 if !masks_created.contains(&n) {
                     masks_created.push(n);
                 }

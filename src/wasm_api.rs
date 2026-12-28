@@ -37,6 +37,16 @@ pub fn generate_and_eval_json(
     let pkg = execute_pipeline(&pipe, ComputeBackend::Auto, Some(res))?;
     let eval = evaluate_terrain(&pkg.field);
     let (lo, hi) = pkg.field.elevation_range();
+    let flood_json = match &pkg.flood {
+        Some(fl) => format!(
+            "{{\"mode\":\"{}\",\"total_volume_m3\":{:.2},\"flooded_area_pct\":{:.2},\"max_depth_m\":{:.2}}}",
+            fl.mode.name(),
+            fl.total_volume_m3,
+            fl.flooded_area_pct,
+            fl.max_depth_m
+        ),
+        None => "null".to_string(),
+    };
     Ok(format!(
         concat!(
             "{{\n",
@@ -51,6 +61,7 @@ pub fn generate_and_eval_json(
             "  \"roads\": {},\n",
             "  \"masks\": {},\n",
             "  \"volumetric_features\": {},\n",
+            "  \"flood\": {},\n",
             "  \"eval\": {}\n",
             "}}"
         ),
@@ -66,6 +77,7 @@ pub fn generate_and_eval_json(
         pkg.roads.len(),
         pkg.masks.len(),
         pkg.volumetric_features.len(),
+        flood_json,
         eval.to_json()
     ))
 }
@@ -225,5 +237,23 @@ mod tests {
         assert!(export_textured_glb_bytes("alpine", 64, 0.0).is_err());
         assert!(export_textured_glb_bytes("alpine", 64, f32::NAN).is_err());
         assert!(export_web_tile_json_str("alpine", 64, -1.0).is_err());
+    }
+
+    #[test]
+    fn wasm_api_supports_mask_flood_and_returns_valid_eval() {
+        let dsl = "\
+world res=64 size=1280 max_h=900 sea=0 seed=59
+| volcano cx=0.5 cy=0.5 radius=0.35 height=700 crater=0.30 depth=0.45
+| mask_flood mode=lake out=caldera_flood
+| hydro fill_lakes=false
+| biome theme=volcanic
+";
+        let out = generate_and_eval_json(dsl, 64, None).unwrap();
+        let parsed = parse_json(&out).unwrap();
+        assert_eq!(parsed.get("status").and_then(JsonVal::as_str), Some("ok"));
+        let fl = parsed.get("flood").expect("flood telemetry must be present");
+        assert_eq!(fl.get("mode").and_then(JsonVal::as_str), Some("lake"));
+        assert!(fl.get("total_volume_m3").and_then(JsonVal::as_f64).unwrap_or(0.0) > 10_000.0);
+        assert!(fl.get("max_depth_m").and_then(JsonVal::as_f64).unwrap_or(0.0) > 5.0);
     }
 }

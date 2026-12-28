@@ -1113,3 +1113,100 @@ world res=64 size=2048 max_h=1600 sea=0 seed=58
         assert!(w[1].as_f64().unwrap() >= w[0].as_f64().unwrap() - 1e-6);
     }
 }
+
+#[test]
+fn v359_flood_sim_mask_geojson_and_import_asc_closed_loop() {
+    use strath::field::{HeightField, WorldScale};
+    use strath::io::raster::write_esri_asc;
+
+    let bin = env!("CARGO_BIN_EXE_strath");
+    let dir = std::env::temp_dir().join("strath_integration_v359_flood_asc");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Export a synthetic crater/bowl world to real ESRI ASCII Grid `.asc`
+    let mut src_hf = HeightField::new(
+        65,
+        65,
+        WorldScale {
+            world_size_m: 1280.0,
+            max_elevation_m: 800.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        },
+    );
+    for y in 0..65 {
+        for x in 0..65 {
+            let r_m = (x as f32 - 32.0).hypot(y as f32 - 32.0) * 20.0;
+            let i = src_hf.idx(x, y);
+            src_hf.bedrock[i] = if r_m < 280.0 {
+                let u = r_m / 280.0;
+                180.0 - 50.0 * (1.0 - u * u)
+            } else {
+                180.0 + ((x as f32) * 0.6)
+            };
+        }
+    }
+    let asc_path = dir.join("crater_dem.asc");
+    write_esri_asc(&asc_path, &src_hf).unwrap();
+
+    // 2. Run a full closed-loop pipeline importing the `.asc` via `import_asc`, running `mask_flood`,
+    //    `mask_landform`, and exporting `flood_zones.geojson` + masks via CLI!
+    let dsl_path = dir.join("closed_loop.strath");
+    let asc_str = asc_path.to_string_lossy().replace('\\', "/");
+    let dsl = format!(
+        "\
+world res=65 size=1280 max_h=800 sea=0 seed=59
+| import_asc path=\"{asc_str}\" sync_scale=true
+| mask_flood mode=lake out=flood_mask
+| mask_landform class=valley,pit radius=120 flatness=1.5 out=basins
+| hydro fill_lakes=false
+| biome theme=alpine
+"
+    );
+    std::fs::write(&dsl_path, &dsl).unwrap();
+
+    let out_dir = dir.join("out");
+    let out = Command::new(bin)
+        .args([
+            "build",
+            "--dsl",
+            dsl_path.to_str().unwrap(),
+            "--res",
+            "65",
+            "--cpu",
+            "--export-masks",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "v3.5.9 closed-loop import_asc + mask_flood build failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    assert!(out_dir.join("masks/flood_mask.png").exists());
+    assert!(out_dir.join("masks/basins.png").exists());
+    let fz_path = out_dir.join("flood_zones.geojson");
+    assert!(fz_path.exists(), "missing flood_zones.geojson");
+    let fz_text = std::fs::read_to_string(&fz_path).unwrap();
+    let fz = parse_json(&fz_text).expect("flood_zones.geojson must be valid JSON");
+    assert_eq!(fz.get("type").and_then(|v| v.as_str()), Some("FeatureCollection"));
+    let props = fz.get("properties").unwrap();
+    assert_eq!(props.get("mode").and_then(|v| v.as_str()), Some("lake"));
+    let vol = props.get("total_volume_m3").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    assert!(vol > 5_000_000.0, "expected > 5M m^3 crater lake volume, got {vol}");
+
+    // 3. Verify `strath inspect` recognizes `mask_flood` mask creation without simulation
+    let insp = Command::new(bin)
+        .args(["inspect", dsl_path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(insp.status.success());
+    let insp_str = String::from_utf8_lossy(&insp.stdout);
+    assert!(insp_str.contains("\"flood_mask\"") && insp_str.contains("\"basins\""));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

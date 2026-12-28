@@ -13,7 +13,9 @@ use strath::gpu::{
     erode_shallow_water, erode_thermal,
 };
 use strath::hydrology::compute_watersheds;
-use strath::io::geojson::{export_contours_geojson, export_roads_geojson};
+use strath::io::geojson::{
+    export_contours_geojson, export_flood_zones_geojson, export_roads_geojson,
+};
 use strath::io::html::write_html_inspector;
 use strath::io::mesh::{
     build_rtin_lod_mesh, build_rtin_lod_pyramid, write_glb, write_glb_textured, write_obj,
@@ -550,6 +552,20 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         let n_rd =
             export_roads_geojson(&p_rd, &pkg.roads).map_err(|e| io_err("write", &p_rd, e))?;
         mesh_summary.push_str(&format!(" | roads={n_rd}"));
+    }
+
+    if let Some(ref ffield) = pkg.flood
+        && (do_export_all || do_export_masks)
+    {
+        let p_fl = dir.join("flood_zones.geojson");
+        let n_fl = export_flood_zones_geojson(&p_fl, ffield, pkg.field.scale.world_size_m)
+            .map_err(|e| io_err("write", &p_fl, e))?;
+        mesh_summary.push_str(&format!(
+            " | flood={}({:.1}%,vol={:.0}m3,contours={n_fl})",
+            ffield.mode.name(),
+            ffield.flooded_area_pct,
+            ffield.total_volume_m3
+        ));
     }
 
     if do_volumetric || (do_export_all && !pkg.volumetric_features.is_empty()) {

@@ -420,3 +420,17 @@
   - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
   - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**96/96**（77 单元测试 + 19 集成测试）全绿。
   - 双档 `release-lite` 体积：`lite` = **783.6 KiB (`802,448 B`, `<= 900 KB`)**、`full` = **2.23 MiB (`2,337,984 B`, `<= 2.64 MiB`)**。
+
+## `v3.5.9` — 突破 100+ 双模式测试里程碑：洪水淹没与 Priority-Flood 蓄水仿真 (`mask_flood`) & ESRI `.asc` 导入闭环 (`import_asc`)
+- **洪水淹没与 Barnes Priority-Flood 洼地蓄水仿真 ([`src/mask.rs`](./src/mask.rs), [`src/io/geojson.rs`](./src/io/geojson.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/main.rs`](./src/main.rs), [`src/mcp.rs`](./src/mcp.rs), [`src/wasm_api.rs`](./src/wasm_api.rs))**：
+  - 新增 `simulate_flood`、`mask_flood`（第 48 个 DSL 算子，别名 `flood_sim`）及 `FloodField`：支持 `surge`（4 邻域边界连通风暴潮淹没，严格受连续海堤阻隔、缺口处精确淹没）与 `lake` / `pluvial`（Barnes 2014 Priority-Flood $O(N \log N)$ 二叉堆精确求解盆地溢流高程与蓄水深度），精确计算 2D 梯形蓄水体积（$\text{m}^3$）、淹没面积占比与最大水深。
+  - 复用纯 Rust Marching Squares 等值线引擎新增 `encode_flood_zones_geojson` / `export_flood_zones_geojson`，自动导出标准 GeoJSON `flood_zones.geojson` 并在 `wasm_api::generate_and_eval_json` 透传洪水统计指标。
+  - 新增海堤保护/决口解析测试与抛物面盆地解析体积测试（蓄水体积与解析解误差 `< 0.5%`）。
+- **真实世界 ESRI `.asc` DEM 导入闭环 ([`src/io/dem.rs`](./src/io/dem.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs))**：
+  - 新增第 49 个 DSL 算子 `import_asc`（别名 `load_dem`）与 `import_esri_asc_str` / `import_esri_asc_file`：严格校验 `xllcorner`/`xllcenter`、`yllcorner`/`yllcenter`、`cellsize > 0` 与 `NODATA_value`，支持自适应大空洞安全插值修复与 `sync_scale=true` 世界尺度同步。
+  - 新增 `write_esri_asc` → `import_asc` 端到端闭环测试（往返误差 `< 1e-3 m`）及大空洞 `NODATA_value` 修复与畸形头零 Panic 测试。
+- **全栈三目标验证、安全审计与体积核验**：
+  - `#![forbid(unsafe_code)]`：`0` `unsafe`、`0` 生产 `.unwrap()/.expect()`。
+  - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
+  - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**102/102**（82 单元测试 + 20 集成测试）全绿，正式突破 100+ 双模式测试里程碑！
+  - 双档 `release-lite` 体积：`lite` = **799.8 KiB (`819,024 B`, `<= 900 KB`)**、`full` = **2.23 MiB (`2,338,048 B`, `<= 2.64 MiB`)**。

@@ -10,6 +10,7 @@ use crate::json::{JsonVal, parse_json};
 use crate::level::{
     PlateauConfig, RoutedRoad, SplineFlattenConfig, apply_flatten_spline, apply_stamp_plateau,
 };
+use crate::mask::FloodField;
 use crate::parallel::par_for_each_row_mut;
 use std::collections::HashMap;
 use std::fs::File;
@@ -814,6 +815,88 @@ fn stitch_segments(segments: &[([f32; 2], [f32; 2])]) -> Vec<Vec<[f32; 2]>> {
     polylines
 }
 
+fn extract_iso_segments(
+    values: &[f32],
+    w: usize,
+    h: usize,
+    world_m: f32,
+    stride: usize,
+    level: f32,
+    segs: &mut Vec<([f32; 2], [f32; 2])>,
+) {
+    segs.clear();
+    let sx = world_m / (w - 1).max(1) as f32;
+    let sy = world_m / (h - 1).max(1) as f32;
+
+    let mut y = 0usize;
+    while y + 1 < h {
+        let y1 = (y + stride).min(h - 1);
+        let ym0 = y as f32 * sy;
+        let ym1 = y1 as f32 * sy;
+        let mut x = 0usize;
+        while x + 1 < w {
+            let x1 = (x + stride).min(w - 1);
+            let v00 = values[y * w + x];
+            let v10 = values[y * w + x1];
+            let v11 = values[y1 * w + x1];
+            let v01 = values[y1 * w + x];
+
+            let mask = (usize::from(v00 >= level))
+                | (usize::from(v10 >= level) << 1)
+                | (usize::from(v11 >= level) << 2)
+                | (usize::from(v01 >= level) << 3);
+            if mask == 0 || mask == 15 {
+                x = x1;
+                continue;
+            }
+
+            let xm0 = x as f32 * sx;
+            let xm1 = x1 as f32 * sx;
+            let p00 = [xm0, ym0];
+            let p10 = [xm1, ym0];
+            let p11 = [xm1, ym1];
+            let p01 = [xm0, ym1];
+
+            let e_top = || interp_iso(p00, p10, v00, v10, level);
+            let e_right = || interp_iso(p10, p11, v10, v11, level);
+            let e_bottom = || interp_iso(p01, p11, v01, v11, level);
+            let e_left = || interp_iso(p00, p01, v00, v01, level);
+
+            match mask {
+                1 | 14 => segs.push((e_left(), e_top())),
+                2 | 13 => segs.push((e_top(), e_right())),
+                3 | 12 => segs.push((e_left(), e_right())),
+                4 | 11 => segs.push((e_right(), e_bottom())),
+                6 | 9 => segs.push((e_top(), e_bottom())),
+                7 | 8 => segs.push((e_left(), e_bottom())),
+                5 => {
+                    let center = 0.25 * (v00 + v10 + v11 + v01);
+                    if center >= level {
+                        segs.push((e_left(), e_bottom()));
+                        segs.push((e_top(), e_right()));
+                    } else {
+                        segs.push((e_left(), e_top()));
+                        segs.push((e_right(), e_bottom()));
+                    }
+                }
+                10 => {
+                    let center = 0.25 * (v00 + v10 + v11 + v01);
+                    if center >= level {
+                        segs.push((e_left(), e_top()));
+                        segs.push((e_right(), e_bottom()));
+                    } else {
+                        segs.push((e_left(), e_bottom()));
+                        segs.push((e_top(), e_right()));
+                    }
+                }
+                _ => {}
+            }
+            x = x1;
+        }
+        y = y1;
+    }
+}
+
 /// Extracts connected topographic iso-elevation contour polylines from `hf` at `interval_m` meters
 /// using pure-Rust Marching Squares with asymptotic saddle disambiguation and endpoint stitching.
 /// Every 5th contour level (`k % 5 == 0`) is flagged with `is_index = true`.
@@ -837,8 +920,6 @@ pub fn extract_contours(hf: &HeightField, interval_m: f32) -> Vec<ContourPolylin
         1
     };
     let world_m = hf.scale.world_size_m.max(1.0);
-    let sx = world_m / (w - 1) as f32;
-    let sy = world_m / (h - 1) as f32;
 
     let k_min = (lo / step_m).ceil() as i32;
     let k_max = (hi / step_m).floor() as i32;
@@ -856,76 +937,7 @@ pub fn extract_contours(hf: &HeightField, interval_m: f32) -> Vec<ContourPolylin
     while k <= k_max {
         let level = k as f32 * step_m;
         let is_index = k.rem_euclid(5) == 0;
-        segs.clear();
-
-        let mut y = 0usize;
-        while y + 1 < h {
-            let y1 = (y + stride).min(h - 1);
-            let ym0 = y as f32 * sy;
-            let ym1 = y1 as f32 * sy;
-            let mut x = 0usize;
-            while x + 1 < w {
-                let x1 = (x + stride).min(w - 1);
-                let v00 = heights[y * w + x];
-                let v10 = heights[y * w + x1];
-                let v11 = heights[y1 * w + x1];
-                let v01 = heights[y1 * w + x];
-
-                let mask = (usize::from(v00 >= level))
-                    | (usize::from(v10 >= level) << 1)
-                    | (usize::from(v11 >= level) << 2)
-                    | (usize::from(v01 >= level) << 3);
-                if mask == 0 || mask == 15 {
-                    x = x1;
-                    continue;
-                }
-
-                let xm0 = x as f32 * sx;
-                let xm1 = x1 as f32 * sx;
-                let p00 = [xm0, ym0];
-                let p10 = [xm1, ym0];
-                let p11 = [xm1, ym1];
-                let p01 = [xm0, ym1];
-
-                // Edge mid-crossings: 0=top, 1=right, 2=bottom, 3=left
-                let e_top = || interp_iso(p00, p10, v00, v10, level);
-                let e_right = || interp_iso(p10, p11, v10, v11, level);
-                let e_bottom = || interp_iso(p01, p11, v01, v11, level);
-                let e_left = || interp_iso(p00, p01, v00, v01, level);
-
-                match mask {
-                    1 | 14 => segs.push((e_left(), e_top())),
-                    2 | 13 => segs.push((e_top(), e_right())),
-                    3 | 12 => segs.push((e_left(), e_right())),
-                    4 | 11 => segs.push((e_right(), e_bottom())),
-                    6 | 9 => segs.push((e_top(), e_bottom())),
-                    7 | 8 => segs.push((e_left(), e_bottom())),
-                    5 => {
-                        let center = 0.25 * (v00 + v10 + v11 + v01);
-                        if center >= level {
-                            segs.push((e_left(), e_bottom()));
-                            segs.push((e_top(), e_right()));
-                        } else {
-                            segs.push((e_left(), e_top()));
-                            segs.push((e_right(), e_bottom()));
-                        }
-                    }
-                    10 => {
-                        let center = 0.25 * (v00 + v10 + v11 + v01);
-                        if center >= level {
-                            segs.push((e_left(), e_top()));
-                            segs.push((e_right(), e_bottom()));
-                        } else {
-                            segs.push((e_left(), e_bottom()));
-                            segs.push((e_top(), e_right()));
-                        }
-                    }
-                    _ => {}
-                }
-                x = x1;
-            }
-            y = y1;
-        }
+        extract_iso_segments(&heights, w, h, world_m, stride, level, &mut segs);
 
         for pts in stitch_segments(&segs) {
             out.push(ContourPolyline {
@@ -938,6 +950,79 @@ pub fn extract_contours(hf: &HeightField, interval_m: f32) -> Vec<ContourPolylin
     }
 
     out
+}
+
+/// Encodes flood inundation boundary contours (`flood_zones.geojson`) via Marching Squares
+/// as a standards-compliant GeoJSON `FeatureCollection` of `LineString` features with
+/// depth thresholds, flood mode, total storage volume (`m^3`), and flooded area telemetry.
+pub fn encode_flood_zones_geojson(flood: &FloodField, world_size_m: f32) -> (String, usize) {
+    let w = flood.width;
+    let h = flood.height;
+    let mut levels = Vec::new();
+    if flood.max_depth_m > 0.05 && w >= 2 && h >= 2 {
+        levels.push(0.05f32);
+        if flood.max_depth_m > 2.0 {
+            levels.push(1.0);
+        }
+        if flood.max_depth_m > 8.0 {
+            levels.push(5.0);
+        }
+    }
+
+    let stride = if w.max(h) > 512 {
+        (w.max(h) / 512).max(1)
+    } else {
+        1
+    };
+    let world_m = world_size_m.max(1.0);
+    let mut segs = Vec::new();
+    let mut features: Vec<(f32, Vec<[f32; 2]>)> = Vec::new();
+    for lvl in levels {
+        extract_iso_segments(&flood.depth_m, w, h, world_m, stride, lvl, &mut segs);
+        for pts in stitch_segments(&segs) {
+            features.push((lvl, pts));
+        }
+    }
+
+    let mut out = String::with_capacity(features.len() * 128 + 256);
+    out.push_str("{\n  \"type\": \"FeatureCollection\",\n");
+    out.push_str(&format!(
+        "  \"properties\": {{\"mode\":\"{}\",\"total_volume_m3\":{:.2},\"flooded_area_km2\":{:.6},\"flooded_area_pct\":{:.2},\"max_depth_m\":{:.2}}},\n",
+        flood.mode.name(),
+        flood.total_volume_m3,
+        flood.flooded_area_km2,
+        flood.flooded_area_pct,
+        flood.max_depth_m
+    ));
+    out.push_str("  \"features\": [\n");
+    for (fi, (lvl, pts)) in features.iter().enumerate() {
+        out.push_str(&format!(
+            "    {{\"type\":\"Feature\",\"properties\":{{\"mode\":\"{}\",\"depth_m\":{:.2}}},\"geometry\":{{\"type\":\"LineString\",\"coordinates\":[",
+            flood.mode.name(),
+            lvl
+        ));
+        for (pi, &[xm, ym]) in pts.iter().enumerate() {
+            if pi > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!("[{xm:.2},{ym:.2}]"));
+        }
+        let comma = if fi + 1 < features.len() { "," } else { "" };
+        out.push_str(&format!("]}}}}{comma}\n"));
+    }
+    out.push_str("  ]\n}\n");
+    (out, features.len())
+}
+
+/// Writes flood inundation boundary contours (`flood_zones.geojson`) to disk.
+pub fn export_flood_zones_geojson(
+    path: &Path,
+    flood: &FloodField,
+    world_size_m: f32,
+) -> io::Result<usize> {
+    let (text, count) = encode_flood_zones_geojson(flood, world_size_m);
+    std::fs::write(path, text)?;
+    Ok(count)
 }
 
 /// Exports topographic iso-elevation contour lines as a standards-compliant GeoJSON
@@ -1195,5 +1280,53 @@ mod tests {
         assert_eq!(features.len(), count);
         assert!(features[0].get("properties").and_then(|p| p.get("elevation_m")).is_some());
         assert!(features[0].get("properties").and_then(|p| p.get("is_index")).is_some());
+    }
+
+    #[test]
+    fn flood_zones_geojson_extracts_valid_boundary_polylines() {
+        use crate::mask::{FloodConfig, FloodMode, simulate_flood};
+
+        let mut hf = HeightField::new(
+            65,
+            65,
+            WorldScale {
+                world_size_m: 640.0,
+                max_elevation_m: 300.0,
+                sea_level_m: 0.0,
+                tileable: false,
+            },
+        );
+        for y in 0..65 {
+            for x in 0..65 {
+                let r_m = (x as f32 - 32.0).hypot(y as f32 - 32.0) * 10.0;
+                let i = hf.idx(x, y);
+                hf.bedrock[i] = if r_m < 180.0 {
+                    let u = r_m / 180.0;
+                    80.0 - 25.0 * (1.0 - u * u)
+                } else {
+                    80.0
+                };
+            }
+        }
+        let flood = simulate_flood(
+            &hf,
+            FloodConfig {
+                mode: FloodMode::Lake,
+                level_m: 0.0,
+                max_depth_m: None,
+            },
+        );
+        let (geojson, count) = encode_flood_zones_geojson(&flood, hf.scale.world_size_m);
+        assert!(count >= 3, "expected shoreline + depth contour rings, got {count}");
+        let parsed = parse_json(&geojson).expect("flood_zones.geojson must be valid JSON");
+        assert_eq!(
+            parsed.get("type").and_then(JsonVal::as_str),
+            Some("FeatureCollection")
+        );
+        let props = parsed.get("properties").unwrap();
+        assert_eq!(props.get("mode").and_then(JsonVal::as_str), Some("lake"));
+        assert!(props.get("total_volume_m3").and_then(JsonVal::as_f64).unwrap_or(0.0) > 500_000.0);
+        let feats = parsed.get("features").and_then(JsonVal::as_array).unwrap();
+        assert_eq!(feats.len(), count);
     }
 }

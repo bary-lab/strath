@@ -6,7 +6,8 @@
 use crate::field::HeightField;
 use crate::hydrology::compute_watersheds;
 use crate::parallel::par_for_each_row_mut;
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 
 /// Normalized `[0.0, 1.0]` single-channel mask matching a `HeightField`'s dimensions.
 #[derive(Debug, Clone)]
@@ -1448,6 +1449,290 @@ pub fn mask_landform(
     })
 }
 
+/// Physical hydrological flood inundation mode (`mask_flood` / `flood_sim`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloodMode {
+    /// Coastal storm-surge / sea-level rise connected inundation from map boundaries:
+    /// strictly blocked by intact continuous levees/ridges above `level_m`.
+    Surge,
+    /// Barnes (2014) Priority-Flood $O(N \log N)$ depression filling solving exact natural
+    /// spill elevations and storage depths for enclosed basins, calderas, and pluvial lakes.
+    Lake,
+}
+
+impl FloodMode {
+    pub fn from_str_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "surge" | "coastal" | "sea" | "tide" => Some(Self::Surge),
+            "lake" | "pluvial" | "basin" | "fill" | "depression" => Some(Self::Lake),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Surge => "surge",
+            Self::Lake => "lake",
+        }
+    }
+}
+
+/// Configuration for physical flood inundation & Priority-Flood depression filling (`mask_flood`).
+#[derive(Debug, Clone, Copy)]
+pub struct FloodConfig {
+    /// Simulation mode (`Surge` coastal boundary inundation or `Lake` Priority-Flood filling).
+    pub mode: FloodMode,
+    /// Target storm-surge / sea-level elevation in meters (used by `Surge` mode; default `20.0`).
+    pub level_m: f32,
+    /// Optional depth clamp / normalization ceiling in meters (`None` = natural spill depth).
+    pub max_depth_m: Option<f32>,
+}
+
+impl Default for FloodConfig {
+    fn default() -> Self {
+        Self {
+            mode: FloodMode::Lake,
+            level_m: 20.0,
+            max_depth_m: None,
+        }
+    }
+}
+
+/// Complete physical flood inundation result with depth field and volumetric storage telemetry.
+#[derive(Debug, Clone)]
+pub struct FloodField {
+    pub width: usize,
+    pub height: usize,
+    pub mode: FloodMode,
+    /// Water depth in meters per cell (`0.0` where dry).
+    pub depth_m: Vec<f32>,
+    /// Post-flood water surface elevation in meters per cell (`h + depth_m`).
+    pub filled_elevation_m: Vec<f32>,
+    /// Total inundated water volume in cubic meters (2D trapezoidal quadrature).
+    pub total_volume_m3: f64,
+    /// Number of inundated grid cells (`depth_m > 1e-4`).
+    pub flooded_cells: usize,
+    /// Flooded surface area in square kilometers.
+    pub flooded_area_km2: f64,
+    /// Percentage of total grid cells inundated (`0.0..=100.0`).
+    pub flooded_area_pct: f32,
+    /// Maximum water depth in meters across the entire terrain.
+    pub max_depth_m: f32,
+}
+
+#[inline]
+fn f32_to_ordered_u32(v: f32) -> u32 {
+    let bits = v.to_bits();
+    if bits & 0x8000_0000 != 0 {
+        !bits
+    } else {
+        bits ^ 0x8000_0000
+    }
+}
+
+/// Executes physically grounded flood inundation (`Surge` boundary-connected levee-respecting
+/// flooding or `Lake` Barnes Priority-Flood $O(N \log N)$ depression filling) and computes exact
+/// water depth, flooded area, and 2D trapezoidal storage volume ($\text{m}^3$).
+pub fn simulate_flood(hf: &HeightField, cfg: FloodConfig) -> FloodField {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    if w < 2 || h < 2 {
+        return FloodField {
+            width: w,
+            height: h,
+            mode: cfg.mode,
+            depth_m: vec![0.0; n],
+            filled_elevation_m: hf.combined_heights(),
+            total_volume_m3: 0.0,
+            flooded_cells: 0,
+            flooded_area_km2: 0.0,
+            flooded_area_pct: 0.0,
+            max_depth_m: 0.0,
+        };
+    }
+
+    let raw_h = hf.combined_heights();
+    let heights: Vec<f32> = raw_h
+        .iter()
+        .map(|&z| if z.is_finite() { z } else { 0.0 })
+        .collect();
+    let mut filled = heights.clone();
+
+    match cfg.mode {
+        FloodMode::Surge => {
+            let level = if cfg.level_m.is_finite() {
+                cfg.level_m
+            } else {
+                0.0
+            };
+            let mut visited = vec![false; n];
+            let mut queue = VecDeque::new();
+
+            for y in 0..h {
+                for x in 0..w {
+                    let on_edge = x == 0 || y == 0 || x + 1 == w || y + 1 == h;
+                    if !on_edge {
+                        continue;
+                    }
+                    let i = y * w + x;
+                    if heights[i] <= level && !visited[i] {
+                        visited[i] = true;
+                        filled[i] = level;
+                        queue.push_back(i);
+                    }
+                }
+            }
+
+            // 4-connected flood fill strictly respects continuous levees/ridges above `level`
+            while let Some(u) = queue.pop_front() {
+                let ux = u % w;
+                let uy = u / w;
+                let nbrs = [
+                    (ux.wrapping_sub(1), uy, ux > 0),
+                    (ux + 1, uy, ux + 1 < w),
+                    (ux, uy.wrapping_sub(1), uy > 0),
+                    (ux, uy + 1, uy + 1 < h),
+                ];
+                for (nx, ny, ok) in nbrs {
+                    if !ok {
+                        continue;
+                    }
+                    let ni = ny * w + nx;
+                    if !visited[ni] && heights[ni] <= level {
+                        visited[ni] = true;
+                        filled[ni] = level;
+                        queue.push_back(ni);
+                    }
+                }
+            }
+        }
+        FloodMode::Lake => {
+            // Barnes (2014) Priority-Flood O(N log N) exact spill-elevation solver
+            let mut visited = vec![false; n];
+            let mut heap: BinaryHeap<Reverse<(u32, usize)>> = BinaryHeap::with_capacity(w * 2 + h * 2);
+
+            for y in 0..h {
+                for x in 0..w {
+                    let on_edge = x == 0 || y == 0 || x + 1 == w || y + 1 == h;
+                    if !on_edge {
+                        continue;
+                    }
+                    let i = y * w + x;
+                    visited[i] = true;
+                    filled[i] = heights[i];
+                    heap.push(Reverse((f32_to_ordered_u32(heights[i]), i)));
+                }
+            }
+
+            const OFF8: [(isize, isize); 8] = [
+                (-1, 0),
+                (1, 0),
+                (0, -1),
+                (0, 1),
+                (-1, -1),
+                (1, -1),
+                (-1, 1),
+                (1, 1),
+            ];
+            let wi = w as isize;
+            let hi = h as isize;
+
+            while let Some(Reverse((_, u))) = heap.pop() {
+                let cur_z = filled[u];
+                let ux = (u % w) as isize;
+                let uy = (u / w) as isize;
+                for &(ox, oy) in &OFF8 {
+                    let nx = ux + ox;
+                    let ny = uy + oy;
+                    if nx < 0 || nx >= wi || ny < 0 || ny >= hi {
+                        continue;
+                    }
+                    let ni = (ny as usize) * w + (nx as usize);
+                    if !visited[ni] {
+                        visited[ni] = true;
+                        let spill_z = heights[ni].max(cur_z);
+                        filled[ni] = spill_z;
+                        heap.push(Reverse((f32_to_ordered_u32(spill_z), ni)));
+                    }
+                }
+            }
+        }
+    }
+
+    let clamp_depth = cfg.max_depth_m.filter(|d| d.is_finite() && *d > 0.0);
+    let dx = (hf.scale.world_size_m as f64) / (w - 1) as f64;
+    let dy = (hf.scale.world_size_m as f64) / (h - 1) as f64;
+    let cell_area_m2 = dx * dy;
+
+    let mut depth_m = vec![0.0f32; n];
+    let mut total_volume_m3 = 0.0f64;
+    let mut flooded_cells = 0usize;
+    let mut max_depth_m = 0.0f32;
+
+    for y in 0..h {
+        let wy = if y == 0 || y + 1 == h { 0.5 } else { 1.0 };
+        let row_off = y * w;
+        for x in 0..w {
+            let wx = if x == 0 || x + 1 == w { 0.5 } else { 1.0 };
+            let i = row_off + x;
+            let mut d = (filled[i] - heights[i]).max(0.0);
+            if let Some(cap) = clamp_depth
+                && d > cap
+            {
+                d = cap;
+                filled[i] = heights[i] + d;
+            }
+            depth_m[i] = d;
+            if d > 1e-4 {
+                flooded_cells += 1;
+                if d > max_depth_m {
+                    max_depth_m = d;
+                }
+                total_volume_m3 += (d as f64) * cell_area_m2 * wx * wy;
+            }
+        }
+    }
+
+    let flooded_area_km2 = (flooded_cells as f64 * cell_area_m2) / 1_000_000.0;
+    let flooded_area_pct = (flooded_cells as f32 * 100.0) / n as f32;
+
+    FloodField {
+        width: w,
+        height: h,
+        mode: cfg.mode,
+        depth_m,
+        filled_elevation_m: filled,
+        total_volume_m3,
+        flooded_cells,
+        flooded_area_km2,
+        flooded_area_pct,
+        max_depth_m,
+    }
+}
+
+/// Procedural selector running flood inundation (`Surge` or `Lake` Priority-Flood) and returning
+/// both the normalized `[0.0, 1.0]` flood depth mask and the full volumetric `FloodField`.
+pub fn mask_flood(hf: &HeightField, cfg: FloodConfig) -> (MaskField, FloodField) {
+    let field = simulate_flood(hf, cfg);
+    let norm_denom = cfg
+        .max_depth_m
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .unwrap_or(field.max_depth_m)
+        .max(1e-4);
+    let values = field
+        .depth_m
+        .iter()
+        .map(|&d| (d / norm_denom).clamp(0.0, 1.0))
+        .collect();
+    let mask = MaskField {
+        width: field.width,
+        height: field.height,
+        values,
+    };
+    (mask, field)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1853,5 +2138,123 @@ mod tests {
         assert!((ridge_mask.values[32 * 65 + 16] - 1.0).abs() < 1e-6);
         assert!((ridge_mask.values[32 * 65 + 32] - 0.0).abs() < 1e-6);
         assert!(mask_landform(&trough, "bogus_class", cfg).is_err());
+    }
+
+    #[test]
+    fn flood_surge_respects_levee_ring_and_inundates_after_breach() {
+        let scale = WorldScale {
+            world_size_m: 640.0, // cell_m = 10.0m for 65x65
+            max_elevation_m: 500.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let mut hf = HeightField::new(65, 65, scale);
+        for y in 0..65 {
+            for x in 0..65 {
+                let r_m = (x as f32 - 32.0).hypot(y as f32 - 32.0) * 10.0;
+                let i = hf.idx(x, y);
+                hf.bedrock[i] = if r_m < 120.0 {
+                    -5.0 // Lowland inland polder 20m below surge level
+                } else if r_m <= 165.0 {
+                    30.0 // Intact continuous levee ring well above surge level
+                } else {
+                    0.0 // Outer coastal plain connected to map boundary
+                };
+            }
+        }
+
+        let cfg = FloodConfig {
+            mode: FloodMode::Surge,
+            level_m: 15.0,
+            max_depth_m: None,
+        };
+        let protected = simulate_flood(&hf, cfg);
+        assert_eq!(
+            protected.depth_m[32 * 65 + 32],
+            0.0,
+            "intact levee ring must completely shield inland polder from storm surge"
+        );
+        assert!(
+            (protected.depth_m[2 * 65 + 2] - 15.0).abs() < 1e-4,
+            "outer coastal plain must flood to exact surge level 15m"
+        );
+        assert!((protected.max_depth_m - 15.0).abs() < 1e-4);
+
+        // Carve a breach across the East levee wall (y=31..=33, x=43..=50)
+        for y in 31..=33 {
+            for x in 43..=50 {
+                let i = hf.idx(x, y);
+                hf.bedrock[i] = 0.0;
+            }
+        }
+        let breached = simulate_flood(&hf, cfg);
+        assert!(
+            (breached.depth_m[32 * 65 + 32] - 20.0).abs() < 1e-4,
+            "breached levee must flood polder center to exact 20.0m depth, got {}",
+            breached.depth_m[32 * 65 + 32]
+        );
+        assert!((breached.max_depth_m - 20.0).abs() < 1e-4);
+        assert!(breached.total_volume_m3 > protected.total_volume_m3 + 500_000.0);
+
+        let (m, _) = mask_flood(&hf, cfg);
+        assert!((m.values[32 * 65 + 32] - 1.0).abs() < 1e-5);
+        assert!(m.values.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+    }
+
+    #[test]
+    fn flood_lake_priority_flood_matches_analytical_bowl_depth_and_volume() {
+        // 129x129 grid over 1280m x 1280m => cell_m = 10.0m, cell_area = 100.0 m^2
+        let scale = WorldScale {
+            world_size_m: 1280.0,
+            max_elevation_m: 500.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let mut hf = HeightField::new(129, 129, scale);
+        let rim_h = 100.0f32;
+        let radius_m = 300.0f32;
+        let center_depth = 40.0f32;
+
+        for y in 0..129 {
+            for x in 0..129 {
+                let r_m = (x as f32 - 64.0).hypot(y as f32 - 64.0) * 10.0;
+                let i = hf.idx(x, y);
+                hf.bedrock[i] = if r_m < radius_m {
+                    let u = r_m / radius_m;
+                    rim_h - center_depth * (1.0 - u * u)
+                } else {
+                    rim_h
+                };
+            }
+        }
+
+        let res = simulate_flood(
+            &hf,
+            FloodConfig {
+                mode: FloodMode::Lake,
+                level_m: 0.0,
+                max_depth_m: None,
+            },
+        );
+        assert!(
+            (res.max_depth_m - center_depth).abs() < 1e-4,
+            "expected exact center spill depth {center_depth}m, got {}",
+            res.max_depth_m
+        );
+        assert!(
+            (res.filled_elevation_m[64 * 129 + 64] - rim_h).abs() < 1e-4,
+            "expected filled surface at rim {rim_h}m"
+        );
+        // Exact analytical paraboloid volume: V = 0.5 * pi * R^2 * D
+        let exact_vol = 0.5 * std::f64::consts::PI * (radius_m as f64).powi(2) * (center_depth as f64);
+        let rel_err = ((res.total_volume_m3 - exact_vol) / exact_vol).abs();
+        assert!(
+            rel_err < 0.005,
+            "Priority-Flood volume {:.2} m^3 deviates from exact {:.2} m^3 by {:.4}%",
+            res.total_volume_m3,
+            exact_vol,
+            rel_err * 100.0
+        );
+        assert!(res.flooded_area_pct > 15.0 && res.flooded_area_pct < 20.0);
     }
 }

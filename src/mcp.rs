@@ -10,7 +10,9 @@ use crate::dsl::{TerrainPackage, execute_pipeline, parse_dsl, preset_dsl, preset
 use crate::eval::{evaluate_and_autofix, evaluate_terrain};
 use crate::gpu::{ComputeBackend, active_device_info};
 use crate::hydrology::compute_watersheds;
-use crate::io::geojson::{export_contours_geojson, export_roads_geojson};
+use crate::io::geojson::{
+    export_contours_geojson, export_flood_zones_geojson, export_roads_geojson,
+};
 use crate::io::html::write_html_inspector;
 use crate::io::mesh::{
     build_rtin_lod_pyramid, write_glb, write_glb_textured, write_obj, write_usda,
@@ -118,10 +120,10 @@ impl McpServer {
                     concat!(
                         "{{\"engine\":\"strath {}\",\"device\":\"{} ({})\",\"gpu\":{},",
                         "\"presets\":[\"alpine\",\"canyon\",\"volcanic\",\"highland\"],",
-                        "\"dsl_ops\":[\"world\",\"import_dem\",\"import_geojson\",\"ridged\",\"swiss\",\"fbm\",\"warp\",\"tectonic\",\"strata\",",
+                        "\"dsl_ops\":[\"world\",\"import_dem\",\"import_asc\",\"import_geojson\",\"ridged\",\"swiss\",\"fbm\",\"warp\",\"tectonic\",\"strata\",",
                         "\"volcano\",\"canyon\",\"canyon_river\",\"glacial_valley\",\"island\",\"highland\",\"loch\",\"normalize\",",
                         "\"flatten_spline\",\"stamp_plateau\",\"auto_road\",\"overhang_cliff\",\"carve_arch\",\"carve_cave\",",
-                        "\"mask_height\",\"mask_slope\",\"mask_curvature\",\"mask_flow\",\"mask_cavity\",\"mask_insolation\",\"mask_watershed\",\"mask_snow_drift\",\"mask_viewshed\",\"mask_landslide\",\"mask_landform\",\"mask_combine\",\"mask_blur\",\"apply_hardness\",",
+                        "\"mask_height\",\"mask_slope\",\"mask_curvature\",\"mask_flow\",\"mask_cavity\",\"mask_insolation\",\"mask_watershed\",\"mask_snow_drift\",\"mask_viewshed\",\"mask_landslide\",\"mask_landform\",\"mask_flood\",\"mask_combine\",\"mask_blur\",\"apply_hardness\",",
                         "\"erode_sw\",\"erode_drop\",\"thermal\",\"erode_glacial\",\"erode_coastal\",\"erode_wind\",\"hydro\",\"plunge_pools\",\"biome\",\"scatter\"]}}"
                     ),
                     env!("CARGO_PKG_VERSION"),
@@ -353,6 +355,14 @@ impl McpServer {
                 if !pkg.roads.is_empty() {
                     export_roads_geojson(&dir.join("roads.geojson"), &pkg.roads)
                         .map_err(|e| e.to_string())?;
+                }
+                if let Some(ref ffield) = pkg.flood {
+                    export_flood_zones_geojson(
+                        &dir.join("flood_zones.geojson"),
+                        ffield,
+                        pkg.field.scale.world_size_m,
+                    )
+                    .map_err(|e| e.to_string())?;
                 }
 
                 let [mesh0, mesh1, mesh2, mesh3] =
