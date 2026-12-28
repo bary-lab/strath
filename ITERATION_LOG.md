@@ -473,3 +473,16 @@
   - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
   - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**114/114**（91 单元测试 + 23 集成测试）全绿！
   - 双档 `release-lite` 体积：`lite` = **816.2 KiB (`835,808 B`, `<= 900 KB`, 仅增 `+48 B`)**、`full` = **2.26 MiB (`2,371,280 B`, `<= 2.64 MiB`, 仅增 `+48 B`)**。
+
+## `v3.5.13` — $O(N)$ 积分图多尺度 TPI/TRI (`mask_tpi`) 与矢量走廊梯形开挖/填筑 (`carve_corridor`，56 算子)
+- **$O(N)$ 积分图多尺度地形位置指数与崎岖度 ([`src/mask.rs`](./src/mask.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs), [`src/wasm_api.rs`](./src/wasm_api.rs))**：
+  - 新增第 55 个 DSL 算子 `mask_tpi`（`compute_tpi`、`TpiConfig`、`TpiField`、`TpiMode`）：采用高精度 `f64` 2D Summed-Area Table（前缀和积分图）实现 $O(1)$/像元任意半径与环形窗口 Weiss (2001) TPI 及 Riley (1999) 8 邻域 TRI，透传 `tpi: {mean_tri, tpi_std, ridge_pct, valley_pct}` 至 `wasm_api`。
+  - 解析单元测试验证倾斜平面内部 $TPI \equiv 0.0$（误差 `< 1e-4`），与暴力邻域均值完全一致（误差 `< 1e-4`），峰脊为正、谷坑为负。
+- **矢量走廊梯形开挖/填筑/顺坡整平算子 ([`src/level.rs`](./src/level.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs), [`src/wasm_api.rs`](./src/wasm_api.rs))**：
+  - 新增第 56 个 DSL 算子 `carve_corridor`（`apply_carve_corridor`、`apply_carve_corridor_geojson`、`CorridorConfig`、`CorridorResult`）：支持内联 JSON 点列 `points=[[...]]`、分号点列或 GeoJSON `LineString` 文件，沿垂直平齐端面走廊按标准梯形横断面执行 `carve`/`raise`/`flatten` 并精确记录 `cut_m3`/`fill_m3`/`length_m`。
+  - 解析运河单元测试验证开挖与填筑总体积与解析式 $V=(W+sD)D\cdot L$ 误差严格 `< 2.5%`，同时覆盖 GeoJSON 导入与畸形输入零 Panic。
+- **全栈三目标验证、安全审计与体积核验**：
+  - `#![forbid(unsafe_code)]`：`0` `unsafe`、`0` 生产 `.unwrap()/.expect()`。
+  - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
+  - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**118/118**（94 单元测试 + 24 集成测试）全绿！
+  - 双档 `release-lite` 体积：`lite` = **832.4 KiB (`852,368 B`, `<= 900 KB`)**、`full` = **2.28 MiB (`2,387,872 B`, `<= 2.64 MiB`)**。

@@ -754,6 +754,375 @@ pub fn apply_grade_pad(hf: &mut HeightField, cfg: &GradePadConfig) -> Result<Gra
     })
 }
 
+/// Excavation / embankment mode for trapezoidal vector corridor grading (`carve_corridor`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CorridorMode {
+    /// Excavate a trapezoidal channel / canal / road cut below terrain (`depth_m`).
+    Carve,
+    /// Build a trapezoidal levee / dike / embankment crest above terrain (`depth_m`).
+    Raise,
+    /// Grade a smooth flat roadbed following smoothed centerline elevation with `1:bank_slope` daylight slopes.
+    Flatten,
+}
+
+impl CorridorMode {
+    pub fn from_str_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "carve" | "cut" | "canal" | "channel" | "river" => Some(Self::Carve),
+            "raise" | "fill" | "levee" | "berm" | "embankment" => Some(Self::Raise),
+            "flatten" | "grade" | "road" => Some(Self::Flatten),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Carve => "carve",
+            Self::Raise => "raise",
+            Self::Flatten => "flatten",
+        }
+    }
+}
+
+/// Configuration for trapezoidal vector corridor excavation / embankment (`carve_corridor`).
+#[derive(Debug, Clone)]
+pub struct CorridorConfig {
+    /// Centerline polyline vertices (normalized `[0, 1]` UV if all coords are in `[0, 1]`, else physical meters).
+    pub points: Vec<[f32; 2]>,
+    /// Flat channel bed / levee crest width $W$ in meters (`> 0`, default `40.0`).
+    pub width_m: f32,
+    /// Excavation depth or embankment height $D$ in meters (`>= 0`, default `12.0`).
+    pub depth_m: f32,
+    /// Bank slope horizontal-to-vertical ratio $s$ (`1:s`, e.g. `1.5` = `1.5m` run per `1m` rise).
+    pub bank_slope_hv: f32,
+    /// Corridor grading mode (`Carve`, `Raise`, or `Flatten`).
+    pub mode: CorridorMode,
+}
+
+impl Default for CorridorConfig {
+    fn default() -> Self {
+        Self {
+            points: vec![[0.1, 0.5], [0.5, 0.5], [0.9, 0.5]],
+            width_m: 40.0,
+            depth_m: 12.0,
+            bank_slope_hv: 1.5,
+            mode: CorridorMode::Carve,
+        }
+    }
+}
+
+/// Earthwork volume & geometric summary returned by [`apply_carve_corridor`].
+#[derive(Debug, Clone, Copy)]
+pub struct CorridorResult {
+    pub mode: CorridorMode,
+    pub length_m: f64,
+    pub cut_m3: f64,
+    pub fill_m3: f64,
+    pub net_m3: f64,
+    pub modified_cells: usize,
+}
+
+/// Executes trapezoidal cross-section corridor excavation (`Carve`), embankment construction
+/// (`Raise`), or smooth centerline flattening (`Flatten`) along `cfg.points`, returning exact
+/// 2D trapezoidal earthwork volumes (`cut_m3`, `fill_m3`, `length_m`).
+pub fn apply_carve_corridor(
+    hf: &mut HeightField,
+    cfg: &CorridorConfig,
+) -> Result<CorridorResult, String> {
+    if cfg.points.len() < 2 {
+        return Err("carve_corridor requires at least 2 centerline points".into());
+    }
+    if !cfg.width_m.is_finite() || cfg.width_m <= 0.0 {
+        return Err("carve_corridor `width` must be finite and > 0".into());
+    }
+    if !cfg.depth_m.is_finite() || cfg.depth_m < 0.0 {
+        return Err("carve_corridor `depth` must be finite and >= 0".into());
+    }
+    if !cfg.bank_slope_hv.is_finite() || cfg.bank_slope_hv <= 0.05 {
+        return Err("carve_corridor `bank_slope` must be finite and > 0.05".into());
+    }
+
+    let w = hf.width;
+    let h = hf.height;
+    if w < 2 || h < 2 {
+        return Err("heightfield too small for carve_corridor".into());
+    }
+    let world_m = hf.scale.world_size_m.max(1.0);
+    let cell_m = hf.cell_size_m().max(0.25);
+
+    // Detect UV [0..1] vs physical meter coordinates
+    let is_uv = cfg
+        .points
+        .iter()
+        .all(|&[x, y]| x.is_finite() && y.is_finite() && (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y));
+    let mut pts_m: Vec<[f32; 2]> = Vec::with_capacity(cfg.points.len());
+    for &[x, y] in &cfg.points {
+        if !x.is_finite() || !y.is_finite() {
+            return Err("carve_corridor contains non-finite coordinate".into());
+        }
+        if is_uv {
+            pts_m.push([x * world_m, y * world_m]);
+        } else {
+            pts_m.push([x.clamp(0.0, world_m), y.clamp(0.0, world_m)]);
+        }
+    }
+
+    // Densify centerline stations to sample smooth terrain elevation along the corridor
+    let mut dense: Vec<[f32; 3]> = Vec::new();
+    let mut total_len_m = 0.0f64;
+    for (seg_idx, ab) in pts_m.windows(2).enumerate() {
+        let seg_len = (ab[1][0] - ab[0][0]).hypot(ab[1][1] - ab[0][1]);
+        if seg_len < 1e-4 {
+            continue;
+        }
+        total_len_m += seg_len as f64;
+        let steps = ((seg_len / (cell_m * 0.75)).ceil() as usize).clamp(4, 512);
+        let k0 = usize::from(seg_idx > 0);
+        for k in k0..=steps {
+            let t = k as f32 / steps as f32;
+            let xm = ab[0][0] + (ab[1][0] - ab[0][0]) * t;
+            let ym = ab[0][1] + (ab[1][1] - ab[0][1]) * t;
+            let fx = (xm / world_m).clamp(0.0, 1.0) * (w - 1) as f32;
+            let fy = (ym / world_m).clamp(0.0, 1.0) * (h - 1) as f32;
+            let z = hf.sample_height_and_grad(fx, fy).0;
+            dense.push([xm, ym, z]);
+        }
+    }
+    if dense.len() < 2 {
+        return Err("carve_corridor centerline has zero length".into());
+    }
+
+    // For Flatten mode, gently smooth longitudinal station elevation
+    if cfg.mode == CorridorMode::Flatten {
+        let m = dense.len();
+        let mut zs: Vec<f32> = dense.iter().map(|p| p[2]).collect();
+        let mut tmp = zs.clone();
+        for _ in 0..8 {
+            for k in 1..m - 1 {
+                tmp[k] = 0.25 * zs[k - 1] + 0.5 * zs[k] + 0.25 * zs[k + 1];
+            }
+            zs.copy_from_slice(&tmp);
+        }
+        for (p, &z) in dense.iter_mut().zip(zs.iter()) {
+            p[2] = z;
+        }
+    }
+
+    let half_w = 0.5 * cfg.width_m;
+    let depth = cfg.depth_m;
+    let bank_s = cfg.bank_slope_hv.clamp(0.1, 20.0);
+    let inv_bank = 1.0 / bank_s;
+    let max_reach = half_w + bank_s * depth.max(40.0) + cell_m * 2.0;
+
+    let orig_heights = hf.combined_heights();
+    let mut new_heights = orig_heights.clone();
+    let inv_wm1 = world_m / (w - 1) as f32;
+    let inv_hm1 = world_m / (h - 1) as f32;
+    let last_seg = dense.len() - 2;
+    let segs = &dense;
+    let mode = cfg.mode;
+
+    // Bounding box of polyline + max reach for fast culling
+    let mut bb_x0 = f32::INFINITY;
+    let mut bb_x1 = f32::NEG_INFINITY;
+    let mut bb_y0 = f32::INFINITY;
+    let mut bb_y1 = f32::NEG_INFINITY;
+    for p in segs {
+        bb_x0 = bb_x0.min(p[0] - max_reach);
+        bb_x1 = bb_x1.max(p[0] + max_reach);
+        bb_y0 = bb_y0.min(p[1] - max_reach);
+        bb_y1 = bb_y1.max(p[1] + max_reach);
+    }
+
+    par_for_each_row_mut(&mut new_heights, w, |y, row| {
+        let wy = y as f32 * inv_hm1;
+        if wy < bb_y0 || wy > bb_y1 {
+            return;
+        }
+        for (x, dst_h) in row.iter_mut().enumerate() {
+            let wx = x as f32 * inv_wm1;
+            if wx < bb_x0 || wx > bb_x1 {
+                continue;
+            }
+            let mut best_d2 = max_reach * max_reach;
+            let mut best_z = 0.0f32;
+            let mut best_si = 0usize;
+            let mut best_u = 0.0f32;
+            let mut hit = false;
+
+            for (si, ab) in segs.windows(2).enumerate() {
+                let ax = ab[0][0];
+                let ay = ab[0][1];
+                let dx = ab[1][0] - ax;
+                let dy = ab[1][1] - ay;
+                let len2 = dx * dx + dy * dy;
+                if len2 <= 1e-8 {
+                    continue;
+                }
+                let u = ((wx - ax) * dx + (wy - ay) * dy) / len2;
+                let t = u.clamp(0.0, 1.0);
+                let px = ax + dx * t;
+                let py = ay + dy * t;
+                let d2 = (wx - px) * (wx - px) + (wy - py) * (wy - py);
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_z = ab[0][2] + (ab[1][2] - ab[0][2]) * t;
+                    best_si = si;
+                    best_u = u;
+                    hit = true;
+                }
+            }
+
+            // Perpendicular square end-stations at corridor start/end portals (no endcap bulge)
+            if !hit || (best_si == 0 && best_u < -1e-4) || (best_si == last_seg && best_u > 1.0 + 1e-4) {
+                continue;
+            }
+            let d = best_d2.sqrt();
+            let cur = *dst_h;
+            let bank_d = (d - half_w).max(0.0);
+            *dst_h = match mode {
+                CorridorMode::Carve => {
+                    let bed = best_z - depth;
+                    let env = bed + bank_d * inv_bank;
+                    cur.min(env)
+                }
+                CorridorMode::Raise => {
+                    let crest = best_z + depth;
+                    let env = crest - bank_d * inv_bank;
+                    cur.max(env)
+                }
+                CorridorMode::Flatten => {
+                    if d <= half_w {
+                        best_z
+                    } else if cur > best_z {
+                        cur.min(best_z + bank_d * inv_bank)
+                    } else {
+                        cur.max(best_z - bank_d * inv_bank)
+                    }
+                }
+            };
+        }
+    });
+
+    // Compute exact 2D trapezoidal earthwork volumes and commit heights
+    let dx = (world_m as f64) / (w - 1) as f64;
+    let dy = (world_m as f64) / (h - 1) as f64;
+    let cell_area_m2 = dx * dy;
+    let mut cut_m3 = 0.0f64;
+    let mut fill_m3 = 0.0f64;
+    let mut modified_cells = 0usize;
+
+    for y in 0..h {
+        let wy_t = if y == 0 || y + 1 == h { 0.5 } else { 1.0 };
+        let row_off = y * w;
+        for x in 0..w {
+            let wx_t = if x == 0 || x + 1 == w { 0.5 } else { 1.0 };
+            let i = row_off + x;
+            let dz = (new_heights[i] - orig_heights[i]) as f64;
+            if dz.abs() > 1e-5 {
+                modified_cells += 1;
+                let vol = dz.abs() * cell_area_m2 * wx_t * wy_t;
+                if dz > 0.0 {
+                    fill_m3 += vol;
+                } else {
+                    cut_m3 += vol;
+                }
+            }
+        }
+    }
+
+    commit_graded_heights(hf, &orig_heights, &new_heights);
+
+    Ok(CorridorResult {
+        mode,
+        length_m: total_len_m,
+        cut_m3,
+        fill_m3,
+        net_m3: fill_m3 - cut_m3,
+        modified_cells,
+    })
+}
+
+/// Loads one or more `LineString`/`MultiLineString`/`Polygon` features from a GeoJSON file
+/// and applies [`apply_carve_corridor`] to each centerline, aggregating total volumes and length.
+pub fn apply_carve_corridor_geojson(
+    hf: &mut HeightField,
+    path: &std::path::Path,
+    width_m: f32,
+    depth_m: f32,
+    bank_slope_hv: f32,
+    mode: CorridorMode,
+) -> Result<CorridorResult, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read corridor GeoJSON `{}`: {e}", path.display()))?;
+    let parsed = crate::io::geojson::parse_geojson(&text)?;
+    let all_lines: Vec<&Vec<[f64; 2]>> = parsed
+        .lines
+        .iter()
+        .chain(parsed.polygons.iter())
+        .filter(|l| l.len() >= 2)
+        .collect();
+    if all_lines.is_empty() {
+        return Err("corridor GeoJSON contains no LineString or Polygon with >= 2 vertices".into());
+    }
+
+    // Auto-project lon/lat or metric coordinates cleanly onto [0, world_size_m]
+    let world_m = hf.scale.world_size_m as f64;
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for line in &all_lines {
+        for &[x, y] in *line {
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+    }
+    let is_uv = min_x >= 0.0 && max_x <= 1.0 && min_y >= 0.0 && max_y <= 1.0;
+    let is_metric = !is_uv && min_x >= 0.0 && max_x <= world_m * 1.05 && min_y >= 0.0 && max_y <= world_m * 1.05;
+
+    let mut agg = CorridorResult {
+        mode,
+        length_m: 0.0,
+        cut_m3: 0.0,
+        fill_m3: 0.0,
+        net_m3: 0.0,
+        modified_cells: 0,
+    };
+    for line in all_lines {
+        let pts: Vec<[f32; 2]> = if is_uv || is_metric {
+            line.iter().map(|&[x, y]| [x as f32, y as f32]).collect()
+        } else {
+            let span = (max_x - min_x).max(max_y - min_y).max(1e-6);
+            line.iter()
+                .map(|&[x, y]| {
+                    let u = 0.08 + 0.84 * ((x - min_x) / span);
+                    let v = 0.08 + 0.84 * ((y - min_y) / span);
+                    [u as f32, v as f32]
+                })
+                .collect()
+        };
+        let r = apply_carve_corridor(
+            hf,
+            &CorridorConfig {
+                points: pts,
+                width_m,
+                depth_m,
+                bank_slope_hv,
+                mode,
+            },
+        )?;
+        agg.length_m += r.length_m;
+        agg.cut_m3 += r.cut_m3;
+        agg.fill_m3 += r.fill_m3;
+        agg.net_m3 += r.net_m3;
+        agg.modified_cells += r.modified_cells;
+    }
+    Ok(agg)
+}
+
 /// Configuration for least-cost 8-neighbor A* switchback terrain road pathfinding (`auto_road`).
 #[derive(Debug, Clone, Copy)]
 pub struct AutoRoadConfig {
@@ -1500,5 +1869,88 @@ mod tests {
         )
         .unwrap();
         assert!((rc.cut_m3 - rc.fill_m3).abs() / (rc.cut_m3 + rc.fill_m3) < 0.02);
+    }
+
+    #[test]
+    fn carve_corridor_matches_analytical_trapezoidal_canal_volume_and_imports_geojson() {
+        // 161x161 grid over 1600m x 1600m => exact cell_m = 10.0m, cell_area = 100.0 m^2
+        let scale = WorldScale {
+            world_size_m: 1600.0,
+            max_elevation_m: 500.0,
+            sea_level_m: -50.0,
+            tileable: false,
+        };
+        let mut hf = HeightField::new(161, 161, scale);
+        hf.bedrock.fill(200.0);
+
+        // Carve straight trapezoidal canal: W = 40m, D = 12m, bank_slope s = 1.5, L = 1280m (0.1..0.9)
+        let w_m = 40.0f64;
+        let d_m = 12.0f64;
+        let s = 1.5f64;
+        let l_m = 0.8 * 1600.0;
+        let exact_vol = (w_m + s * d_m) * d_m * l_m;
+
+        let res = apply_carve_corridor(
+            &mut hf,
+            &CorridorConfig {
+                points: vec![[0.1, 0.5], [0.5, 0.5], [0.9, 0.5]],
+                width_m: w_m as f32,
+                depth_m: d_m as f32,
+                bank_slope_hv: s as f32,
+                mode: CorridorMode::Carve,
+            },
+        )
+        .unwrap();
+
+        let rel_err = ((res.cut_m3 - exact_vol) / exact_vol).abs();
+        assert!(
+            rel_err < 0.025,
+            "trapezoidal canal cut volume {:.1} m^3 deviates from exact {:.1} m^3 by {:.3}%",
+            res.cut_m3,
+            exact_vol,
+            rel_err * 100.0
+        );
+        assert!(res.fill_m3 < 1.0);
+        assert!((res.length_m - l_m).abs() < 1.0);
+        assert!((hf.elevation(80, 80) - (200.0 - 12.0)).abs() < 1e-4);
+
+        // Verify Raise mode builds an embankment with exact analytical fill volume
+        let mut hf_raise = HeightField::new(161, 161, scale);
+        hf_raise.bedrock.fill(100.0);
+        let r_fill = apply_carve_corridor(
+            &mut hf_raise,
+            &CorridorConfig {
+                points: vec![[0.1, 0.5], [0.9, 0.5]],
+                width_m: w_m as f32,
+                depth_m: d_m as f32,
+                bank_slope_hv: s as f32,
+                mode: CorridorMode::Raise,
+            },
+        )
+        .unwrap();
+        assert!(((r_fill.fill_m3 - exact_vol) / exact_vol).abs() < 0.025);
+        assert!((hf_raise.elevation(80, 80) - 112.0).abs() < 1e-4);
+
+        // Verify GeoJSON LineString import & malformed input zero-panic rejection
+        let dir = std::env::temp_dir().join("strath_corridor_geojson_v3513");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let gj_path = dir.join("canal.geojson");
+        std::fs::write(
+            &gj_path,
+            r#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"LineString","coordinates":[[0.15,0.5],[0.85,0.5]]}}]}"#,
+        )
+        .unwrap();
+        let mut hf_gj = HeightField::new(81, 81, scale);
+        hf_gj.bedrock.fill(150.0);
+        let rgj = apply_carve_corridor_geojson(&mut hf_gj, &gj_path, 40.0, 10.0, 1.5, CorridorMode::Carve).unwrap();
+        assert!(rgj.cut_m3 > 400_000.0);
+
+        let bad_gj = dir.join("bad.geojson");
+        std::fs::write(&bad_gj, "{not valid json").unwrap();
+        assert!(apply_carve_corridor_geojson(&mut hf_gj, &bad_gj, 40.0, 10.0, 1.5, CorridorMode::Carve).is_err());
+        assert!(apply_carve_corridor(&mut hf_gj, &CorridorConfig { points: vec![[0.5, 0.5]], ..CorridorConfig::default() }).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

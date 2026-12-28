@@ -2335,6 +2335,252 @@ pub fn mask_wind_exposure(hf: &HeightField, cfg: WindExposureConfig) -> (MaskFie
     (mask, field)
 }
 
+/// Output normalization mode for Weiss (2001) Topographic Position Index (`mask_tpi`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TpiMode {
+    /// Symmetric mapping around `0.5` (`1.0` = prominent ridge/peak, `0.5` = flat/midslope, `0.0` = deep valley/pit).
+    Both,
+    /// Positive landforms only (`1.0` = ridge/peak, `0.0` = flat or valley).
+    Ridge,
+    /// Negative landforms only (`1.0` = deep valley/trough, `0.0` = flat or ridge).
+    Valley,
+}
+
+impl TpiMode {
+    pub fn from_str_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "both" | "signed" | "all" => Some(Self::Both),
+            "ridge" | "positive" | "convex" | "peak" => Some(Self::Ridge),
+            "valley" | "negative" | "concave" | "trough" => Some(Self::Valley),
+            _ => None,
+        }
+    }
+}
+
+/// Configuration for $O(N)$ Summed-Area Table Weiss (2001) TPI & Riley (1999) TRI (`mask_tpi`).
+#[derive(Debug, Clone, Copy)]
+pub struct TpiConfig {
+    /// Outer window half-width radius in meters (default `150.0`).
+    pub radius_m: f32,
+    /// Optional inner annulus exclusion radius in meters (`0.0` = full box excluding center cell).
+    pub inner_radius_m: f32,
+    /// Mask output mode (`Both`, `Ridge`, or `Valley`).
+    pub mode: TpiMode,
+}
+
+impl Default for TpiConfig {
+    fn default() -> Self {
+        Self {
+            radius_m: 150.0,
+            inner_radius_m: 0.0,
+            mode: TpiMode::Both,
+        }
+    }
+}
+
+/// Multiscale Weiss (2001) Topographic Position Index (TPI) & Riley (1999) Terrain Ruggedness Index (TRI).
+#[derive(Debug, Clone)]
+pub struct TpiField {
+    pub width: usize,
+    pub height: usize,
+    /// Weiss (2001) TPI in meters (`h0 - mean_window(r)`): positive = ridge/peak, negative = valley/pit.
+    pub tpi: Vec<f32>,
+    /// Riley (1999) 8-neighbor Terrain Ruggedness Index `sqrt(sum((h_i - h0)^2))` in meters.
+    pub tri: Vec<f32>,
+    /// Spatial mean Riley TRI in meters.
+    pub mean_tri: f32,
+    /// Spatial standard deviation of TPI in meters (Weiss 2001 classification scale).
+    pub tpi_std: f32,
+    /// Percentage of cells classified as prominent ridges/peaks (`TPI > +1.0 * tpi_std`).
+    pub ridge_pct: f32,
+    /// Percentage of cells classified as incised valleys/pits (`TPI < -1.0 * tpi_std`).
+    pub valley_pct: f32,
+}
+
+/// Computes $O(N)$ multiscale Weiss (2001) Topographic Position Index via an `f64` 2D Summed-Area
+/// Table (integral image) alongside exact Riley (1999) 8-neighbor Terrain Ruggedness Index (TRI).
+pub fn compute_tpi(hf: &HeightField, cfg: TpiConfig) -> TpiField {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    if w < 2 || h < 2 {
+        return TpiField {
+            width: w,
+            height: h,
+            tpi: vec![0.0; n],
+            tri: vec![0.0; n],
+            mean_tri: 0.0,
+            tpi_std: 0.0,
+            ridge_pct: 0.0,
+            valley_pct: 0.0,
+        };
+    }
+
+    let cell_m = hf.cell_size_m().max(0.25);
+    let r_out = ((cfg.radius_m / cell_m).round() as usize).clamp(1, w.max(h));
+    let r_in = if cfg.inner_radius_m > 0.0 {
+        ((cfg.inner_radius_m / cell_m).round() as usize).min(r_out.saturating_sub(1))
+    } else {
+        0usize
+    };
+
+    let raw_h = hf.combined_heights();
+    let heights: Vec<f32> = raw_h
+        .iter()
+        .map(|&z| if z.is_finite() { z } else { 0.0 })
+        .collect();
+
+    // 1. Build exact f64 2D Summed-Area Table (Integral Image) in O(N)
+    let sw = w + 1;
+    let mut sat = vec![0.0f64; (h + 1) * sw];
+    for y in 0..h {
+        let mut row_acc = 0.0f64;
+        let h_off = y * w;
+        let prev_sat = y * sw;
+        let cur_sat = (y + 1) * sw;
+        for x in 0..w {
+            row_acc += heights[h_off + x] as f64;
+            sat[cur_sat + x + 1] = sat[prev_sat + x + 1] + row_acc;
+        }
+    }
+
+    let rect_sum = |x0: usize, y0: usize, x1: usize, y1: usize| -> f64 {
+        sat[(y1 + 1) * sw + (x1 + 1)]
+            - sat[y0 * sw + (x1 + 1)]
+            - sat[(y1 + 1) * sw + x0]
+            + sat[y0 * sw + x0]
+    };
+
+    // 2. Evaluate O(1)-per-cell TPI and 8-neighbor Riley TRI in parallel rows
+    let mut pairs = vec![[0.0f32; 2]; n];
+    par_for_each_row_mut(&mut pairs, w, |y, row| {
+        let oy0 = y.saturating_sub(r_out);
+        let oy1 = (y + r_out).min(h - 1);
+        let iy0 = y.saturating_sub(r_in);
+        let iy1 = (y + r_in).min(h - 1);
+        let y_up = y.saturating_sub(1);
+        let y_dn = (y + 1).min(h - 1);
+
+        for (x, dst) in row.iter_mut().enumerate() {
+            let h0 = heights[y * w + x];
+
+            let ox0 = x.saturating_sub(r_out);
+            let ox1 = (x + r_out).min(w - 1);
+            let outer_sum = rect_sum(ox0, oy0, ox1, oy1);
+            let outer_cnt = (ox1 - ox0 + 1) * (oy1 - oy0 + 1);
+
+            let (win_sum, win_cnt) = if r_in > 0 {
+                let ix0 = x.saturating_sub(r_in);
+                let ix1 = (x + r_in).min(w - 1);
+                let inner_sum = rect_sum(ix0, iy0, ix1, iy1);
+                let inner_cnt = (ix1 - ix0 + 1) * (iy1 - iy0 + 1);
+                if outer_cnt > inner_cnt {
+                    (outer_sum - inner_sum, outer_cnt - inner_cnt)
+                } else {
+                    (outer_sum, outer_cnt)
+                }
+            } else if outer_cnt > 1 {
+                (outer_sum - h0 as f64, outer_cnt - 1)
+            } else {
+                (outer_sum, outer_cnt)
+            };
+
+            let mean_nb = win_sum / win_cnt.max(1) as f64;
+            let tpi_v = (h0 as f64 - mean_nb) as f32;
+
+            // Riley (1999) TRI = sqrt(sum_{(nx,ny) in 8-neighbors} (h_nb - h0)^2)
+            let x_lt = x.saturating_sub(1);
+            let x_rt = (x + 1).min(w - 1);
+            let nbs = [
+                heights[y_up * w + x_lt],
+                heights[y_up * w + x],
+                heights[y_up * w + x_rt],
+                heights[y * w + x_lt],
+                heights[y * w + x_rt],
+                heights[y_dn * w + x_lt],
+                heights[y_dn * w + x],
+                heights[y_dn * w + x_rt],
+            ];
+            let mut sq_sum = 0.0f32;
+            for nb in nbs {
+                let d = nb - h0;
+                sq_sum += d * d;
+            }
+            let tri_v = sq_sum.sqrt();
+
+            *dst = [tpi_v, tri_v];
+        }
+    });
+
+    let mut tpi = Vec::with_capacity(n);
+    let mut tri = Vec::with_capacity(n);
+    let mut tpi_sum = 0.0f64;
+    let mut tri_sum = 0.0f64;
+    for [tv, rv] in pairs {
+        tpi.push(tv);
+        tri.push(rv);
+        tpi_sum += tv as f64;
+        tri_sum += rv as f64;
+    }
+
+    let mean_tpi = tpi_sum / n as f64;
+    let var_tpi = tpi
+        .iter()
+        .map(|&v| {
+            let d = v as f64 - mean_tpi;
+            d * d
+        })
+        .sum::<f64>()
+        / n as f64;
+    let tpi_std = var_tpi.sqrt() as f32;
+    let mean_tri = (tri_sum / n as f64) as f32;
+
+    let mut ridge_cells = 0usize;
+    let mut valley_cells = 0usize;
+    if tpi_std > 1e-4 {
+        for &v in &tpi {
+            if v > tpi_std {
+                ridge_cells += 1;
+            } else if v < -tpi_std {
+                valley_cells += 1;
+            }
+        }
+    }
+
+    TpiField {
+        width: w,
+        height: h,
+        tpi,
+        tri,
+        mean_tri,
+        tpi_std,
+        ridge_pct: (ridge_cells as f32 * 100.0) / n as f32,
+        valley_pct: (valley_cells as f32 * 100.0) / n as f32,
+    }
+}
+
+/// Procedural selector generating a normalized `[0.0, 1.0]` Weiss (2001) TPI landform mask
+/// (`Both`, `Ridge`, or `Valley`) plus full `TpiField` & Riley (1999) TRI statistics.
+pub fn mask_tpi(hf: &HeightField, cfg: TpiConfig) -> (MaskField, TpiField) {
+    let field = compute_tpi(hf, cfg);
+    let scale = (field.tpi_std * 2.5).max(1e-3);
+    let values = field
+        .tpi
+        .iter()
+        .map(|&v| match cfg.mode {
+            TpiMode::Both => (0.5 + 0.5 * (v / scale).clamp(-1.0, 1.0)).clamp(0.0, 1.0),
+            TpiMode::Ridge => (v / scale).clamp(0.0, 1.0),
+            TpiMode::Valley => (-v / scale).clamp(0.0, 1.0),
+        })
+        .collect();
+    let mask = MaskField {
+        width: field.width,
+        height: field.height,
+        values,
+    };
+    (mask, field)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3049,5 +3295,104 @@ mod tests {
 
         let (m, _) = mask_wind_exposure(&ridge, west_cfg);
         assert!(m.values.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+    }
+
+    #[test]
+    fn tpi_integral_image_is_zero_on_tilted_plane_matches_bruteforce_and_separates_ridges_valleys() {
+        let scale = WorldScale {
+            world_size_m: 640.0, // 65x65 => exact cell_m = 10.0m
+            max_elevation_m: 1000.0,
+            sea_level_m: -100.0,
+            tileable: false,
+        };
+
+        // 1. Uniform tilted plane: interior TPI must be identically 0.0 (< 1e-4)
+        let mut plane = HeightField::new(65, 65, scale);
+        for y in 0..65 {
+            for x in 0..65 {
+                let i = plane.idx(x, y);
+                plane.bedrock[i] = 100.0 + (x as f32) * 3.5 + (y as f32) * 2.25;
+            }
+        }
+        let cfg = TpiConfig {
+            radius_m: 60.0, // r_out = 6 cells
+            inner_radius_m: 0.0,
+            mode: TpiMode::Both,
+        };
+        let tp_plane = compute_tpi(&plane, cfg);
+        for y in 8..57 {
+            for x in 8..57 {
+                let v = tp_plane.tpi[y * 65 + x];
+                assert!(
+                    v.abs() < 1e-4,
+                    "tilted plane interior TPI at ({x},{y}) = {v:.6} must be 0.0"
+                );
+            }
+        }
+
+        // 2. Ridge + Valley synthetic terrain: verify exact match vs brute-force neighborhood mean
+        let mut terrain = HeightField::new(65, 65, scale);
+        for y in 0..65 {
+            for x in 0..65 {
+                let peak = 250.0 * (-(((x as f32 - 20.0).powi(2) + (y as f32 - 32.0).powi(2)) / 72.0)).exp();
+                let pit = -220.0 * (-(((x as f32 - 46.0).powi(2) + (y as f32 - 32.0).powi(2)) / 72.0)).exp();
+                let i = terrain.idx(x, y);
+                terrain.bedrock[i] = 400.0 + peak + pit;
+            }
+        }
+        let tf = compute_tpi(&terrain, cfg);
+        assert!(
+            tf.tpi[32 * 65 + 20] > 60.0,
+            "peak must have strongly positive TPI, got {:.2}",
+            tf.tpi[32 * 65 + 20]
+        );
+        assert!(
+            tf.tpi[32 * 65 + 46] < -50.0,
+            "pit/valley must have strongly negative TPI, got {:.2}",
+            tf.tpi[32 * 65 + 46]
+        );
+        assert!(tf.mean_tri > 1.0 && tf.ridge_pct > 2.0 && tf.valley_pct > 2.0);
+
+        // Compare SAT TPI against explicit brute-force mean at multiple probe points
+        let r = 6usize;
+        for &(px, py) in &[(20usize, 32usize), (46, 32), (32, 32), (12, 18), (50, 48)] {
+            let mut sum = 0.0f64;
+            let mut cnt = 0usize;
+            for ny in py.saturating_sub(r)..=(py + r).min(64) {
+                for nx in px.saturating_sub(r)..=(px + r).min(64) {
+                    if nx == px && ny == py {
+                        continue;
+                    }
+                    sum += terrain.elevation(nx, ny) as f64;
+                    cnt += 1;
+                }
+            }
+            let brute = (terrain.elevation(px, py) as f64 - sum / cnt as f64) as f32;
+            let sat_v = tf.tpi[py * 65 + px];
+            assert!(
+                (sat_v - brute).abs() < 1e-4,
+                "SAT TPI ({sat_v:.6}) vs brute-force ({brute:.6}) mismatch at ({px},{py})"
+            );
+        }
+
+        // Verify annular window & ridge/valley mask modes
+        let (m_r, _) = mask_tpi(
+            &terrain,
+            TpiConfig {
+                radius_m: 80.0,
+                inner_radius_m: 20.0,
+                mode: TpiMode::Ridge,
+            },
+        );
+        assert!(m_r.values[32 * 65 + 20] > 0.8 && m_r.values[32 * 65 + 46] < 0.01);
+        let (m_v, _) = mask_tpi(
+            &terrain,
+            TpiConfig {
+                radius_m: 80.0,
+                inner_radius_m: 20.0,
+                mode: TpiMode::Valley,
+            },
+        );
+        assert!(m_v.values[32 * 65 + 46] > 0.8 && m_v.values[32 * 65 + 20] < 0.01);
     }
 }

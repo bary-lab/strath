@@ -68,6 +68,13 @@ pub fn generate_and_eval_json(
         ),
         None => "null".to_string(),
     };
+    let tpi_json = match &pkg.tpi {
+        Some(t) => format!(
+            "{{\"mean_tri\":{:.3},\"tpi_std\":{:.3},\"ridge_pct\":{:.2},\"valley_pct\":{:.2}}}",
+            t.mean_tri, t.tpi_std, t.ridge_pct, t.valley_pct
+        ),
+        None => "null".to_string(),
+    };
     let pads_json: Vec<String> = pkg
         .graded_pads
         .iter()
@@ -85,6 +92,21 @@ pub fn generate_and_eval_json(
             )
         })
         .collect();
+    let corr_json: Vec<String> = pkg
+        .corridors
+        .iter()
+        .map(|c| {
+            format!(
+                "{{\"mode\":\"{}\",\"length_m\":{:.2},\"cut_m3\":{:.2},\"fill_m3\":{:.2},\"net_m3\":{:.2},\"modified_cells\":{}}}",
+                c.mode.name(),
+                c.length_m,
+                c.cut_m3,
+                c.fill_m3,
+                c.net_m3,
+                c.modified_cells
+            )
+        })
+        .collect();
     Ok(format!(
         concat!(
             "{{\n",
@@ -98,12 +120,14 @@ pub fn generate_and_eval_json(
             "  \"waterfalls\": {},\n",
             "  \"roads\": {},\n",
             "  \"graded_pads\": [{}],\n",
+            "  \"corridors\": [{}],\n",
             "  \"masks\": {},\n",
             "  \"volumetric_features\": {},\n",
             "  \"flood\": {},\n",
             "  \"twi\": {},\n",
             "  \"insolation\": {},\n",
             "  \"wind_exposure\": {},\n",
+            "  \"tpi\": {},\n",
             "  \"eval\": {}\n",
             "}}"
         ),
@@ -118,12 +142,14 @@ pub fn generate_and_eval_json(
         pkg.hydrology.waterfalls.len(),
         pkg.roads.len(),
         pads_json.join(","),
+        corr_json.join(","),
         pkg.masks.len(),
         pkg.volumetric_features.len(),
         flood_json,
         twi_json,
         insol_json,
         wind_json,
+        tpi_json,
         eval.to_json()
     ))
 }
@@ -367,5 +393,29 @@ world res=64 size=1280 max_h=1200 sea=0 seed=62
             .expect("wind_exposure telemetry must be present");
         assert!(wind.get("mean_sx_deg").and_then(JsonVal::as_f64).is_some());
         assert!(wind.get("exposed_pct").and_then(JsonVal::as_f64).unwrap_or(0.0) > 1.0);
+    }
+
+    #[test]
+    fn wasm_api_supports_tpi_tri_and_carve_corridor() {
+        let dsl = "\
+world res=64 size=1600 max_h=1000 sea=0 seed=63
+| ridged freq=1.4 oct=5 sharp=2.0 amp=800 mode=replace
+| carve_corridor points=[[0.1,0.5],[0.5,0.5],[0.9,0.5]] width=40 depth=15 bank_slope=1.5 mode=carve
+| mask_tpi radius=140 mode=both out=tpi_mask
+| hydro fill_lakes=false
+| biome theme=alpine
+";
+        let out = generate_and_eval_json(dsl, 64, None).unwrap();
+        let parsed = parse_json(&out).unwrap();
+        let corrs = parsed
+            .get("corridors")
+            .and_then(JsonVal::as_array)
+            .expect("corridors array must exist");
+        assert_eq!(corrs.len(), 1);
+        assert!(corrs[0].get("cut_m3").and_then(JsonVal::as_f64).unwrap_or(0.0) > 100_000.0);
+
+        let tpi = parsed.get("tpi").expect("tpi telemetry must exist");
+        assert!(tpi.get("mean_tri").and_then(JsonVal::as_f64).unwrap_or(0.0) > 1.0);
+        assert!(tpi.get("tpi_std").and_then(JsonVal::as_f64).unwrap_or(0.0) > 1.0);
     }
 }

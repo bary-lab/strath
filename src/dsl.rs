@@ -26,17 +26,19 @@ use crate::io::geojson::{
     GeoCoordSpace, GeoJsonImportConfig, GeoJsonMode, import_geojson_file,
 };
 use crate::level::{
-    AutoRoadConfig, GradePadConfig, GradePadResult, PadElevation, PadShape, PlateauConfig,
-    RoutedRoad, SplineFlattenConfig, apply_flatten_spline, apply_grade_pad, apply_stamp_plateau,
+    AutoRoadConfig, CorridorConfig, CorridorMode, CorridorResult, GradePadConfig, GradePadResult,
+    PadElevation, PadShape, PlateauConfig, RoutedRoad, SplineFlattenConfig, apply_carve_corridor,
+    apply_carve_corridor_geojson, apply_flatten_spline, apply_grade_pad, apply_stamp_plateau,
     route_road,
 };
 use crate::mask::{
     CurvatureMode, FloodConfig, FloodField, FloodMode, GeomorphonConfig, InsolationConfig,
     InsolationField, LandslideConfig, MaskCombineOp, MaskRegister, SnowDriftConfig, SolarSeason,
-    TwiConfig, TwiField, ViewshedConfig, WindExposureConfig, WindExposureField,
-    apply_hardness_mask, mask_blur, mask_cavity, mask_combine, mask_curvature, mask_flood,
-    mask_flow, mask_height, mask_insolation_with_config, mask_landform, mask_landslide, mask_slope,
-    mask_snow_drift, mask_twi, mask_viewshed, mask_watershed, mask_wind_exposure,
+    TpiConfig, TpiField, TpiMode, TwiConfig, TwiField, ViewshedConfig, WindExposureConfig,
+    WindExposureField, apply_hardness_mask, mask_blur, mask_cavity, mask_combine, mask_curvature,
+    mask_flood, mask_flow, mask_height, mask_insolation_with_config, mask_landform, mask_landslide,
+    mask_slope, mask_snow_drift, mask_tpi, mask_twi, mask_viewshed, mask_watershed,
+    mask_wind_exposure,
 };
 use crate::noise::FractalParams;
 use crate::tectonics::{
@@ -105,6 +107,8 @@ pub struct TerrainPackage {
     pub roads: Vec<RoutedRoad>,
     /// Civil-engineering cut/fill graded site pads (`grade_pad`).
     pub graded_pads: Vec<GradePadResult>,
+    /// Trapezoidal excavated/raised/flattened vector corridors (`carve_corridor`).
+    pub corridors: Vec<CorridorResult>,
     /// Optional physical flood inundation simulation (`mask_flood` / `flood_sim`) exportable as `flood_zones.geojson`.
     pub flood: Option<FloodField>,
     /// Optional Beven & Kirkby Topographic Wetness Index (`mask_twi`) statistics.
@@ -113,6 +117,8 @@ pub struct TerrainPackage {
     pub insolation: Option<InsolationField>,
     /// Optional Winstral (2002) upwind wind exposure & shelter (`mask_wind_exposure`) statistics.
     pub wind_exposure: Option<WindExposureField>,
+    /// Optional Weiss (2001) Topographic Position Index & Riley (1999) TRI (`mask_tpi`) statistics.
+    pub tpi: Option<TpiField>,
     pub theme: BiomeTheme,
     pub backend_name: String,
     pub used_gpu: bool,
@@ -356,6 +362,41 @@ fn parse_spline_points(spec: &str) -> Result<Vec<[f32; 2]>, String> {
     Ok(pts)
 }
 
+fn parse_corridor_points(spec: &str) -> Result<Vec<[f32; 2]>, String> {
+    let trimmed = spec.trim();
+    if trimmed.starts_with('[') {
+        let val = crate::json::parse_json(trimmed)
+            .map_err(|e| format!("invalid carve_corridor JSON points: {e}"))?;
+        let arr = val
+            .as_array()
+            .ok_or_else(|| "carve_corridor `points` must be a JSON array of [x,y] pairs".to_string())?;
+        let mut pts = Vec::with_capacity(arr.len());
+        for item in arr {
+            let pair = item
+                .as_array()
+                .ok_or_else(|| "each carve_corridor point must be a [x,y] array".to_string())?;
+            if pair.len() < 2 {
+                return Err("each carve_corridor point must contain at least 2 coordinates".into());
+            }
+            let x = pair[0]
+                .as_f64()
+                .ok_or_else(|| "carve_corridor point x must be numeric".to_string())?
+                as f32;
+            let y = pair[1]
+                .as_f64()
+                .ok_or_else(|| "carve_corridor point y must be numeric".to_string())?
+                as f32;
+            pts.push([x, y]);
+        }
+        if pts.len() < 2 {
+            return Err("carve_corridor requires at least 2 points".into());
+        }
+        Ok(pts)
+    } else {
+        parse_spline_points(trimmed)
+    }
+}
+
 fn get_f32(args: &HashMap<String, String>, key: &str, default: f32) -> f32 {
     args.get(key)
         .and_then(|s| s.trim_end_matches(['m', 'd', 'e', 'g']).parse::<f32>().ok())
@@ -428,10 +469,12 @@ pub fn execute_pipeline(
     let mut volumetric_features: Vec<VolumetricFeature> = Vec::new();
     let mut roads: Vec<RoutedRoad> = Vec::new();
     let mut graded_pads: Vec<GradePadResult> = Vec::new();
+    let mut corridors: Vec<CorridorResult> = Vec::new();
     let mut flood: Option<FloodField> = None;
     let mut twi: Option<TwiField> = None;
     let mut insolation: Option<InsolationField> = None;
     let mut wind_exposure: Option<WindExposureField> = None;
+    let mut tpi: Option<TpiField> = None;
     let mut used_gpu = false;
     let mut stage_timings_ms = Vec::new();
 
@@ -825,6 +868,28 @@ pub fn execute_pipeline(
                 let (m, wfield) = mask_wind_exposure(&hf, cfg);
                 masks.insert(out_name, m);
                 wind_exposure = Some(wfield);
+            }
+            "mask_tpi" => {
+                let out_name = st
+                    .args
+                    .get("out")
+                    .cloned()
+                    .unwrap_or_else(|| "tpi_mask".to_string());
+                let d = TpiConfig::default();
+                let mode = match st.args.get("mode") {
+                    None => d.mode,
+                    Some(ms) => TpiMode::from_str_name(ms).ok_or_else(|| {
+                        format!("unknown mask_tpi mode `{ms}` (expected both|ridge|valley)")
+                    })?,
+                };
+                let cfg = TpiConfig {
+                    radius_m: get_f32(&st.args, "radius", d.radius_m),
+                    inner_radius_m: get_f32(&st.args, "inner_radius", d.inner_radius_m),
+                    mode,
+                };
+                let (m, tfield) = mask_tpi(&hf, cfg);
+                masks.insert(out_name, m);
+                tpi = Some(tfield);
             }
             "mask_combine" => {
                 let a_name = st
@@ -1281,6 +1346,43 @@ pub fn execute_pipeline(
                 let res = apply_grade_pad(&mut hf, &cfg)?;
                 graded_pads.push(res);
             }
+            "carve_corridor" => {
+                let d = CorridorConfig::default();
+                let width_m = get_f32(&st.args, "width", d.width_m);
+                let depth_m = get_f32(&st.args, "depth", d.depth_m);
+                let bank_slope_hv = get_f32(&st.args, "bank_slope", d.bank_slope_hv);
+                let mode = match st.args.get("mode") {
+                    None => d.mode,
+                    Some(ms) => CorridorMode::from_str_name(ms).ok_or_else(|| {
+                        format!("unknown carve_corridor mode `{ms}` (expected carve|raise|flatten)")
+                    })?,
+                };
+                let res = if let Some(path_str) = st.args.get("path") {
+                    apply_carve_corridor_geojson(
+                        &mut hf,
+                        std::path::Path::new(path_str),
+                        width_m,
+                        depth_m,
+                        bank_slope_hv,
+                        mode,
+                    )?
+                } else if let Some(pts_spec) = st.args.get("points") {
+                    let points = parse_corridor_points(pts_spec)?;
+                    apply_carve_corridor(
+                        &mut hf,
+                        &CorridorConfig {
+                            points,
+                            width_m,
+                            depth_m,
+                            bank_slope_hv,
+                            mode,
+                        },
+                    )?
+                } else {
+                    return Err("carve_corridor requires `points=...` or `path=<file.geojson>`".into());
+                };
+                corridors.push(res);
+            }
             "stamp_plateau" => {
                 let cfg = PlateauConfig {
                     cx: get_f32(&st.args, "cx", 0.5),
@@ -1464,10 +1566,12 @@ pub fn execute_pipeline(
         volumetric_features,
         roads,
         graded_pads,
+        corridors,
         flood,
         twi,
         insolation,
         wind_exposure,
+        tpi,
         theme,
         backend_name: format!("{} ({})", dev.name, dev.backend),
         used_gpu,
@@ -1709,6 +1813,12 @@ pub fn inspect_pipeline(pipeline: &Pipeline, res_override: Option<usize>) -> Pip
             }
             "mask_wind_exposure" => {
                 let n = st.args.get("out").cloned().unwrap_or_else(|| "wind_mask".into());
+                if !masks_created.contains(&n) {
+                    masks_created.push(n);
+                }
+            }
+            "mask_tpi" => {
+                let n = st.args.get("out").cloned().unwrap_or_else(|| "tpi_mask".into());
                 if !masks_created.contains(&n) {
                     masks_created.push(n);
                 }

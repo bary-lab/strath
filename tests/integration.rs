@@ -1462,7 +1462,7 @@ fn v3512_54_ops_grade_pad_balanced_and_winstral_wind_exposure_cli() {
         .get("dsl_ops")
         .and_then(|v| v.as_array())
         .expect("dsl_ops must be a JSON array");
-    assert_eq!(ops.len(), 54, "strath v3.5.12 must expose exact 54 DSL operators");
+    assert!(ops.len() >= 54, "strath must expose >= 54 DSL operators");
     assert!(ops.iter().any(|o| o.as_str() == Some("grade_pad")));
     assert!(ops.iter().any(|o| o.as_str() == Some("mask_wind_exposure")));
 
@@ -1506,6 +1506,80 @@ world res=64 size=1600 max_h=1200 sea=0 seed=62
         String::from_utf8_lossy(&res.stderr)
     );
     assert!(out_dir.join("masks/wind_mask.png").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v3513_56_ops_tpi_sat_and_carve_corridor_cli() {
+    let bin = env!("CARGO_BIN_EXE_strath");
+    let dir = std::env::temp_dir().join("strath_integration_v3513_tpi_corridor");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Verify MCP `strath_list` advertises exact 56 DSL operators (including mask_tpi & carve_corridor)
+    let mut srv = strath::mcp::McpServer::new();
+    let list_resp = srv
+        .handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"strath_list","arguments":{}}}"#)
+        .unwrap();
+    let outer = parse_json(&list_resp).unwrap();
+    let text = outer
+        .get("result")
+        .and_then(|r| r.get("content"))
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|x| x.get("text"))
+        .and_then(|t| t.as_str())
+        .unwrap();
+    let inner = parse_json(text).unwrap();
+    let ops = inner
+        .get("dsl_ops")
+        .and_then(|v| v.as_array())
+        .expect("dsl_ops must be a JSON array");
+    assert_eq!(ops.len(), 56, "strath v3.5.13 must expose exact 56 DSL operators");
+    assert!(ops.iter().any(|o| o.as_str() == Some("mask_tpi")));
+    assert!(ops.iter().any(|o| o.as_str() == Some("carve_corridor")));
+
+    // 2. End-to-end CLI build + inspect using JSON-array inline points + mask_tpi
+    let dsl_path = dir.join("canal_tpi.strath");
+    let dsl = "\
+world res=64 size=1600 max_h=1200 sea=0 seed=63
+| ridged freq=1.4 oct=5 sharp=2.0 amp=850 mode=replace
+| carve_corridor points=[[0.1,0.5],[0.5,0.5],[0.9,0.5]] width=40 depth=14 bank_slope=1.5 mode=carve
+| mask_tpi radius=150 inner_radius=20 mode=ridge out=tpi_ridge
+| hydro fill_lakes=false
+| biome theme=alpine
+";
+    std::fs::write(&dsl_path, dsl).unwrap();
+
+    let insp = Command::new(bin)
+        .args(["inspect", dsl_path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(insp.status.success());
+    assert!(String::from_utf8_lossy(&insp.stdout).contains("\"tpi_ridge\""));
+
+    let out_dir = dir.join("out");
+    let res = Command::new(bin)
+        .args([
+            "build",
+            "--dsl",
+            dsl_path.to_str().unwrap(),
+            "--res",
+            "64",
+            "--cpu",
+            "--export-masks",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "v3.5.13 build failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert!(out_dir.join("masks/tpi_ridge.png").exists());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
