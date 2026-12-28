@@ -23,9 +23,10 @@ use strath::io::mesh::{
 };
 use strath::io::png::write_rgb8_png;
 use strath::io::raster::{
-    write_albedo_png, write_erosion_masks_png, write_esri_asc, write_exr, write_geotiff,
-    write_heightmap_png, write_mask_png16, write_normal_map_png, write_orm_png, write_r16,
-    write_rivers_geojson, write_scatter_csv, write_splatmaps, write_unity_raw,
+    export_default_splatmap, export_splatmap, write_albedo_png, write_erosion_masks_png,
+    write_esri_asc, write_exr, write_geotiff, write_heightmap_png, write_mask_png16,
+    write_normal_map_png, write_orm_png, write_r16, write_rivers_geojson, write_scatter_csv,
+    write_splatmaps, write_unity_raw,
 };
 use strath::mcp::McpServer;
 use strath::noise::FractalParams;
@@ -307,6 +308,8 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
             "--clouds",
             "--contours",
             "--variants",
+            "--splatmap",
+            "--splatmap-sharpness",
         ],
         &[
             "--cpu",
@@ -362,6 +365,11 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         return Err("`--contours` interval must be > 0".into());
     }
     let variants = parsed.parse_usize("--variants", 1, 1, 32)?;
+    let splatmap_spec = parsed.str_opt("--splatmap").map(String::from);
+    let splatmap_sharpness = parsed.parse_f32("--splatmap-sharpness", 1.0)?;
+    if splatmap_sharpness < 0.25 {
+        return Err("`--splatmap-sharpness` must be >= 0.25".into());
+    }
 
     let base_dsl_src = load_dsl(&parsed, res)?;
     let base_pipe = parse_dsl(&base_dsl_src).map_err(|e| format!("DSL parse error: {e}"))?;
@@ -601,6 +609,56 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
             let mp = mask_dir.join(format!("{safe_name}.png"));
             write_mask_png16(&mp, mf).map_err(|e| io_err("write", &mp, e))?;
         }
+    }
+
+    if let Some(ref spec) = splatmap_spec {
+        let p_sp = dir.join("splatmap.png");
+        if spec.trim().eq_ignore_ascii_case("auto") {
+            export_default_splatmap(&p_sp, &pkg.field, &pkg.biomes, splatmap_sharpness)
+                .map_err(|e| io_err("write", &p_sp, e))?;
+            mesh_summary.push_str(" | splatmap=auto(R+G+B+A=255)");
+        } else {
+            let names: Vec<&str> = spec
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if names.len() != 4 {
+                return Err(format!(
+                    "`--splatmap` requires `auto` or exactly 4 comma-separated mask names (R,G,B,A), got `{spec}`"
+                ));
+            }
+            let resolve_ch = |ch_spec: &str| -> Result<Vec<f32>, String> {
+                let (inv, name) = match ch_spec.strip_prefix('!') {
+                    Some(n) => (true, n),
+                    None => (false, ch_spec),
+                };
+                let mf = pkg.masks.get(name).ok_or_else(|| {
+                    format!("`--splatmap` references unknown mask `{name}` (define it with mask_* in DSL)")
+                })?;
+                if inv {
+                    Ok(mf.values.iter().map(|&v| (1.0 - v).clamp(0.0, 1.0)).collect())
+                } else {
+                    Ok(mf.values.clone())
+                }
+            };
+            let ch_r = resolve_ch(names[0])?;
+            let ch_g = resolve_ch(names[1])?;
+            let ch_b = resolve_ch(names[2])?;
+            let ch_a = resolve_ch(names[3])?;
+            export_splatmap(
+                &p_sp,
+                pkg.field.width,
+                pkg.field.height,
+                [&ch_r, &ch_g, &ch_b, &ch_a],
+                splatmap_sharpness,
+            )?;
+            mesh_summary.push_str(&format!(" | splatmap={} (R+G+B+A=255)", spec.trim()));
+        }
+    } else if do_export_all {
+        let p_sp = dir.join("splatmap.png");
+        export_default_splatmap(&p_sp, &pkg.field, &pkg.biomes, splatmap_sharpness)
+            .map_err(|e| io_err("write", &p_sp, e))?;
     }
 
     if do_html {

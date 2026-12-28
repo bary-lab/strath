@@ -1210,3 +1210,110 @@ world res=65 size=1280 max_h=800 sea=0 seed=59
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v3510_twi_50th_op_and_strict_unit_partition_splatmap_cli() {
+    use strath::io::png::decode_rgba8_png;
+
+    let bin = env!("CARGO_BIN_EXE_strath");
+    let dir = std::env::temp_dir().join("strath_integration_v3510_twi_splat");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Verify MCP `strath_list` advertises the exact 50-operator milestone
+    let mut srv = strath::mcp::McpServer::new();
+    let list_resp = srv
+        .handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"strath_list","arguments":{}}}"#)
+        .unwrap();
+    let outer = parse_json(&list_resp).unwrap();
+    let text = outer
+        .get("result")
+        .and_then(|r| r.get("content"))
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|x| x.get("text"))
+        .and_then(|t| t.as_str())
+        .unwrap();
+    let inner = parse_json(text).unwrap();
+    let ops = inner
+        .get("dsl_ops")
+        .and_then(|v| v.as_array())
+        .expect("dsl_ops must be a JSON array");
+    assert_eq!(ops.len(), 50, "strath v3.5.10 must expose exact 50 DSL operators");
+    assert!(ops.iter().any(|o| o.as_str() == Some("mask_twi")));
+
+    // 2. Build a terrain defining 4 semantic masks (cliff, meadow, twi_wet, snow) and export strict RGBA splatmap.png
+    let dsl_path = dir.join("splat_world.strath");
+    let dsl = "\
+world res=64 size=2048 max_h=1600 sea=0 seed=60
+| ridged freq=1.6 oct=5 sharp=2.1 amp=1400 mode=replace
+| mask_slope min_deg=26 max_deg=65 falloff=6 out=cliff
+| mask_twi min_slope=0.01 out=twi_wet
+| mask_height min=900 max=1600 falloff=120 out=snow
+| mask_height min=0 max=850 falloff=120 out=meadow
+| hydro fill_lakes=false
+| biome theme=alpine
+";
+    std::fs::write(&dsl_path, dsl).unwrap();
+
+    let out_dir = dir.join("out");
+    let out = Command::new(bin)
+        .args([
+            "build",
+            "--dsl",
+            dsl_path.to_str().unwrap(),
+            "--res",
+            "64",
+            "--cpu",
+            "--splatmap",
+            "cliff,meadow,twi_wet,snow",
+            "--splatmap-sharpness",
+            "1.4",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "v3.5.10 build --splatmap failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let sp_bytes = std::fs::read(out_dir.join("splatmap.png")).expect("missing splatmap.png");
+    let (sw, sh, rgba) = decode_rgba8_png(&sp_bytes).expect("splatmap.png must decode as 8-bit RGBA");
+    assert_eq!((sw, sh), (64, 64));
+    let mut max_ch = [0u8; 4];
+    for px in rgba.chunks_exact(4) {
+        let sum = px[0] as u16 + px[1] as u16 + px[2] as u16 + px[3] as u16;
+        assert_eq!(sum, 255, "every splatmap pixel must sum strictly to 255");
+        for c in 0..4 {
+            max_ch[c] = max_ch[c].max(px[c]);
+        }
+    }
+    // All 4 ecological layers must actively contribute on the ridged alpine world
+    assert!(
+        max_ch.iter().all(|&m| m > 30),
+        "expected all 4 RGBA channels active, got max_ch={max_ch:?}"
+    );
+
+    // Invalid `--splatmap` mask count or unknown mask must return clean error without panic
+    let bad = Command::new(bin)
+        .args([
+            "build",
+            "--dsl",
+            dsl_path.to_str().unwrap(),
+            "--res",
+            "64",
+            "--cpu",
+            "--splatmap",
+            "cliff,meadow,missing_mask",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(!stderr.contains("panicked") && stderr.contains("error:"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

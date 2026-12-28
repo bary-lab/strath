@@ -2,7 +2,7 @@
 
 [English](./README.md) | [简体中文](./README.zh-CN.md)
 
-**`strath`**（*苏格兰盖尔语 / 地质学术语：被河流与冰川深切基岩形成的宽阔岩阶河谷*）是一款**仅 2.23 MiB 单文件、全平台原生、100% 安全 Rust (`#![forbid(unsafe_code)]`)、零运行时依赖的 GPU 物理侵蚀地形引擎**，正面替代数 GB 体积的 SideFX Houdini HeightFields、仅限 Windows 且收费的 QuadSpinner Gaea 2、World Machine 与 World Creator。
+**`strath`**（*苏格兰盖尔语 / 地质学术语：被河流与冰川深切基岩形成的宽阔岩阶河谷*）是一款**仅 2.25 MiB 单文件、全平台原生、100% 安全 Rust (`#![forbid(unsafe_code)]`)、零运行时依赖的 GPU 物理侵蚀地形引擎**，正面替代数 GB 体积的 SideFX Houdini HeightFields、仅限 Windows 且收费的 QuadSpinner Gaea 2、World Machine 与 World Creator。
 
 ---
 
@@ -26,14 +26,14 @@
 
 ## 核心优势与竞品对比
 
-| 维度 | SideFX Houdini HeightFields | QuadSpinner Gaea 2 | World Machine | **`strath` (`v3.5.9`)** |
+| 维度 | SideFX Houdini HeightFields | QuadSpinner Gaea 2 | World Machine | **`strath` (`v3.5.10`)** |
 | :--- | :--- | :--- | :--- | :--- |
-| **安装体量** | 3–5 GB+ | ~10 GB | 数百 MB | **`799.8 KiB` (`lite` 纯 CPU) / `2.23 MiB` (`full` GPU)** |
+| **安装体量** | 3–5 GB+ | ~10 GB | 数百 MB | **`816.1 KiB` (`lite` 纯 CPU) / `2.25 MiB` (`full` GPU)** |
 | **跨平台支持** | Win / macOS / Linux | **仅限 Windows** | Win 主力 | **全平台单文件：macOS Metal · Linux Vulkan · Win DX12/Vulkan + 浏览器 `wasm32-unknown-unknown` (`wasm_api`)** |
 | **授权定价** | 订阅制（\$269–\$4,495/年） | 免费限 1K / \$99–\$299 | 免费限 1K / \$119–\$1,999 | **MIT / Apache-2.0 开源免费，无分辨率锁、无核数锁** |
-| **GPU 侵蚀与真 3D 体积** | OpenCL / VDB（重型） | 仅 2.5D 高度场 | 仅 2.5D 高度场 | **100% GPU 6 核融合 `GpuSession` + 瀑布深潭/冲积扇/流域分割 (`mask_watershed`) / 雪崩风雪堆积 (`mask_snow_drift`) / 3D 通视域 (`mask_viewshed`) / 无限边坡滑坡风险 (`mask_landslide`) / 10 类 Geomorphon 地貌分类 (`mask_landform`) / 风暴潮与 Priority-Flood 洪水仿真 (`mask_flood` → `flood_zones.geojson`) + 真 3D 体积 SDF 悬崖倒挂、石拱与山洞** |
-| **太阳辐射生态、GIS 与关卡寻路** | 重型 DCC 管线 | PNG16 / RAW / EXR / Mesh | 分块需高阶付费版 | **多方位角太阳辐射生态 (`mask_insolation`) + Strahler 高程积分 (`eval`) + A* 盘山公路寻路 (`auto_road` → `roads.geojson`) + 命名遮罩图 + GeoJSON 雕刻 & 等高线 + 双向 GeoTIFF `.tif` / ESRI `.asc` (`import_asc`) / `.r16` / `.raw` + 内嵌 PBR `.glb`、OpenUSD `.usda`、量化 Web 瓦片 JSON & `LOD0`–`LOD3`** |
-| **AI 原生与工程安全** | 依赖外部桥接开启数 GB 软件 | 无 | 无 | **`< 250` tokens 管道式 DSL（49 算子）+ 多随机种子批生成 `--variants N` + 零模拟 `strath inspect` / 土方 `strath diff` / `wasm_api` + `#![forbid(unsafe_code)]`（`0` unsafe、`0` 生产 unwrap）+ Slim 5 MCP Server** |
+| **GPU 侵蚀与真 3D 体积** | OpenCL / VDB（重型） | 仅 2.5D 高度场 | 仅 2.5D 高度场 | **100% GPU 6 核融合 `GpuSession` + 瀑布深潭/冲积扇/流域分割 (`mask_watershed`) / 雪崩风雪堆积 (`mask_snow_drift`) / 3D 通视域 (`mask_viewshed`) / 无限边坡滑坡风险 (`mask_landslide`) / 10 类 Geomorphon 地貌分类 (`mask_landform`) / 洪水仿真 (`mask_flood`) / Beven-Kirkby 地形湿度指数 (`mask_twi`) + 真 3D 体积 SDF 悬崖倒挂、石拱与山洞** |
+| **太阳辐射生态、GIS 与关卡寻路** | 重型 DCC 管线 | PNG16 / RAW / EXR / Mesh | 分块需高阶付费版 | **多方位角太阳辐射生态 (`mask_insolation`) + Strahler 高程积分 (`eval`) + 严格单位分解 RGBA Splatmap (`--splatmap`, `R+G+B+A==255`) + A* 盘山公路寻路 (`auto_road` → `roads.geojson`) + 命名遮罩图 + GeoJSON 雕刻 & 等高线 + 双向 GeoTIFF `.tif` / ESRI `.asc` (`import_asc`) / `.r16` / `.raw` + 内嵌 PBR `.glb`、OpenUSD `.usda`、量化 Web 瓦片 JSON & `LOD0`–`LOD3`** |
+| **AI 原生与工程安全** | 依赖外部桥接开启数 GB 软件 | 无 | 无 | **`< 250` tokens 管道式 DSL（50 算子里程碑）+ 多随机种子批生成 `--variants N` + 零模拟 `strath inspect` / 土方 `strath diff` / `wasm_api` + `#![forbid(unsafe_code)]`（`0` unsafe、`0` 生产 unwrap）+ Slim 5 MCP Server** |
 
 完整竞品调研报告见 [`COMPETITOR_ANALYSIS.md`](./COMPETITOR_ANALYSIS.md)。
 
@@ -61,6 +61,7 @@
    - **物理时辰大气与双层体积云 (`--lighting golden_hour|noon|alpenglow|overcast`、`--sun-az`/`--sun-el`/`--fog`/`--clouds`)**：Rayleigh/Mie 霞光散射、低层积云+高层卷云双层程序化体积云与太阳银边前向散射、海拔感知谷雾。
    - **真实 GIS GeoJSON 矢量河网/道路/台地雕刻 (`src/io/geojson.rs`)**：零新依赖解析 `FeatureCollection` / `LineString` / `MultiLineString` / `Polygon`，自动识别归一化 UV / 米制坐标 / 经纬度外包框并执行河道下切+河岸斜坡+水深填充或道路/多边形台地整平。
    - **内嵌贴图影院级 PBR `.glb` 直出 (`--textured-glb` / `--export-all`)**：直接将 Albedo PNG、切线空间法线 PNG 与 ORM（AO/粗糙度/金属度）PNG 打包进严格 4 字节对齐的 glTF 2.0 二进制块（含 `TEXCOORD_0` 与 Gram-Schmidt `TANGENT`），开箱即拖入 Blender / UE5 / Three.js 渲染。
+   - **Beven & Kirkby (1979) 地形湿度指数 (`mask_twi`，第 50 个算子) & 游戏引擎严格单位分解 RGBA Splatmap (`--splatmap` / `export_splatmap`)**：基于 Priority-Flood 与 Freeman/Quinn MFD 多流向精确计算 $TWI = \ln(a / \max(\tan\beta, \epsilon))$（含 `mean_twi`、`p95_twi` 与 `wetland_area_pct` 统计）；同步新增最大余数整数归一化 4 通道 RGBA Splatmap 导出器，保证 100% 像素精确满足 `R + G + B + A == 255`（零黑缝，支持自定义 4 命名遮罩 `--splatmap r,g,b,a` 与 `--splatmap-sharpness` 过渡锐化，直连 Unreal / Unity / Godot 地形材质）。
    - **洪水淹没与 Barnes Priority-Flood 蓄水仿真 (`mask_flood` / `flood_sim` → `flood_zones.geojson`) & 真实世界 ESRI `.asc` 导入闭环 (`import_asc` / `load_dem`)**：支持 `surge` 边界连通风暴潮淹没（严格受连续海堤阻隔，缺口处准确进水）与 `lake` Barnes (2014) Priority-Flood $O(N \log N)$ 天然盆地溢流蓄水填充（精确计算蓄水体积 $\text{m}^3$、淹没面积占比与最大水深并导出 Marching Squares `flood_zones.geojson`）；新增原生 `import_asc`（含 `xll`/`yll` 校验、`NODATA_value` 空洞安全插值修复与 `cellsize` 尺度同步）让真实 USGS/SRTM/LiDAR 地形无损闭环接入全部水力侵蚀、地貌分类与寻路算子。
    - **Jasiewicz & Stepinski (2013) 10 类 Geomorphon 地貌分类器 (`classify_geomorphons` / `mask_landform`) 与 Strahler 高程积分 (`eval`)**：采用计算地貌学黄金标准（GRASS GIS `r.geomorphon`），沿 8 方位计算天顶/天底三元视线模式，精准划分 `flat` / `peak` / `ridge` / `shoulder` / `spur` / `slope` / `hollow` / `footslope` / `valley` / `pit` 10 类微地貌（支持单类与组合类遮罩选址）；`EvalReport` 与 `wasm_api::generate_and_eval_json` 同步输出精确 Strahler 高程积分 $HI$、地质演进阶段（`youthful` / `mature` / `old`）与 11 点累计高程曲线。
    - **岩土无限边坡滑坡风险求解器 (`compute_landslide_risk` / `mask_landslide`) 与浏览器量化地形瓦片 JSON (`export_web_tile_json`)**：内置经典岩土力学安全系数模型 $FoS = \frac{c}{\gamma_s z \sin\theta \cos\theta} + \frac{\tan\phi}{\tan\theta}(1 - m\frac{\gamma_w}{\gamma_s})$，结合松散沉积厚、局部坡角、土壤黏聚力/内摩擦角与汇流孔隙水压比生成归一化 `[0..1]` 失稳风险遮罩并统计高危面积 ($\text{km}^2$ / %)；同步新增 `strath_web_tile_v1` 紧凑 `u16` 量化网格 JSON（含 `wasm_api::export_web_tile_json_str`）供 `bary-web` / Three.js / Cesium 零解析开销直载。
@@ -91,11 +92,11 @@
 | **4096 × 4096** | **21.53 s** *(1.56 亿单元/秒)* | — | 32.79 s → **30.83 s** *(-6.0%)* | **24.7 ms** *(30.6 万面)* | **3.05 GiB** |
 
 ### 两档极致体量编译（`--profile release-lite`）
-- **`lite` 档**（纯 CPU 多核，零 GPU 依赖，同时支持 `wasm32-unknown-unknown` 浏览器内存 `wasm_api`）：**`799.8 KiB`**（`819,024 bytes`，符合 `<= 900 KB` 红线）
+- **`lite` 档**（纯 CPU 多核，零 GPU 依赖，同时支持 `wasm32-unknown-unknown` 浏览器内存 `wasm_api`）：**`816.1 KiB`**（`835,696 bytes`，符合 `<= 900 KB` 红线）
   ```bash
   cargo build --profile release-lite --no-default-features
   ```
-- **`full` 正式版**（`wgpu 31` Metal/Vulkan/DX12 Compute + CPU 自动回退）：**`2.23 MiB`**（`2,338,048 bytes`，远低于 `<= 2.64 MiB` 红线）
+- **`full` 正式版**（`wgpu 31` Metal/Vulkan/DX12 Compute + CPU 自动回退）：**`2.25 MiB`**（`2,354,720 bytes`，远低于 `<= 2.64 MiB` 红线）
   ```bash
   cargo build --profile release-lite
   ```
@@ -140,7 +141,7 @@ strath mcp
 ```
 
 ### Slim 5 MCP 工具清单
-1. `strath_list` — 查询全部 49 个 DSL 地质/洪水淹没/ESRI `.asc` 导入/Geomorphon 地貌分类/滑坡风险/3D 通视域/雪崩积雪/流域分割/盘山寻路/跌水潭/太阳辐射/GeoJSON/遮罩图/真 3D 体积算子、4 大预设与当前 GPU/CPU 设备
+1. `strath_list` — 查询全部 50 个 DSL 地质/地形湿度指数 TWI/洪水淹没/ESRI `.asc` 导入/Geomorphon 地貌分类/滑坡风险/3D 通视域/雪崩积雪/流域分割/盘山寻路/跌水潭/太阳辐射/GeoJSON/遮罩图/真 3D 体积算子、4 大预设与当前 GPU/CPU 设备
 2. `strath_generate` — 从预设或 `< 1,000` tokens 管道式 DSL 执行融合 GPU/CPU 物理地形模拟
 3. `strath_eval` — 审计坡度、尖刺、NaN、无缝边界、开放世界可通行性与水体连通性（支持 `autofix`）
 4. `strath_render` — 渲染高清 3D 航拍透视图（含体积特征时自动启用真 3D SDF 球追踪，支持 `lighting` 时辰预设、`sun_az`/`sun_el`/`fog`/`clouds`、`aa=2` 4× RGSS SSAA 与真水面倒影）、卫星正射图与四联诊断图
@@ -148,11 +149,11 @@ strath mcp
 
 ---
 
-## 44 版本演进与三端 + WASM CI 零警告验证（突破 100+ 双模式测试里程碑）
+## 45 版本演进与三端 + WASM CI 零警告验证（50 算子 · 106/106 双模式测试里程碑）
 
 - 三端全自动 CI（`ubuntu-latest`、`macos-latest`、`windows-latest` + `wasm32-unknown-unknown` 浏览器库检查）+ 标签自动构建 6 份预编译二进制发布工作流（`macos-arm64`、`linux-x86_64`、`windows-x86_64` 含 `SHA256SUMS.txt`）。
-- 全仓 `#![forbid(unsafe_code)]`（`0` 处 `unsafe`）+ `0` 处生产 `.unwrap()/.expect()` + 双模式全量零警告校验：`RUSTFLAGS="-D warnings" cargo test`（`full` GPU 与 `lite` `--no-default-features` 纯 CPU 双模式共 **102/102** 项单元与集成测试全绿）及双模式 `cargo clippy --all-targets -- -D warnings`。
-- 完整演进迭代日志（`v0.1.0` → `v3.5.9`）与 6 轮肉眼审片精修过程见 [`ITERATION_LOG.md`](./ITERATION_LOG.md)。
+- 全仓 `#![forbid(unsafe_code)]`（`0` 处 `unsafe`）+ `0` 处生产 `.unwrap()/.expect()` + 双模式全量零警告校验：`RUSTFLAGS="-D warnings" cargo test`（`full` GPU 与 `lite` `--no-default-features` 纯 CPU 双模式共 **106/106** 项单元与集成测试全绿）及双模式 `cargo clippy --all-targets -- -D warnings`。
+- 完整演进迭代日志（`v0.1.0` → `v3.5.10`）与 6 轮肉眼审片精修过程见 [`ITERATION_LOG.md`](./ITERATION_LOG.md)。
 
 ## 开源协议
 

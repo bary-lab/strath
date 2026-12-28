@@ -30,9 +30,10 @@ use crate::level::{
 };
 use crate::mask::{
     CurvatureMode, FloodConfig, FloodField, FloodMode, GeomorphonConfig, LandslideConfig,
-    MaskCombineOp, MaskRegister, SnowDriftConfig, ViewshedConfig, apply_hardness_mask, mask_blur,
-    mask_cavity, mask_combine, mask_curvature, mask_flood, mask_flow, mask_height, mask_insolation,
-    mask_landform, mask_landslide, mask_slope, mask_snow_drift, mask_viewshed, mask_watershed,
+    MaskCombineOp, MaskRegister, SnowDriftConfig, TwiConfig, TwiField, ViewshedConfig,
+    apply_hardness_mask, mask_blur, mask_cavity, mask_combine, mask_curvature, mask_flood,
+    mask_flow, mask_height, mask_insolation, mask_landform, mask_landslide, mask_slope,
+    mask_snow_drift, mask_twi, mask_viewshed, mask_watershed,
 };
 use crate::noise::FractalParams;
 use crate::tectonics::{
@@ -101,6 +102,8 @@ pub struct TerrainPackage {
     pub roads: Vec<RoutedRoad>,
     /// Optional physical flood inundation simulation (`mask_flood` / `flood_sim`) exportable as `flood_zones.geojson`.
     pub flood: Option<FloodField>,
+    /// Optional Beven & Kirkby Topographic Wetness Index (`mask_twi`) statistics.
+    pub twi: Option<TwiField>,
     pub theme: BiomeTheme,
     pub backend_name: String,
     pub used_gpu: bool,
@@ -416,6 +419,7 @@ pub fn execute_pipeline(
     let mut volumetric_features: Vec<VolumetricFeature> = Vec::new();
     let mut roads: Vec<RoutedRoad> = Vec::new();
     let mut flood: Option<FloodField> = None;
+    let mut twi: Option<TwiField> = None;
     let mut used_gpu = false;
     let mut stage_timings_ms = Vec::new();
 
@@ -755,6 +759,23 @@ pub fn execute_pipeline(
                 let (m, ffield) = mask_flood(&hf, cfg);
                 masks.insert(out_name, m);
                 flood = Some(ffield);
+            }
+            "mask_twi" => {
+                let out_name = st
+                    .args
+                    .get("out")
+                    .cloned()
+                    .unwrap_or_else(|| "twi_mask".to_string());
+                let d = TwiConfig::default();
+                let cfg = TwiConfig {
+                    min_slope: get_f32(&st.args, "min_slope", d.min_slope),
+                    min_twi: get_opt_f32(&st.args, "min_twi"),
+                    max_twi: get_opt_f32(&st.args, "max_twi"),
+                    wetland_threshold: get_f32(&st.args, "wetland", d.wetland_threshold),
+                };
+                let (m, tfield) = mask_twi(&hf, cfg);
+                masks.insert(out_name, m);
+                twi = Some(tfield);
             }
             "mask_combine" => {
                 let a_name = st
@@ -1294,6 +1315,7 @@ pub fn execute_pipeline(
         volumetric_features,
         roads,
         flood,
+        twi,
         theme,
         backend_name: format!("{} ({})", dev.name, dev.backend),
         used_gpu,
@@ -1523,6 +1545,12 @@ pub fn inspect_pipeline(pipeline: &Pipeline, res_override: Option<usize>) -> Pip
             }
             "mask_flood" | "flood_sim" => {
                 let n = st.args.get("out").cloned().unwrap_or_else(|| "flood_mask".into());
+                if !masks_created.contains(&n) {
+                    masks_created.push(n);
+                }
+            }
+            "mask_twi" => {
+                let n = st.args.get("out").cloned().unwrap_or_else(|| "twi_mask".into());
                 if !masks_created.contains(&n) {
                     masks_created.push(n);
                 }

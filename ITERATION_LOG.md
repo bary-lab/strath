@@ -434,3 +434,16 @@
   - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
   - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**102/102**（82 单元测试 + 20 集成测试）全绿，正式突破 100+ 双模式测试里程碑！
   - 双档 `release-lite` 体积：`lite` = **799.8 KiB (`819,024 B`, `<= 900 KB`)**、`full` = **2.23 MiB (`2,338,048 B`, `<= 2.64 MiB`)**。
+
+## `v3.5.10` — 突破 50 算子里程碑：Beven & Kirkby 地形湿度指数 (`mask_twi`) 与严格单位分解 RGBA Splatmap (`--splatmap`)
+- **Beven & Kirkby (1979) 地形湿度指数 ([`src/mask.rs`](./src/mask.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs), [`src/wasm_api.rs`](./src/wasm_api.rs))**：
+  - 新增 `compute_twi`、`mask_twi`（第 50 个 DSL 算子）及 `TwiField`：结合 Priority-Flood 水文预处理与 Freeman/Quinn MFD 多流向精确计算单位等高线汇水面积 $a$ 与 $TWI = \ln(a / \max(\tan\beta, \epsilon))$，输出归一化土壤湿度遮罩及物理统计（`mean_twi`、`p95_twi`、`wetland_area_pct`），同步透传至 `wasm_api::generate_and_eval_json` 与 MCP `strath_list` 完整 50 算子目录。
+  - 解析几何单元测试严格验证均匀倾斜平面 $TWI(y)$ 精确匹配解析式 $\ln((y+1)\Delta x / \tan\beta)$ 且单调递增，V 形河谷谷底 TWI 显著高于山脊。
+- **游戏引擎严格单位分解 4 通道 RGBA Splatmap 导出器 ([`src/io/raster.rs`](./src/io/raster.rs), [`src/io/png.rs`](./src/io/png.rs), [`src/main.rs`](./src/main.rs), [`src/mcp.rs`](./src/mcp.rs))**：
+  - 新增最大余数法（Largest Remainder Method）整数归一化打包器 `pack_splatmap_rgba8` / `encode_splatmap_png` / `export_splatmap` / `export_default_splatmap` 及 8-bit RGBA PNG 解码器 `decode_rgba8_png`：严格保证 100% 像素满足 `R + G + B + A == 255`（零黑缝），支持 `--splatmap auto|r,g,b,a` 与 `--splatmap-sharpness` 权重对比度锐化直连 UE5 / Unity / Godot。
+  - 单元与端到端 CLI 测试逐像素解码 `splatmap.png` 校验 100% 像素和精确等于 `255` 且四通道精准响应目标地貌遮罩。
+- **全栈三目标验证、安全审计与体积核验**：
+  - `#![forbid(unsafe_code)]`：`0` `unsafe`、`0` 生产 `.unwrap()/.expect()`。
+  - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
+  - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**106/106**（85 单元测试 + 21 集成测试）全绿，正式达成 **50 DSL 算子里程碑**！
+  - 双档 `release-lite` 体积：`lite` = **816.1 KiB (`835,696 B`, `<= 900 KB`)**、`full` = **2.25 MiB (`2,354,720 B`, `<= 2.64 MiB`)**。

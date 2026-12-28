@@ -352,6 +352,104 @@ pub fn read_heightmap_png(path: &Path) -> Result<DecodedGrayImage, String> {
     decode_png_heightmap(&bytes)
 }
 
+/// Decodes a standard 8-bit RGBA PNG (`color_type = 6, bit_depth = 8`) into `(width, height, rgba_bytes)`.
+pub fn decode_rgba8_png(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
+    if bytes.len() < 33 || bytes[0..8] != PNG_SIG {
+        return Err("invalid PNG signature".into());
+    }
+    let mut pos = 8usize;
+    let mut width = 0usize;
+    let mut height = 0usize;
+    let mut saw_ihdr = false;
+    let mut idat = Vec::new();
+
+    while pos + 12 <= bytes.len() {
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+            as usize;
+        let ctype = &bytes[pos + 4..pos + 8];
+        let data_start = pos + 8;
+        let data_end = data_start
+            .checked_add(len)
+            .ok_or_else(|| "PNG chunk length overflow".to_string())?;
+        if data_end + 4 > bytes.len() {
+            return Err("truncated PNG chunk".into());
+        }
+        let payload = &bytes[data_start..data_end];
+        pos = data_end + 4;
+
+        match ctype {
+            b"IHDR" => {
+                if payload.len() != 13 {
+                    return Err("invalid PNG IHDR length".into());
+                }
+                width = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+                height = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]) as usize;
+                if payload[8] != 8 || payload[9] != 6 || payload[10] != 0 || payload[11] != 0 || payload[12] != 0 {
+                    return Err("expected non-interlaced 8-bit RGBA PNG".into());
+                }
+                saw_ihdr = true;
+            }
+            b"IDAT" => idat.extend_from_slice(payload),
+            b"IEND" => break,
+            _ => {}
+        }
+    }
+    if !saw_ihdr || width == 0 || height == 0 {
+        return Err("PNG missing valid IHDR".into());
+    }
+
+    let inflated = miniz_oxide::inflate::decompress_to_vec_zlib(&idat)
+        .map_err(|e| format!("PNG zlib inflate failed: {e:?}"))?;
+    let bpp = 4usize;
+    let row_bytes = width * bpp;
+    let expected = height * (1 + row_bytes);
+    if inflated.len() < expected {
+        return Err("PNG IDAT truncated".into());
+    }
+
+    let mut prev = vec![0u8; row_bytes];
+    let mut cur = vec![0u8; row_bytes];
+    let mut out = Vec::with_capacity(height * row_bytes);
+    for y in 0..height {
+        let base = y * (1 + row_bytes);
+        let filter = inflated[base];
+        let src = &inflated[base + 1..base + 1 + row_bytes];
+        match filter {
+            0 => cur.copy_from_slice(src),
+            1 => {
+                for i in 0..row_bytes {
+                    let left = if i >= bpp { cur[i - bpp] } else { 0 };
+                    cur[i] = src[i].wrapping_add(left);
+                }
+            }
+            2 => {
+                for i in 0..row_bytes {
+                    cur[i] = src[i].wrapping_add(prev[i]);
+                }
+            }
+            3 => {
+                for i in 0..row_bytes {
+                    let left = if i >= bpp { cur[i - bpp] as u16 } else { 0 };
+                    let up = prev[i] as u16;
+                    cur[i] = src[i].wrapping_add(((left + up) / 2) as u8);
+                }
+            }
+            4 => {
+                for i in 0..row_bytes {
+                    let left = if i >= bpp { cur[i - bpp] } else { 0 };
+                    let up = prev[i];
+                    let ul = if i >= bpp { prev[i - bpp] } else { 0 };
+                    cur[i] = src[i].wrapping_add(paeth_predictor(left, up, ul));
+                }
+            }
+            other => return Err(format!("unsupported PNG filter type {other}")),
+        }
+        out.extend_from_slice(&cur);
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    Ok((width, height, out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

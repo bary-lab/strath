@@ -1733,6 +1733,234 @@ pub fn mask_flood(hf: &HeightField, cfg: FloodConfig) -> (MaskField, FloodField)
     (mask, field)
 }
 
+/// Configuration for Beven & Kirkby (1979) Topographic Wetness Index (`mask_twi`).
+#[derive(Debug, Clone, Copy)]
+pub struct TwiConfig {
+    /// Minimum slope tangent floor $\epsilon$ preventing division by zero on flats (default `0.01`).
+    pub min_slope: f32,
+    /// Optional lower TWI bound for `[0, 1]` mask normalization (`None` = auto 2nd percentile).
+    pub min_twi: Option<f32>,
+    /// Optional upper TWI bound for `[0, 1]` mask normalization (`None` = auto 98th percentile).
+    pub max_twi: Option<f32>,
+    /// Physical TWI threshold classifying saturated wetland / marsh cells (default `8.5`).
+    pub wetland_threshold: f32,
+}
+
+impl Default for TwiConfig {
+    fn default() -> Self {
+        Self {
+            min_slope: 0.01,
+            min_twi: None,
+            max_twi: None,
+            wetland_threshold: 8.5,
+        }
+    }
+}
+
+/// Physical Beven & Kirkby (1979) Topographic Wetness Index field & summary statistics.
+#[derive(Debug, Clone)]
+pub struct TwiField {
+    pub width: usize,
+    pub height: usize,
+    /// Physical Topographic Wetness Index `ln(a / max(tan(beta), min_slope))` per cell.
+    pub twi: Vec<f32>,
+    /// Specific upslope catchment area `a = A_upslope / cell_m` in meters per cell.
+    pub specific_catchment_m: Vec<f32>,
+    /// Spatial mean TWI across all cells.
+    pub mean_twi: f32,
+    /// 95th-percentile TWI across all cells.
+    pub p95_twi: f32,
+    /// Percentage of cells exceeding `cfg.wetland_threshold` (`0.0..=100.0`).
+    pub wetland_area_pct: f32,
+}
+
+/// Computes Beven & Kirkby (1979) Topographic Wetness Index:
+/// `TWI = ln(a / max(tan(beta), min_slope))` using Priority-Flood hydrological conditioning
+/// and Freeman/Quinn Multiple Flow Direction (MFD) specific upslope catchment area `a`.
+pub fn compute_twi(hf: &HeightField, cfg: TwiConfig) -> TwiField {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    if w < 2 || h < 2 {
+        return TwiField {
+            width: w,
+            height: h,
+            twi: vec![0.0; n],
+            specific_catchment_m: vec![0.0; n],
+            mean_twi: 0.0,
+            p95_twi: 0.0,
+            wetland_area_pct: 0.0,
+        };
+    }
+
+    let cell_m = hf.cell_size_m().max(0.25);
+    let min_slope = cfg.min_slope.clamp(1e-4, 1.0);
+    let raw_h = hf.combined_heights();
+    let heights: Vec<f32> = raw_h
+        .iter()
+        .map(|&z| if z.is_finite() { z } else { 0.0 })
+        .collect();
+
+    // 1. Priority-Flood depression conditioning with infinitesimal flat-drainage eps
+    let mut filled = heights.clone();
+    let mut visited = vec![false; n];
+    let mut heap: BinaryHeap<Reverse<(u32, usize)>> = BinaryHeap::with_capacity(w * 2 + h * 2);
+    for y in 0..h {
+        for x in 0..w {
+            if x == 0 || y == 0 || x + 1 == w || y + 1 == h {
+                let i = y * w + x;
+                visited[i] = true;
+                heap.push(Reverse((f32_to_ordered_u32(filled[i]), i)));
+            }
+        }
+    }
+
+    const DIRS8: [(isize, isize, f32, f32); 8] = [
+        (1, 0, 1.0, 0.5),
+        (-1, 0, 1.0, 0.5),
+        (0, 1, 1.0, 0.5),
+        (0, -1, 1.0, 0.5),
+        (1, 1, std::f32::consts::SQRT_2, 0.353_553_38),
+        (-1, 1, std::f32::consts::SQRT_2, 0.353_553_38),
+        (1, -1, std::f32::consts::SQRT_2, 0.353_553_38),
+        (-1, -1, std::f32::consts::SQRT_2, 0.353_553_38),
+    ];
+    let wi = w as isize;
+    let hi = h as isize;
+
+    while let Some(Reverse((_, u))) = heap.pop() {
+        let cur_z = filled[u];
+        let ux = (u % w) as isize;
+        let uy = (u / w) as isize;
+        for &(ox, oy, _, _) in &DIRS8 {
+            let nx = ux + ox;
+            let ny = uy + oy;
+            if nx < 0 || nx >= wi || ny < 0 || ny >= hi {
+                continue;
+            }
+            let ni = (ny as usize) * w + (nx as usize);
+            if !visited[ni] {
+                visited[ni] = true;
+                let z = heights[ni];
+                let cond = if z <= cur_z { cur_z + 1e-4 } else { z };
+                filled[ni] = cond;
+                heap.push(Reverse((f32_to_ordered_u32(cond), ni)));
+            }
+        }
+    }
+
+    // 2. Topological descending sort for exact acyclic Freeman/Quinn MFD flow accumulation
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| filled[b].total_cmp(&filled[a]));
+
+    let mut area_cells = vec![1.0f32; n];
+    for &u in &order {
+        let zu = filled[u];
+        let ux = (u % w) as isize;
+        let uy = (u / w) as isize;
+        let mut weights = [0.0f32; 8];
+        let mut targets = [usize::MAX; 8];
+        let mut w_sum = 0.0f32;
+
+        for (k, &(ox, oy, dist_scale, contour_w)) in DIRS8.iter().enumerate() {
+            let nx = ux + ox;
+            let ny = uy + oy;
+            if nx < 0 || nx >= wi || ny < 0 || ny >= hi {
+                continue;
+            }
+            let ni = (ny as usize) * w + (nx as usize);
+            let dz = zu - filled[ni];
+            if dz > 0.0 {
+                let slope = dz / (dist_scale * cell_m);
+                let wk = slope.powf(1.1) * contour_w;
+                weights[k] = wk;
+                targets[k] = ni;
+                w_sum += wk;
+            }
+        }
+        if w_sum > 0.0 {
+            let inv_w = area_cells[u] / w_sum;
+            for k in 0..8 {
+                let ni = targets[k];
+                if ni != usize::MAX && weights[k] > 0.0 {
+                    area_cells[ni] += weights[k] * inv_w;
+                }
+            }
+        }
+    }
+
+    // 3. Evaluate TWI = ln(a / max(tan(beta), min_slope)) per cell
+    let mut specific_catchment_m = vec![0.0f32; n];
+    let mut twi = vec![0.0f32; n];
+    let mut twi_sum = 0.0f64;
+    let mut wetland_cells = 0usize;
+    let wet_thresh = cfg.wetland_threshold;
+
+    for y in 0..h {
+        let row_off = y * w;
+        for x in 0..w {
+            let i = row_off + x;
+            let a_m = (area_cells[i] * cell_m).max(cell_m);
+            specific_catchment_m[i] = a_m;
+            let tan_b = hf.slope_rad(x, y).tan().max(min_slope);
+            let val = (a_m / tan_b).ln();
+            twi[i] = val;
+            twi_sum += val as f64;
+            if val >= wet_thresh {
+                wetland_cells += 1;
+            }
+        }
+    }
+
+    let mut sorted = twi.clone();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let p95_idx = ((n.saturating_sub(1)) * 95) / 100;
+    let p95_twi = sorted[p95_idx];
+    let mean_twi = (twi_sum / n as f64) as f32;
+    let wetland_area_pct = (wetland_cells as f32 * 100.0) / n as f32;
+
+    TwiField {
+        width: w,
+        height: h,
+        twi,
+        specific_catchment_m,
+        mean_twi,
+        p95_twi,
+        wetland_area_pct,
+    }
+}
+
+/// Procedural selector computing a normalized `[0.0, 1.0]` Beven & Kirkby Topographic Wetness
+/// Index mask plus full physical `TwiField` statistics.
+pub fn mask_twi(hf: &HeightField, cfg: TwiConfig) -> (MaskField, TwiField) {
+    let field = compute_twi(hf, cfg);
+    let n = field.twi.len();
+    let (lo, hi) = match (cfg.min_twi, cfg.max_twi) {
+        (Some(a), Some(b)) if b > a + 1e-4 => (a, b),
+        (opt_a, opt_b) => {
+            let mut s = field.twi.clone();
+            s.sort_by(|x, y| x.total_cmp(y));
+            let auto_lo = if n > 0 { s[(n - 1) * 2 / 100] } else { 2.0 };
+            let auto_hi = if n > 0 { s[(n - 1) * 98 / 100] } else { 14.0 };
+            let a = opt_a.unwrap_or(auto_lo);
+            let b = opt_b.unwrap_or(auto_hi.max(a + 1.0));
+            (a, b.max(a + 1e-4))
+        }
+    };
+    let inv_span = 1.0 / (hi - lo);
+    let values = field
+        .twi
+        .iter()
+        .map(|&v| ((v - lo) * inv_span).clamp(0.0, 1.0))
+        .collect();
+    let mask = MaskField {
+        width: field.width,
+        height: field.height,
+        values,
+    };
+    (mask, field)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2256,5 +2484,62 @@ mod tests {
             rel_err * 100.0
         );
         assert!(res.flooded_area_pct > 15.0 && res.flooded_area_pct < 20.0);
+    }
+
+    #[test]
+    fn twi_matches_analytical_tilted_plane_and_highlights_v_valley_over_ridge() {
+        // 1. Uniform tilted plane sloping down in +Y with exact tan(beta) = 0.25, cell_m = 10.0m
+        let scale = WorldScale {
+            world_size_m: 640.0, // 65x65 => exact cell_m = 10.0m
+            max_elevation_m: 500.0,
+            sea_level_m: -100.0,
+            tileable: false,
+        };
+        let tan_b = 0.25f32;
+        let mut plane = HeightField::new(65, 65, scale);
+        for y in 0..65 {
+            let z = 300.0 - (y as f32) * 10.0 * tan_b;
+            for x in 0..65 {
+                let i = plane.idx(x, y);
+                plane.bedrock[i] = z;
+            }
+        }
+        let tf = compute_twi(&plane, TwiConfig::default());
+        // Along center column x=32, specific catchment a(y) = (y + 1) * 10m -> exact TWI(y) = ln((y+1)*10 / 0.25)
+        let mut prev = f32::NEG_INFINITY;
+        for y in 1..25 {
+            let got = tf.twi[y * 65 + 32];
+            let exact = (((y + 1) as f32) * 10.0 / tan_b).ln();
+            assert!(
+                (got - exact).abs() < 0.02,
+                "row y={y}: expected analytical TWI {exact:.4}, got {got:.4}"
+            );
+            assert!(got > prev, "TWI must increase monotonically downslope");
+            prev = got;
+        }
+
+        // 2. V-shaped valley sloping gently down in +Y (trough at x=32, ridges at x=0 and x=64)
+        let mut valley = HeightField::new(65, 65, scale);
+        for y in 0..65 {
+            for x in 0..65 {
+                let dx_m = (x as f32 - 32.0).abs() * 10.0;
+                let dy_m = (y as f32) * 10.0;
+                let i = valley.idx(x, y);
+                valley.bedrock[i] = 200.0 + 0.35 * dx_m - 0.04 * dy_m;
+            }
+        }
+        let vtwi = compute_twi(&valley, TwiConfig::default());
+        let valley_floor_twi = vtwi.twi[48 * 65 + 32];
+        let ridge_crest_twi = vtwi.twi[48 * 65 + 4];
+        assert!(
+            valley_floor_twi > ridge_crest_twi + 3.5,
+            "V-valley floor TWI ({valley_floor_twi:.2}) must greatly exceed ridge TWI ({ridge_crest_twi:.2})"
+        );
+        assert!(vtwi.p95_twi > vtwi.mean_twi);
+
+        let (m, _) = mask_twi(&valley, TwiConfig::default());
+        assert_eq!(m.len(), 65 * 65);
+        assert!(m.values.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+        assert!(m.values[48 * 65 + 32] > m.values[48 * 65 + 4] + 0.4);
     }
 }

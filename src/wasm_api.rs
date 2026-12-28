@@ -47,6 +47,13 @@ pub fn generate_and_eval_json(
         ),
         None => "null".to_string(),
     };
+    let twi_json = match &pkg.twi {
+        Some(t) => format!(
+            "{{\"mean_twi\":{:.3},\"p95_twi\":{:.3},\"wetland_area_pct\":{:.2}}}",
+            t.mean_twi, t.p95_twi, t.wetland_area_pct
+        ),
+        None => "null".to_string(),
+    };
     Ok(format!(
         concat!(
             "{{\n",
@@ -62,6 +69,7 @@ pub fn generate_and_eval_json(
             "  \"masks\": {},\n",
             "  \"volumetric_features\": {},\n",
             "  \"flood\": {},\n",
+            "  \"twi\": {},\n",
             "  \"eval\": {}\n",
             "}}"
         ),
@@ -78,6 +86,7 @@ pub fn generate_and_eval_json(
         pkg.masks.len(),
         pkg.volumetric_features.len(),
         flood_json,
+        twi_json,
         eval.to_json()
     ))
 }
@@ -255,5 +264,22 @@ world res=64 size=1280 max_h=900 sea=0 seed=59
         assert_eq!(fl.get("mode").and_then(JsonVal::as_str), Some("lake"));
         assert!(fl.get("total_volume_m3").and_then(JsonVal::as_f64).unwrap_or(0.0) > 10_000.0);
         assert!(fl.get("max_depth_m").and_then(JsonVal::as_f64).unwrap_or(0.0) > 5.0);
+    }
+
+    #[test]
+    fn wasm_api_supports_mask_twi_and_returns_wetland_metrics() {
+        let dsl = "\
+world res=64 size=2048 max_h=1200 sea=0 seed=60
+| ridged freq=1.6 oct=5 sharp=2.1 amp=1000 mode=replace
+| mask_twi min_slope=0.01 wetland=7.5 out=twi_mask
+| hydro fill_lakes=false
+| biome theme=highland
+";
+        let out = generate_and_eval_json(dsl, 64, None).unwrap();
+        let parsed = parse_json(&out).unwrap();
+        let twi = parsed.get("twi").expect("twi telemetry must be present");
+        let mean = twi.get("mean_twi").and_then(JsonVal::as_f64).unwrap_or(0.0);
+        let p95 = twi.get("p95_twi").and_then(JsonVal::as_f64).unwrap_or(0.0);
+        assert!(mean > 1.0 && p95 > mean, "unexpected TWI stats: mean={mean} p95={p95}");
     }
 }

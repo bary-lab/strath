@@ -316,6 +316,138 @@ pub fn write_splatmaps(
     write_rgba8_png(path1, biomes.width, biomes.height, &biomes.splat1_rgba8())
 }
 
+/// Normalizes 4 non-negative weight channels into an 8-bit RGBA splatmap buffer using exact
+/// integer Largest Remainder apportionment so EVERY pixel strictly satisfies `R + G + B + A == 255`
+/// (zero black seams in Unreal Engine, Unity, and Godot terrain shaders).
+/// `sharpness` (`>= 0.25`, default `1.0`) applies contrast sharpening (`w^sharpness`) before normalizing.
+pub fn pack_splatmap_rgba8(
+    channels: [&[f32]; 4],
+    sharpness: f32,
+) -> Result<Vec<u8>, String> {
+    let [ch_r, ch_g, ch_b, ch_a] = channels;
+    let n = ch_r.len();
+    if ch_g.len() != n || ch_b.len() != n || ch_a.len() != n {
+        return Err(format!(
+            "splatmap channel length mismatch: R={n}, G={}, B={}, A={}",
+            ch_g.len(),
+            ch_b.len(),
+            ch_a.len()
+        ));
+    }
+    if !sharpness.is_finite() || sharpness < 0.25 {
+        return Err("splatmap `sharpness` must be finite and >= 0.25".into());
+    }
+
+    let mut rgba = vec![0u8; n * 4];
+    for i in 0..n {
+        let mut w = [
+            if ch_r[i].is_finite() { ch_r[i].max(0.0) } else { 0.0 },
+            if ch_g[i].is_finite() { ch_g[i].max(0.0) } else { 0.0 },
+            if ch_b[i].is_finite() { ch_b[i].max(0.0) } else { 0.0 },
+            if ch_a[i].is_finite() { ch_a[i].max(0.0) } else { 0.0 },
+        ];
+        if (sharpness - 1.0).abs() > 1e-4 {
+            for slot in &mut w {
+                *slot = slot.powf(sharpness);
+            }
+        }
+        let sum = w[0] + w[1] + w[2] + w[3];
+        let base_off = i * 4;
+        if !sum.is_finite() || sum <= 1e-9 {
+            rgba[base_off] = 255;
+            rgba[base_off + 1] = 0;
+            rgba[base_off + 2] = 0;
+            rgba[base_off + 3] = 0;
+            continue;
+        }
+        let scale = 255.0 / sum;
+        let mut floors = [0u8; 4];
+        let mut rems = [0.0f32; 4];
+        let mut floor_sum = 0u16;
+        for c in 0..4 {
+            let exact = (w[c] * scale).clamp(0.0, 255.0);
+            let f = exact.floor() as u8;
+            floors[c] = f;
+            rems[c] = exact - f as f32;
+            floor_sum += f as u16;
+        }
+        let deficit = 255u16.saturating_sub(floor_sum) as usize;
+        if deficit > 0 {
+            let mut order = [0usize, 1, 2, 3];
+            order.sort_by(|&a, &b| rems[b].total_cmp(&rems[a]).then_with(|| a.cmp(&b)));
+            for &c in order.iter().take(deficit.min(4)) {
+                floors[c] = floors[c].saturating_add(1);
+            }
+        }
+        rgba[base_off..base_off + 4].copy_from_slice(&floors);
+    }
+    Ok(rgba)
+}
+
+/// Synthesizes a default 4-layer engine-ready RGBA splatmap (`R=Rock/Cliff, G=Meadow/Forest,
+/// B=Alluvial/Wet/Sand, A=Snow/Ice`) strictly normalized so every pixel sums to `255`.
+pub fn build_default_splatmap_rgba8(hf: &HeightField, biomes: &BiomeMap, sharpness: f32) -> Vec<u8> {
+    let n = hf.len();
+    let mut ch_r = Vec::with_capacity(n);
+    let mut ch_g = Vec::with_capacity(n);
+    let mut ch_b = Vec::with_capacity(n);
+    let mut ch_a = Vec::with_capacity(n);
+    for (i, bw) in biomes.weights.iter().enumerate().take(n) {
+        let sed_boost = (hf.sediment[i] / (hf.sediment[i] + 4.0)).clamp(0.0, 0.35);
+        ch_r.push((bw[1] + bw[6]).max(0.0)); // Cliff + Strata/Basalt
+        ch_g.push((bw[2] + bw[3]).max(0.0)); // Meadow + Forest
+        ch_b.push((bw[4] + bw[5] + bw[7] + sed_boost * 0.25).max(0.0)); // Sand/Talus + Wetland + Water
+        ch_a.push(bw[0].max(0.0)); // Alpine Snow/Ice
+    }
+    let sharp = if sharpness.is_finite() && sharpness >= 0.25 {
+        sharpness
+    } else {
+        1.0
+    };
+    pack_splatmap_rgba8([&ch_r, &ch_g, &ch_b, &ch_a], sharp).unwrap_or_else(|_| vec![0u8; n * 4])
+}
+
+/// Encodes a strictly unit-partitioned (`R + G + B + A == 255`) 8-bit RGBA splatmap PNG in memory.
+pub fn encode_splatmap_png(
+    width: usize,
+    height: usize,
+    channels: [&[f32]; 4],
+    sharpness: f32,
+) -> Result<Vec<u8>, String> {
+    if channels[0].len() != width * height {
+        return Err(format!(
+            "splatmap dimensions {width}x{height} do not match channel length {}",
+            channels[0].len()
+        ));
+    }
+    let rgba = pack_splatmap_rgba8(channels, sharpness)?;
+    Ok(crate::io::png::encode_rgba8_png(width, height, &rgba))
+}
+
+/// Exports a strictly unit-partitioned (`R + G + B + A == 255`) 4-channel RGBA splatmap PNG to disk.
+pub fn export_splatmap(
+    path: &Path,
+    width: usize,
+    height: usize,
+    channels: [&[f32]; 4],
+    sharpness: f32,
+) -> Result<(), String> {
+    let bytes = encode_splatmap_png(width, height, channels, sharpness)?;
+    std::fs::write(path, bytes)
+        .map_err(|e| format!("failed to write splatmap `{}`: {e}", path.display()))
+}
+
+/// Exports the default 4-layer engine-ready RGBA splatmap PNG (`R+G+B+A == 255`) to disk.
+pub fn export_default_splatmap(
+    path: &Path,
+    hf: &HeightField,
+    biomes: &BiomeMap,
+    sharpness: f32,
+) -> io::Result<()> {
+    let rgba = build_default_splatmap_rgba8(hf, biomes, sharpness);
+    write_rgba8_png(path, hf.width, hf.height, &rgba)
+}
+
 #[inline]
 fn lin_to_srgb_u8(u: f32) -> u8 {
     let c = u.clamp(0.0, 1.0);
@@ -815,5 +947,59 @@ mod tests {
             max_err < 1e-3,
             "ESRI ASCII .asc roundtrip max error too large: {max_err:.6}m"
         );
+    }
+
+    #[test]
+    fn splatmap_largest_remainder_guarantees_exact_255_unit_partition_on_every_pixel() {
+        use crate::io::png::decode_rgba8_png;
+
+        let w = 16;
+        let h = 16;
+        let n = w * h;
+        let mut ch_r = Vec::with_capacity(n);
+        let mut ch_g = Vec::with_capacity(n);
+        let mut ch_b = Vec::with_capacity(n);
+        let mut ch_a = Vec::with_capacity(n);
+        for i in 0..n {
+            if i == 0 {
+                // Degenerate all-zero pixel must still sum strictly to 255
+                ch_r.push(0.0);
+                ch_g.push(0.0);
+                ch_b.push(0.0);
+                ch_a.push(0.0);
+            } else if i == 1 {
+                // Equal 4-way split: 255 / 4 = 63.75 -> Largest Remainder gives 64+64+64+63 = 255
+                ch_r.push(1.0);
+                ch_g.push(1.0);
+                ch_b.push(1.0);
+                ch_a.push(1.0);
+            } else if i < 64 {
+                // Dominated by R
+                ch_r.push(0.95);
+                ch_g.push(0.02);
+                ch_b.push(0.02);
+                ch_a.push(0.01);
+            } else {
+                // Varied arbitrary weights including fractional remainders
+                let t = i as f32 / n as f32;
+                ch_r.push(t * 0.7);
+                ch_g.push((1.0 - t) * 0.8);
+                ch_b.push((t * std::f32::consts::PI).sin().abs());
+                ch_a.push((t * 5.71).cos().abs());
+            }
+        }
+
+        let png = encode_splatmap_png(w, h, [&ch_r, &ch_g, &ch_b, &ch_a], 1.5).unwrap();
+        let (dw, dh, rgba) = decode_rgba8_png(&png).unwrap();
+        assert_eq!((dw, dh), (w, h));
+        for px in rgba.chunks_exact(4) {
+            let sum = px[0] as u16 + px[1] as u16 + px[2] as u16 + px[3] as u16;
+            assert_eq!(sum, 255, "splatmap pixel {:?} does not sum to 255", px);
+        }
+        // Pixel 2 is strongly dominated by R channel (even stronger after sharpness=1.5)
+        assert!(rgba[8] > 240 && rgba[9] < 10);
+        // Reject invalid sharpness or mismatched channel lengths cleanly
+        assert!(pack_splatmap_rgba8([&ch_r, &ch_g, &ch_b, &ch_a], 0.0).is_err());
+        assert!(pack_splatmap_rgba8([&ch_r[..4], &ch_g, &ch_b, &ch_a], 1.0).is_err());
     }
 }

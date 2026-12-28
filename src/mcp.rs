@@ -19,9 +19,9 @@ use crate::io::mesh::{
 };
 use crate::io::png::write_rgb8_png;
 use crate::io::raster::{
-    write_albedo_png, write_erosion_masks_png, write_esri_asc, write_exr, write_geotiff,
-    write_heightmap_png, write_mask_png16, write_normal_map_png, write_orm_png, write_r16,
-    write_rivers_geojson, write_scatter_csv, write_splatmaps, write_unity_raw,
+    export_default_splatmap, write_albedo_png, write_erosion_masks_png, write_esri_asc, write_exr,
+    write_geotiff, write_heightmap_png, write_mask_png16, write_normal_map_png, write_orm_png,
+    write_r16, write_rivers_geojson, write_scatter_csv, write_splatmaps, write_unity_raw,
 };
 pub use crate::json::{JsonVal, escape_json_str, parse_json};
 use crate::render::{
@@ -123,7 +123,7 @@ impl McpServer {
                         "\"dsl_ops\":[\"world\",\"import_dem\",\"import_asc\",\"import_geojson\",\"ridged\",\"swiss\",\"fbm\",\"warp\",\"tectonic\",\"strata\",",
                         "\"volcano\",\"canyon\",\"canyon_river\",\"glacial_valley\",\"island\",\"highland\",\"loch\",\"normalize\",",
                         "\"flatten_spline\",\"stamp_plateau\",\"auto_road\",\"overhang_cliff\",\"carve_arch\",\"carve_cave\",",
-                        "\"mask_height\",\"mask_slope\",\"mask_curvature\",\"mask_flow\",\"mask_cavity\",\"mask_insolation\",\"mask_watershed\",\"mask_snow_drift\",\"mask_viewshed\",\"mask_landslide\",\"mask_landform\",\"mask_flood\",\"mask_combine\",\"mask_blur\",\"apply_hardness\",",
+                        "\"mask_height\",\"mask_slope\",\"mask_curvature\",\"mask_flow\",\"mask_cavity\",\"mask_insolation\",\"mask_watershed\",\"mask_snow_drift\",\"mask_viewshed\",\"mask_landslide\",\"mask_landform\",\"mask_flood\",\"mask_twi\",\"mask_combine\",\"mask_blur\",\"apply_hardness\",",
                         "\"erode_sw\",\"erode_drop\",\"thermal\",\"erode_glacial\",\"erode_coastal\",\"erode_wind\",\"hydro\",\"plunge_pools\",\"biome\",\"scatter\"]}}"
                     ),
                     env!("CARGO_PKG_VERSION"),
@@ -364,6 +364,8 @@ impl McpServer {
                     )
                     .map_err(|e| e.to_string())?;
                 }
+                export_default_splatmap(&dir.join("splatmap.png"), &pkg.field, &pkg.biomes, 1.0)
+                    .map_err(|e| e.to_string())?;
 
                 let [mesh0, mesh1, mesh2, mesh3] =
                     build_rtin_lod_pyramid(&pkg.field, lod_err, 513, true);
@@ -430,7 +432,7 @@ impl McpServer {
                         "\"lod_pyramid_triangles\":[{},{},{},{}],\"named_masks\":{},\"volumetric_triangles\":{},",
                         "\"files\":[\"height16.png\",\"height16.r16\",\"height16_unity.raw\",\"height32.exr\",\"height32.tif\",\"height32.asc\",\"normal.png\",",
                         "\"albedo.png\",\"orm.png\",\"erosion_masks.png\",",
-                        "\"splat0.png\",\"splat1.png\",\"scatter.csv\",\"rivers.geojson\",\"contours.geojson\",\"watersheds.json\",",
+                        "\"splat0.png\",\"splat1.png\",\"splatmap.png\",\"scatter.csv\",\"rivers.geojson\",\"contours.geojson\",\"watersheds.json\",",
                         "\"terrain_lod0.glb\",\"terrain_lod1.glb\",\"terrain_lod2.glb\",\"terrain_lod3.glb\",\"terrain_pbr_lod0.glb\",\"terrain_lod0.obj\",\"terrain_lod0.usda\"]}}"
                     ),
                     escape_json_str(out_dir),
