@@ -10,7 +10,7 @@ use strath::gpu::{
     ComputeBackend, GpuErosionOp, active_device_info, erode_droplets, erode_fused_sequence,
     erode_shallow_water, erode_thermal,
 };
-use strath::io::geojson::export_contours_geojson;
+use strath::io::geojson::{export_contours_geojson, export_roads_geojson};
 use strath::io::html::write_html_inspector;
 use strath::io::mesh::{
     build_rtin_lod_mesh, build_rtin_lod_pyramid, write_glb, write_glb_textured, write_obj,
@@ -18,9 +18,9 @@ use strath::io::mesh::{
 };
 use strath::io::png::write_rgb8_png;
 use strath::io::raster::{
-    write_albedo_png, write_erosion_masks_png, write_exr, write_geotiff, write_heightmap_png,
-    write_mask_png16, write_normal_map_png, write_orm_png, write_r16, write_rivers_geojson,
-    write_scatter_csv, write_splatmaps, write_unity_raw,
+    write_albedo_png, write_erosion_masks_png, write_esri_asc, write_exr, write_geotiff,
+    write_heightmap_png, write_mask_png16, write_normal_map_png, write_orm_png, write_r16,
+    write_rivers_geojson, write_scatter_csv, write_splatmaps, write_unity_raw,
 };
 use strath::mcp::McpServer;
 use strath::noise::FractalParams;
@@ -45,7 +45,8 @@ fn print_usage() {
             "               [--autofix] [--out <dir>] [--render] [--render-size <WxH>] [--aa <1|2>]\n",
             "               [--lighting <golden_hour|noon|alpenglow|overcast>] [--sun-az <deg>] [--sun-el <deg>]\n",
             "               [--fog <0..2>] [--clouds <0..1>] [--export-all] [--export-masks] [--textured-glb]\n",
-            "               [--volumetric-mesh] [--volumetric-render] [--contours <m>] [--html] [--lod-error <m>]\n",
+            "               [--volumetric-mesh] [--volumetric-render] [--contours <m>] [--export-roads]\n",
+            "               [--export-asc] [--html] [--lod-error <m>]\n",
             "  strath tile  [--preset <name> | --dsl <file>] [--res <N>] [--seed <S>] [--cpu]\n",
             "               [--grid <GxG>] [--lods <1..4>] [--out <dir>] [--lod-error <m>] [--no-glb]\n",
             "  strath eval  [--preset <name> | --dsl <file>] [--res <N>] [--seed <S>] [--cpu] [--autofix]\n",
@@ -305,6 +306,8 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
             "--render",
             "--export-all",
             "--export-masks",
+            "--export-roads",
+            "--export-asc",
             "--textured-glb",
             "--volumetric-mesh",
             "--volumetric-render",
@@ -320,6 +323,8 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     let do_volumetric_render = parsed.has("--volumetric-render");
     let do_render = parsed.has("--render") || do_export_all || do_volumetric_render;
     let do_export_masks = parsed.has("--export-masks") || do_export_all;
+    let do_export_roads = parsed.has("--export-roads");
+    let do_export_asc = parsed.has("--export-asc");
     let do_textured_glb = parsed.has("--textured-glb");
     let do_volumetric = parsed.has("--volumetric-mesh");
     let do_html = parsed.has("--html");
@@ -450,6 +455,8 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         let ci = contour_interval_opt.unwrap_or(default_ci);
         let p_cnt = dir.join("contours.geojson");
         export_contours_geojson(&p_cnt, &pkg.field, ci).map_err(|e| io_err("write", &p_cnt, e))?;
+        let p_asc = dir.join("height32.asc");
+        write_esri_asc(&p_asc, &pkg.field).map_err(|e| io_err("write", &p_asc, e))?;
 
         mesh_summary = format!(
             " | export={:.1}ms LOD0={}tris LOD1={}tris LOD2={}tris LOD3={}tris (watertight+PBR)",
@@ -482,6 +489,18 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         let n_cnt = export_contours_geojson(&p_cnt, &pkg.field, ci)
             .map_err(|e| io_err("write", &p_cnt, e))?;
         mesh_summary.push_str(&format!(" | contours={n_cnt}lines(@{ci:.0}m)"));
+    }
+
+    if !do_export_all && do_export_asc {
+        let p_asc = dir.join("height32.asc");
+        write_esri_asc(&p_asc, &pkg.field).map_err(|e| io_err("write", &p_asc, e))?;
+    }
+
+    if do_export_roads || (do_export_all && !pkg.roads.is_empty()) {
+        let p_rd = dir.join("roads.geojson");
+        let n_rd =
+            export_roads_geojson(&p_rd, &pkg.roads).map_err(|e| io_err("write", &p_rd, e))?;
+        mesh_summary.push_str(&format!(" | roads={n_rd}"));
     }
 
     if do_volumetric || (do_export_all && !pkg.volumetric_features.is_empty()) {

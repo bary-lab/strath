@@ -329,3 +329,17 @@
   - `RUSTFLAGS="-D warnings" cargo clippy --all-targets -- -D warnings`（`full` & `lite` 双模式）：**0 警告**。
   - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**76/76**（64 单元测试 + 12 集成测试）全绿。
   - 双档 `release-lite` 体积：`lite` = **734.9 KiB (`752,544 B`, `<= 795 KB`)**、`full` = **2.17 MiB (`2,271,600 B`, `<= 2.50 MiB`)**。
+
+## `v3.5.2` — 最小代价 A* 盘山公路寻路 (`auto_road` / `roads.geojson`) 与对称 ESRI ASCII (`.asc`) 导出
+- **最小代价高山盘山公路寻路器 ([`src/level.rs`](./src/level.rs), [`src/io/geojson.rs`](./src/io/geojson.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/main.rs`](./src/main.rs), [`src/mcp.rs`](./src/mcp.rs))**：
+  - 新增 `route_road` 与 DSL 第 42 个算子 `auto_road from=0.15,0.20 to=0.85,0.80 max_grade=0.12 width=14 falloff=18`：采用 24 方向多角度模板（8 邻域 + 8 骑士步 + 8 浅角等高线步）+ 三次超坡惩罚 + 转向代价 + 深水体（`water_depth > 0.5m`）重惩罚，自动在陡峭山脊合成宽幅高山盘山回头弯并绕开湖泊障碍。
+  - 引入岸线防切角平滑、回头弯外扩等高平台与双向 Gauss-Seidel 纵坡精确钳位，自动执行 `flatten_spline` 挖填方整平并记录至 `TerrainPackage.roads`。
+  - 新增 `export_roads_geojson` 与 CLI `--export-roads`（`--export-all` 及 MCP `strath_export` 自动导出），输出标准 `roads.geojson`（`FeatureCollection` / `LineString`，含 `length_m` / `max_grade` / `width_m`）。
+  - 新增单元与集成测试验证陡坡盘山绕行（路径自然拉长 > 1.15× 且严格满足 `<= max_grade`）、中央深湖零涉水绕避以及 `roads.geojson` 合法导出。
+- **对称无损 ESRI ASCII Grid (`.asc`) 导出 ([`src/io/raster.rs`](./src/io/raster.rs), [`src/main.rs`](./src/main.rs), [`src/mcp.rs`](./src/mcp.rs))**：
+  - 新增 `write_esri_asc` 与 CLI `--export-asc`（`--export-all` 及 MCP 自动导出 `height32.asc`），与 `import_dem` 的 `.asc` 读取形成双向无损 GIS 闭环，单元测试严格校验最大误差 `< 1e-3 m`。
+- **全栈双模式验证、安全审计与体积核验**：
+  - `#![forbid(unsafe_code)]`：`0` `unsafe`、`0` 生产 `.unwrap()/.expect()`。
+  - `RUSTFLAGS="-D warnings" cargo clippy --all-targets -- -D warnings`（`full` & `lite` 双模式）：**0 警告**。
+  - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**79/79**（66 单元测试 + 13 集成测试）全绿。
+  - 双档 `release-lite` 体积：`lite` = **751.1 KiB (`769,136 B`, `<= 810 KB`)**、`full` = **2.20 MiB (`2,304,672 B`, `<= 2.52 MiB`)**。

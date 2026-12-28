@@ -643,6 +643,34 @@ pub fn write_rivers_geojson(
     Ok(())
 }
 
+/// Writes a lossless metric ESRI ASCII Grid (`.asc`) elevation raster symmetrical with
+/// `crate::io::dem::import_dem_file` (`ncols`, `nrows`, `xllcorner`, `yllcorner`, `cellsize`, `NODATA_value`).
+pub fn write_esri_asc(path: &Path, hf: &HeightField) -> io::Result<()> {
+    let mut f = BufWriter::new(File::create(path)?);
+    let heights = hf.combined_heights();
+    writeln!(f, "ncols {}", hf.width)?;
+    writeln!(f, "nrows {}", hf.height)?;
+    writeln!(f, "xllcorner 0.0")?;
+    writeln!(f, "yllcorner 0.0")?;
+    writeln!(f, "cellsize {:.6}", hf.cell_size_m())?;
+    writeln!(f, "NODATA_value -9999")?;
+    for y in 0..hf.height {
+        let row = &heights[y * hf.width..(y + 1) * hf.width];
+        for (x, &v) in row.iter().enumerate() {
+            if x > 0 {
+                write!(f, " ")?;
+            }
+            if v.is_finite() {
+                write!(f, "{v:.4}")?;
+            } else {
+                write!(f, "-9999")?;
+            }
+        }
+        writeln!(f)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -741,5 +769,51 @@ mod tests {
         let top_left_file = u16::from_le_bytes([raw[0], raw[1]]);
         let bottom_right_file = u16::from_le_bytes([raw[raw.len() - 2], raw[raw.len() - 1]]);
         assert!(top_left_file > bottom_right_file);
+    }
+
+    #[test]
+    fn esri_asc_exporter_roundtrips_with_import_dem_within_1mm() {
+        use crate::io::dem::{DemFormat, DemImportConfig, import_dem_file};
+
+        let mut hf = HeightField::new(
+            32,
+            32,
+            WorldScale {
+                world_size_m: 1550.0,
+                max_elevation_m: 1500.0,
+                sea_level_m: 0.0,
+                tileable: false,
+            },
+        );
+        for y in 0..32 {
+            for x in 0..32 {
+                let i = hf.idx(x, y);
+                hf.bedrock[i] = 123.4567 + (x as f32) * 14.25 - (y as f32) * 6.125;
+                hf.sediment[i] = ((x + y) % 5) as f32 * 0.375;
+            }
+        }
+
+        let tmp = std::env::temp_dir().join("strath_esri_asc_roundtrip_v352.asc");
+        write_esri_asc(&tmp, &hf).unwrap();
+
+        let mut reimported = HeightField::new(32, 32, hf.scale);
+        let cfg = DemImportConfig {
+            format: DemFormat::EsriAscii,
+            ..DemImportConfig::default()
+        };
+        import_dem_file(&mut reimported, &tmp, &cfg).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        let mut max_err = 0.0f32;
+        for i in 0..hf.len() {
+            let err = (hf.elevation_idx(i) - reimported.elevation_idx(i)).abs();
+            if err > max_err {
+                max_err = err;
+            }
+        }
+        assert!(
+            max_err < 1e-3,
+            "ESRI ASCII .asc roundtrip max error too large: {max_err:.6}m"
+        );
     }
 }

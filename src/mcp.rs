@@ -9,16 +9,16 @@
 use crate::dsl::{TerrainPackage, execute_pipeline, parse_dsl, preset_dsl, preset_names};
 use crate::eval::{evaluate_and_autofix, evaluate_terrain};
 use crate::gpu::{ComputeBackend, active_device_info};
-use crate::io::geojson::export_contours_geojson;
+use crate::io::geojson::{export_contours_geojson, export_roads_geojson};
 use crate::io::html::write_html_inspector;
 use crate::io::mesh::{
     build_rtin_lod_pyramid, write_glb, write_glb_textured, write_obj, write_usda,
 };
 use crate::io::png::write_rgb8_png;
 use crate::io::raster::{
-    write_albedo_png, write_erosion_masks_png, write_exr, write_geotiff, write_heightmap_png,
-    write_mask_png16, write_normal_map_png, write_orm_png, write_r16, write_rivers_geojson,
-    write_scatter_csv, write_splatmaps, write_unity_raw,
+    write_albedo_png, write_erosion_masks_png, write_esri_asc, write_exr, write_geotiff,
+    write_heightmap_png, write_mask_png16, write_normal_map_png, write_orm_png, write_r16,
+    write_rivers_geojson, write_scatter_csv, write_splatmaps, write_unity_raw,
 };
 pub use crate::json::{JsonVal, escape_json_str, parse_json};
 use crate::render::{
@@ -119,7 +119,7 @@ impl McpServer {
                         "\"presets\":[\"alpine\",\"canyon\",\"volcanic\",\"highland\"],",
                         "\"dsl_ops\":[\"world\",\"import_dem\",\"import_geojson\",\"ridged\",\"swiss\",\"fbm\",\"warp\",\"tectonic\",\"strata\",",
                         "\"volcano\",\"canyon\",\"canyon_river\",\"glacial_valley\",\"island\",\"highland\",\"loch\",\"normalize\",",
-                        "\"flatten_spline\",\"stamp_plateau\",\"overhang_cliff\",\"carve_arch\",\"carve_cave\",",
+                        "\"flatten_spline\",\"stamp_plateau\",\"auto_road\",\"overhang_cliff\",\"carve_arch\",\"carve_cave\",",
                         "\"mask_height\",\"mask_slope\",\"mask_curvature\",\"mask_flow\",\"mask_cavity\",\"mask_insolation\",\"mask_combine\",\"mask_blur\",\"apply_hardness\",",
                         "\"erode_sw\",\"erode_drop\",\"thermal\",\"erode_glacial\",\"erode_coastal\",\"erode_wind\",\"hydro\",\"plunge_pools\",\"biome\",\"scatter\"]}}"
                     ),
@@ -307,6 +307,7 @@ impl McpServer {
                 let p_raw = dir.join("height16_unity.raw");
                 let p_exr = dir.join("height32.exr");
                 let p_tif = dir.join("height32.tif");
+                let p_asc = dir.join("height32.asc");
                 let p_nrm = dir.join("normal.png");
                 let p_alb = dir.join("albedo.png");
                 let p_orm = dir.join("orm.png");
@@ -324,6 +325,7 @@ impl McpServer {
                 write_unity_raw(&p_raw, &pkg.field).map_err(|e| e.to_string())?;
                 write_exr(&p_exr, &pkg.field).map_err(|e| e.to_string())?;
                 write_geotiff(&p_tif, &pkg.field).map_err(|e| e.to_string())?;
+                write_esri_asc(&p_asc, &pkg.field).map_err(|e| e.to_string())?;
                 write_normal_map_png(&p_nrm, &pkg.field).map_err(|e| e.to_string())?;
                 write_albedo_png(&p_alb, &pkg.field, &pkg.biomes).map_err(|e| e.to_string())?;
                 write_orm_png(&p_orm, &pkg.field, &pkg.biomes).map_err(|e| e.to_string())?;
@@ -342,6 +344,10 @@ impl McpServer {
                     .unwrap_or(default_ci);
                 export_contours_geojson(&p_cnt, &pkg.field, contour_ci)
                     .map_err(|e| e.to_string())?;
+                if !pkg.roads.is_empty() {
+                    export_roads_geojson(&dir.join("roads.geojson"), &pkg.roads)
+                        .map_err(|e| e.to_string())?;
+                }
 
                 let [mesh0, mesh1, mesh2, mesh3] =
                     build_rtin_lod_pyramid(&pkg.field, lod_err, 513, true);
@@ -406,7 +412,7 @@ impl McpServer {
                     concat!(
                         "{{\"out_dir\":\"{}\",\"lod_vertices\":{},\"lod_triangles\":{},",
                         "\"lod_pyramid_triangles\":[{},{},{},{}],\"named_masks\":{},\"volumetric_triangles\":{},",
-                        "\"files\":[\"height16.png\",\"height16.r16\",\"height16_unity.raw\",\"height32.exr\",\"height32.tif\",\"normal.png\",",
+                        "\"files\":[\"height16.png\",\"height16.r16\",\"height16_unity.raw\",\"height32.exr\",\"height32.tif\",\"height32.asc\",\"normal.png\",",
                         "\"albedo.png\",\"orm.png\",\"erosion_masks.png\",",
                         "\"splat0.png\",\"splat1.png\",\"scatter.csv\",\"rivers.geojson\",\"contours.geojson\",",
                         "\"terrain_lod0.glb\",\"terrain_lod1.glb\",\"terrain_lod2.glb\",\"terrain_lod3.glb\",\"terrain_pbr_lod0.glb\",\"terrain_lod0.obj\",\"terrain_lod0.usda\"]}}"
@@ -520,6 +526,7 @@ mod tests {
         assert!(tmp.join("terrain_lod0.usda").exists());
         assert!(tmp.join("height32.exr").exists());
         assert!(tmp.join("height32.tif").exists());
+        assert!(tmp.join("height32.asc").exists());
         assert!(tmp.join("height16_unity.raw").exists());
         assert!(tmp.join("albedo.png").exists());
         assert!(tmp.join("orm.png").exists());

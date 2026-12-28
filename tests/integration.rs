@@ -718,3 +718,69 @@ fn v351_contours_geojson_and_plunge_pool_cli() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v352_auto_road_switchback_roads_geojson_and_esri_asc_cli() {
+    let bin = env!("CARGO_BIN_EXE_strath");
+    let dir = std::env::temp_dir().join("strath_integration_v352_road_asc");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let dsl_path = dir.join("alpine_pass.strath");
+    let dsl = "\
+world res=64 size=2048 max_h=1200 sea=0 seed=52
+| ridged freq=1.6 oct=5 sharp=2.0 amp=780 mode=replace
+| hydro fill_lakes=true min_lake=4.0
+| auto_road from=0.15,0.20 to=0.85,0.80 max_grade=0.12 width=14 falloff=18
+";
+    std::fs::write(&dsl_path, dsl).unwrap();
+
+    let out_dir = dir.join("out");
+    let res = Command::new(bin)
+        .args([
+            "build",
+            "--dsl",
+            dsl_path.to_str().unwrap(),
+            "--res",
+            "64",
+            "--export-roads",
+            "--export-asc",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "v3.5.2 build --export-roads --export-asc failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+
+    // 1. Validate exported roads.geojson schema & properties
+    let roads_text = std::fs::read_to_string(out_dir.join("roads.geojson")).unwrap();
+    let parsed = parse_json(&roads_text).expect("roads.geojson must be valid JSON");
+    assert_eq!(
+        parsed.get("type").and_then(|v| v.as_str()),
+        Some("FeatureCollection")
+    );
+    assert!(roads_text.contains("\"LineString\""));
+    assert!(roads_text.contains("\"length_m\""));
+    assert!(roads_text.contains("\"max_grade\""));
+    assert!(roads_text.contains("\"width_m\":14.00"));
+
+    // 2. Validate symmetrical ESRI ASCII .asc export roundtrips cleanly through import_dem
+    let asc_path = out_dir.join("height32.asc");
+    assert!(asc_path.exists());
+    let reimport_dsl = format!(
+        "world res=64 size=2048 max_h=1200 sea=0 | import_dem path=\"{}\"",
+        asc_path.display()
+    );
+    let re_pkg =
+        execute_pipeline(&parse_dsl(&reimport_dsl).unwrap(), ComputeBackend::Cpu, Some(64))
+            .unwrap();
+    assert_eq!(re_pkg.field.count_non_finite(), 0);
+    let (lo, hi) = re_pkg.field.elevation_range();
+    assert!(hi - lo > 200.0, "reimported .asc lost relief: {lo}..{hi}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -7,6 +7,9 @@
 use crate::field::HeightField;
 use crate::noise::{FractalParams, fbm};
 use crate::parallel::par_for_each_row_mut;
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+use std::f32::consts::SQRT_2;
 
 /// Quintic C² Hermite smoothstep (`6t^5 - 15t^4 + 10t^3`) with zero 1st & 2nd derivatives at endpoints.
 #[inline]
@@ -69,6 +72,14 @@ fn catmull_rom(p0: [f32; 2], p1: [f32; 2], p2: [f32; 2], p3: [f32; 2], t: f32) -
 /// Grades a Hermite-smooth road / trail / railway corridor across `hf` with configurable width,
 /// bank falloff, longitudinal max-grade clamping, and realistic cut/fill slope preservation.
 pub fn apply_flatten_spline(hf: &mut HeightField, cfg: &SplineFlattenConfig) -> Result<(), String> {
+    let _ = apply_flatten_spline_inner(hf, cfg)?;
+    Ok(())
+}
+
+fn apply_flatten_spline_inner(
+    hf: &mut HeightField,
+    cfg: &SplineFlattenConfig,
+) -> Result<Vec<[f32; 3]>, String> {
     if cfg.points.len() < 2 {
         return Err("flatten_spline requires at least 2 control points".into());
     }
@@ -76,7 +87,8 @@ pub fn apply_flatten_spline(hf: &mut HeightField, cfg: &SplineFlattenConfig) -> 
     let h = hf.height;
     let world_m = hf.scale.world_size_m.max(1.0);
     let cell_m = hf.cell_size_m().max(0.25);
-    let half_w = (cfg.width_m.max(2.0)) * 0.5;
+    // Prevent sub-pixel Nyquist aliasing on coarse grids (`sqrt(2)/2 ≈ 0.707` cell corner reach)
+    let half_w = (cfg.width_m.max(2.0) * 0.5).max(cell_m * 0.80);
     let falloff = cfg.falloff_m.max(cell_m);
     let outer_r = half_w + falloff;
     let cut_slope = cfg.cut_slope.clamp(0.1, 4.0);
@@ -99,10 +111,34 @@ pub fn apply_flatten_spline(hf: &mut HeightField, cfg: &SplineFlattenConfig) -> 
         let chord_m =
             (((p2[0] - p1[0]) * world_m).hypot((p2[1] - p1[1]) * world_m)).max(cell_m);
         let steps = ((chord_m / (cell_m * 0.65)).ceil() as usize).clamp(8, 512);
+        // Avoid Catmull-Rom overshoot across sharp switchback hairpins
+        let sharp_corner = {
+            let d1 = [p1[0] - p0[0], p1[1] - p0[1]];
+            let d2 = [p2[0] - p1[0], p2[1] - p1[1]];
+            let d3 = [p3[0] - p2[0], p3[1] - p2[1]];
+            let l1 = d1[0].hypot(d1[1]);
+            let l2 = d2[0].hypot(d2[1]).max(1e-6);
+            let l3 = d3[0].hypot(d3[1]);
+            let c1 = if l1 > 1e-6 {
+                (d1[0] * d2[0] + d1[1] * d2[1]) / (l1 * l2)
+            } else {
+                1.0
+            };
+            let c2 = if l3 > 1e-6 {
+                (d2[0] * d3[0] + d2[1] * d3[1]) / (l2 * l3)
+            } else {
+                1.0
+            };
+            c1 < 0.35 || c2 < 0.35
+        };
         let start_k = if seg == 0 { 0 } else { 1 };
         for k in start_k..=steps {
             let t = k as f32 / steps as f32;
-            let uv = catmull_rom(p0, p1, p2, p3, t);
+            let uv = if sharp_corner {
+                [p1[0] + (p2[0] - p1[0]) * t, p1[1] + (p2[1] - p1[1]) * t]
+            } else {
+                catmull_rom(p0, p1, p2, p3, t)
+            };
             let xm = uv[0].clamp(0.0, 1.0) * world_m;
             let ym = uv[1].clamp(0.0, 1.0) * world_m;
             let z = match cfg.elevation_m {
@@ -128,17 +164,29 @@ pub fn apply_flatten_spline(hf: &mut HeightField, cfg: &SplineFlattenConfig) -> 
             }
             z_prof.copy_from_slice(&tmp);
         }
-        // Iterative forward-backward max_grade relaxation
+        // Exact bidirectional Gauss-Seidel max_grade enforcement (converges globally in O(N))
         let seg_lens: Vec<f32> = dense
             .windows(2)
             .map(|ab| (ab[1][0] - ab[0][0]).hypot(ab[1][1] - ab[0][1]).max(1e-3))
             .collect();
-        for _ in 0..24 {
+        for _ in 0..32 {
             let mut changed = false;
-            for i in 0..seg_lens.len() {
-                let max_dz = seg_lens[i] * max_grade;
+            // Forward pass: clamp rise/drop from i -> i+1
+            for (i, &seg_len) in seg_lens.iter().enumerate() {
+                let max_dz = seg_len * max_grade;
                 let dz = z_prof[i + 1] - z_prof[i];
-                if dz.abs() > max_dz {
+                if dz.abs() > max_dz + 1e-5 {
+                    let excess = (dz.abs() - max_dz) * 0.5 * dz.signum();
+                    z_prof[i] += excess;
+                    z_prof[i + 1] -= excess;
+                    changed = true;
+                }
+            }
+            // Backward pass: propagate smoothly back from i+1 -> i
+            for (i, &seg_len) in seg_lens.iter().enumerate().rev() {
+                let max_dz = seg_len * max_grade;
+                let dz = z_prof[i + 1] - z_prof[i];
+                if dz.abs() > max_dz + 1e-5 {
                     let excess = (dz.abs() - max_dz) * 0.5 * dz.signum();
                     z_prof[i] += excess;
                     z_prof[i + 1] -= excess;
@@ -147,6 +195,16 @@ pub fn apply_flatten_spline(hf: &mut HeightField, cfg: &SplineFlattenConfig) -> 
             }
             if !changed {
                 break;
+            }
+        }
+        // Final strict forward clamp guarantees every segment satisfies |dz|/ds <= max_grade
+        for (i, &seg_len) in seg_lens.iter().enumerate() {
+            let max_dz = seg_len * max_grade;
+            let dz = z_prof[i + 1] - z_prof[i];
+            if dz > max_dz {
+                z_prof[i + 1] = z_prof[i] + max_dz;
+            } else if dz < -max_dz {
+                z_prof[i + 1] = z_prof[i] - max_dz;
             }
         }
         for (pt, &z) in dense.iter_mut().zip(z_prof.iter()) {
@@ -222,7 +280,7 @@ pub fn apply_flatten_spline(hf: &mut HeightField, cfg: &SplineFlattenConfig) -> 
     });
 
     commit_graded_heights(hf, &orig_heights, &new_heights);
-    Ok(())
+    Ok(dense)
 }
 
 /// Configuration for stamping a flat architectural / village / arena plateau pad.
@@ -409,6 +467,428 @@ fn commit_graded_heights(hf: &mut HeightField, orig: &[f32], updated: &[f32]) {
     }
 }
 
+/// Configuration for least-cost 8-neighbor A* switchback terrain road pathfinding (`auto_road`).
+#[derive(Debug, Clone, Copy)]
+pub struct AutoRoadConfig {
+    /// Starting endpoint in normalized `[0, 1] × [0, 1]` UV coordinates.
+    pub from: [f32; 2],
+    /// Destination endpoint in normalized `[0, 1] × [0, 1]` UV coordinates.
+    pub to: [f32; 2],
+    /// Target maximum longitudinal road grade (`dh / ds`, e.g. `0.12` = 12% grade).
+    pub max_grade: f32,
+    /// Flat roadbed width in meters.
+    pub width_m: f32,
+    /// Cut/fill embankment transition width in meters.
+    pub falloff_m: f32,
+    /// Rock cut-bank slope ratio (`rise / run`).
+    pub cut_slope: f32,
+    /// Fill embankment slope ratio (`rise / run`).
+    pub fill_slope: f32,
+}
+
+impl Default for AutoRoadConfig {
+    fn default() -> Self {
+        Self {
+            from: [0.15, 0.20],
+            to: [0.85, 0.80],
+            max_grade: 0.12,
+            width_m: 14.0,
+            falloff_m: 18.0,
+            cut_slope: 0.85,
+            fill_slope: 0.55,
+        }
+    }
+}
+
+/// Result of routing & grading a least-cost switchback road across terrain.
+#[derive(Debug, Clone)]
+pub struct RoutedRoad {
+    /// Smoothed road control points in normalized `[0, 1]` UV coordinates.
+    pub points_uv: Vec<[f32; 2]>,
+    /// Densely sampled graded centerline coordinates `[x_m, y_m, elevation_m]` in meters.
+    pub points_m: Vec<[f32; 3]>,
+    /// Total 2D path length in meters.
+    pub length_m: f32,
+    /// Measured maximum longitudinal grade (`|dh| / ds`) along the graded centerline.
+    pub max_grade: f32,
+    /// Graded roadbed width in meters.
+    pub width_m: f32,
+}
+
+#[derive(Copy, Clone)]
+struct AStarNode {
+    f_cost: f32,
+    g_cost: f32,
+    idx: usize,
+}
+
+impl PartialEq for AStarNode {
+    fn eq(&self, other: &Self) -> bool {
+        self.f_cost.to_bits() == other.f_cost.to_bits() && self.idx == other.idx
+    }
+}
+impl Eq for AStarNode {}
+
+impl Ord for AStarNode {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .f_cost
+            .total_cmp(&self.f_cost)
+            .then_with(|| other.idx.cmp(&self.idx))
+    }
+}
+
+impl PartialOrd for AStarNode {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn rdp_simplify_uv(pts: &[[f32; 2]], eps: f32) -> Vec<[f32; 2]> {
+    if pts.len() <= 2 {
+        return pts.to_vec();
+    }
+    let a = pts[0];
+    let b = pts[pts.len() - 1];
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len2 = dx * dx + dy * dy;
+
+    let mut max_d = 0.0f32;
+    let mut split_idx = 0usize;
+    for (i, &p) in pts.iter().enumerate().skip(1).take(pts.len() - 2) {
+        let d = if len2 > 1e-12 {
+            let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0);
+            let px = a[0] + dx * t;
+            let py = a[1] + dy * t;
+            (p[0] - px).hypot(p[1] - py)
+        } else {
+            (p[0] - a[0]).hypot(p[1] - a[1])
+        };
+        if d > max_d {
+            max_d = d;
+            split_idx = i;
+        }
+    }
+
+    if max_d > eps && split_idx > 0 && split_idx + 1 < pts.len() {
+        let mut left = rdp_simplify_uv(&pts[..=split_idx], eps);
+        let right = rdp_simplify_uv(&pts[split_idx..], eps);
+        left.pop();
+        left.extend(right);
+        left
+    } else {
+        vec![a, b]
+    }
+}
+
+fn smooth_road_uv<F>(pts: &[[f32; 2]], turn_pad_uv: f32, is_wet: F) -> Vec<[f32; 2]>
+where
+    F: Fn([f32; 2]) -> bool,
+{
+    if pts.len() <= 2 {
+        return pts.to_vec();
+    }
+    // Smooth gentle bends while shaping sharp switchback hairpins into real-world
+    // contoured hairpin landings, never cutting corners into lakes/oceans.
+    let mut cur = pts.to_vec();
+    let mut next = Vec::with_capacity(cur.len() * 3);
+    next.push(cur[0]);
+    for i in 1..cur.len() - 1 {
+        let p0 = cur[i - 1];
+        let p1 = cur[i];
+        let p2 = cur[i + 1];
+        let v1 = [p1[0] - p0[0], p1[1] - p0[1]];
+        let v2 = [p2[0] - p1[0], p2[1] - p1[1]];
+        let l1 = v1[0].hypot(v1[1]).max(1e-6);
+        let l2 = v2[0].hypot(v2[1]).max(1e-6);
+        let u1 = [v1[0] / l1, v1[1] / l1];
+        let u2 = [v2[0] / l2, v2[1] / l2];
+        let cos_turn = u1[0] * u2[0] + u1[1] * u2[1];
+        if cos_turn > 0.25 {
+            let qa = [0.80 * p1[0] + 0.20 * p0[0], 0.80 * p1[1] + 0.20 * p0[1]];
+            let qb = [0.80 * p1[0] + 0.20 * p2[0], 0.80 * p1[1] + 0.20 * p2[1]];
+            if is_wet(qa) || is_wet(qb) {
+                next.push(p1);
+            } else {
+                next.push(qa);
+                next.push(qb);
+            }
+        } else {
+            // Outward contour bisector widens the hairpin turn instead of cutting straight uphill
+            let bx = u1[0] - u2[0];
+            let by = u1[1] - u2[1];
+            let bl = bx.hypot(by).max(1e-6);
+            let out_p = [
+                (p1[0] + (bx / bl) * turn_pad_uv).clamp(0.01, 0.99),
+                (p1[1] + (by / bl) * turn_pad_uv).clamp(0.01, 0.99),
+            ];
+            next.push(if is_wet(out_p) { p1 } else { out_p });
+        }
+    }
+    next.push(cur[cur.len() - 1]);
+    cur = next;
+
+    // Decimate if very long while preserving endpoints
+    if cur.len() > 72 {
+        let mut dec = Vec::with_capacity(72);
+        for k in 0..72 {
+            let idx = (k * (cur.len() - 1)) / 71;
+            dec.push(cur[idx]);
+        }
+        cur = dec;
+    }
+    cur
+}
+
+/// Finds an 8-neighbor A* least-cost switchback road between `cfg.from` and `cfg.to` that respects
+/// `cfg.max_grade` (synthesizing contour-following alpine switchbacks on steep ridges) and avoids
+/// lakes/oceans (`water_depth > 0.5 m`), then grades the corridor onto `hf` via `apply_flatten_spline`.
+pub fn route_road(hf: &mut HeightField, cfg: &AutoRoadConfig) -> Result<RoutedRoad, String> {
+    let w = hf.width;
+    let h = hf.height;
+    if w < 4 || h < 4 {
+        return Err("heightfield too small for auto_road".into());
+    }
+    let from = [cfg.from[0].clamp(0.0, 1.0), cfg.from[1].clamp(0.0, 1.0)];
+    let to = [cfg.to[0].clamp(0.0, 1.0), cfg.to[1].clamp(0.0, 1.0)];
+    if (from[0] - to[0]).hypot(from[1] - to[1]) < 1e-4 {
+        return Err("auto_road `from` and `to` endpoints are identical".into());
+    }
+
+    let max_grade = cfg.max_grade.clamp(0.02, 1.5);
+    let world_m = hf.scale.world_size_m.max(1.0);
+    let sea = hf.scale.sea_level_m;
+
+    // Navigation grid capped at 160x160 so 2K/4K A* completes in milliseconds while staying 1:1 on <=160
+    let nav_n = w.min(h).clamp(16, 160);
+    let nav_cell_m = world_m / (nav_n - 1) as f32;
+    let nav_total = nav_n * nav_n;
+
+    let mut nav_h = vec![0.0f32; nav_total];
+    let mut nav_water = vec![0.0f32; nav_total];
+    for ny in 0..nav_n {
+        let v = ny as f32 / (nav_n - 1) as f32;
+        let fy = v * (h - 1) as f32;
+        let iy = (fy.round() as usize).min(h - 1);
+        for nx in 0..nav_n {
+            let u = nx as f32 / (nav_n - 1) as f32;
+            let fx = u * (w - 1) as f32;
+            let ix = (fx.round() as usize).min(w - 1);
+            let hi = iy * w + ix;
+            let elev = hf.sample_height_and_grad(fx, fy).0;
+            let wd = hf.lake[hi]
+                .max(hf.river_depth[hi])
+                .max((sea - elev).max(0.0));
+            let ni = ny * nav_n + nx;
+            nav_h[ni] = elev;
+            nav_water[ni] = wd;
+        }
+    }
+
+    let sx = (from[0] * (nav_n - 1) as f32).round() as usize;
+    let sy = (from[1] * (nav_n - 1) as f32).round() as usize;
+    let gx = (to[0] * (nav_n - 1) as f32).round() as usize;
+    let gy = (to[1] * (nav_n - 1) as f32).round() as usize;
+    let start_idx = sy * nav_n + sx;
+    let goal_idx = gy * nav_n + gx;
+
+    // 24-direction multi-angle stencil: 8 cardinal/diagonal + 8 knight (±2,±1) + 8 shallow (±3,±1)
+    // Shallow traverse moves allow A* to hug contours at <= max_grade and naturally synthesize alpine switchbacks!
+    const SQRT_5: f32 = 2.236_068;
+    const SQRT_10: f32 = 3.162_277_7;
+    const NB24: [(isize, isize, f32); 24] = [
+        (-1, 0, 1.0),
+        (1, 0, 1.0),
+        (0, -1, 1.0),
+        (0, 1, 1.0),
+        (-1, -1, SQRT_2),
+        (1, -1, SQRT_2),
+        (-1, 1, SQRT_2),
+        (1, 1, SQRT_2),
+        (-2, -1, SQRT_5),
+        (-2, 1, SQRT_5),
+        (2, -1, SQRT_5),
+        (2, 1, SQRT_5),
+        (-1, -2, SQRT_5),
+        (1, -2, SQRT_5),
+        (-1, 2, SQRT_5),
+        (1, 2, SQRT_5),
+        (-3, -1, SQRT_10),
+        (-3, 1, SQRT_10),
+        (3, -1, SQRT_10),
+        (3, 1, SQRT_10),
+        (-1, -3, SQRT_10),
+        (1, -3, SQRT_10),
+        (-1, 3, SQRT_10),
+        (1, 3, SQRT_10),
+    ];
+
+    let mut g_score = vec![f32::INFINITY; nav_total];
+    let mut came_from = vec![usize::MAX; nav_total];
+    let mut heap = BinaryHeap::with_capacity(nav_n * 4);
+    g_score[start_idx] = 0.0;
+    let h0 = ((gx as f32 - sx as f32).hypot(gy as f32 - sy as f32)) * nav_cell_m;
+    heap.push(AStarNode {
+        f_cost: h0,
+        g_cost: 0.0,
+        idx: start_idx,
+    });
+
+    while let Some(cur) = heap.pop() {
+        if cur.idx == goal_idx {
+            break;
+        }
+        if cur.g_cost > g_score[cur.idx] + 1e-4 {
+            continue;
+        }
+        let cx = (cur.idx % nav_n) as isize;
+        let cy = (cur.idx / nav_n) as isize;
+        let hc = nav_h[cur.idx];
+        let prev_idx = came_from[cur.idx];
+        let prev_dir = if prev_idx != usize::MAX {
+            Some((
+                cx - (prev_idx % nav_n) as isize,
+                cy - (prev_idx / nav_n) as isize,
+            ))
+        } else {
+            None
+        };
+
+        for &(ox, oy, dist_cells) in &NB24 {
+            let nx = cx + ox;
+            let ny = cy + oy;
+            if nx < 0 || nx >= nav_n as isize || ny < 0 || ny >= nav_n as isize {
+                continue;
+            }
+            let ni = (ny as usize) * nav_n + (nx as usize);
+            let step_m = dist_cells * nav_cell_m;
+            let grade = (nav_h[ni] - hc).abs() / step_m.max(1e-3);
+
+            // Cubic over-grade penalty forces natural contour-hugging switchbacks on steep ridges
+            let grade_mult = if grade <= max_grade {
+                1.0 + (grade / max_grade).powi(2) * 0.45
+            } else {
+                let ratio = grade / max_grade;
+                1.45 + 42.0 * (ratio - 1.0).powi(2) + 16.0 * ratio.powi(3)
+            };
+
+            // Turn/hairpin cost prevents 1-cell micro-zigzags and produces wide sweeping alpine switchbacks
+            let turn_pen = if let Some((px, py)) = prev_dir {
+                if px == ox && py == oy {
+                    0.0
+                } else {
+                    let dot = (px * ox + py * oy) as f32;
+                    let plen = ((px * px + py * py) as f32).sqrt().max(1.0);
+                    let cos_a = (dot / (plen * dist_cells)).clamp(-1.0, 1.0);
+                    (1.0 - cos_a) * nav_cell_m * 3.5
+                }
+            } else {
+                0.0
+            };
+
+            // Sample worst water depth along multi-cell moves so roads never leap across water
+            let mut wd = nav_water[ni];
+            let steps = ox.abs().max(oy.abs());
+            if steps > 1 {
+                for s in 1..steps {
+                    let t = s as f32 / steps as f32;
+                    let mx = (cx as f32 + ox as f32 * t).round() as usize;
+                    let my = (cy as f32 + oy as f32 * t).round() as usize;
+                    wd = wd.max(nav_water[my * nav_n + mx]);
+                }
+            }
+            let water_pen = if wd > 0.5 {
+                step_m * (350.0 + wd * 80.0)
+            } else if wd > 0.1 {
+                step_m * 8.0
+            } else {
+                0.0
+            };
+
+            let tent_g = cur.g_cost + step_m * grade_mult + turn_pen + water_pen;
+            if tent_g < g_score[ni] {
+                g_score[ni] = tent_g;
+                came_from[ni] = cur.idx;
+                let h_rem = ((gx as f32 - nx as f32).hypot(gy as f32 - ny as f32)) * nav_cell_m;
+                heap.push(AStarNode {
+                    f_cost: tent_g + h_rem,
+                    g_cost: tent_g,
+                    idx: ni,
+                });
+            }
+        }
+    }
+
+    // Reconstruct path from goal back to start
+    let mut raw_uv = Vec::new();
+    let mut cur = goal_idx;
+    let mut guard = 0usize;
+    while cur != usize::MAX && guard <= nav_total {
+        let ux = (cur % nav_n) as f32 / (nav_n - 1) as f32;
+        let uy = (cur / nav_n) as f32 / (nav_n - 1) as f32;
+        raw_uv.push([ux, uy]);
+        if cur == start_idx {
+            break;
+        }
+        cur = came_from[cur];
+        guard += 1;
+    }
+    if raw_uv.len() < 2 {
+        return Err("auto_road failed to connect endpoints".into());
+    }
+    raw_uv.reverse();
+    raw_uv[0] = from;
+    if let Some(last) = raw_uv.last_mut() {
+        *last = to;
+    }
+
+    let eps_uv = (0.75 / (nav_n - 1) as f32).max(0.004);
+    let simplified = rdp_simplify_uv(&raw_uv, eps_uv);
+    let turn_pad_uv = (1.5 / (nav_n - 1) as f32).clamp(0.008, 0.03);
+    let is_wet = |uv: [f32; 2]| -> bool {
+        let ix = (uv[0].clamp(0.0, 1.0) * (nav_n - 1) as f32).round() as usize;
+        let iy = (uv[1].clamp(0.0, 1.0) * (nav_n - 1) as f32).round() as usize;
+        nav_water[iy * nav_n + ix] > 0.5
+    };
+    let control_uv = smooth_road_uv(&simplified, turn_pad_uv, is_wet);
+
+    // Grade corridor onto heightfield and obtain the exact carved 3D spline centerline
+    let points_m = apply_flatten_spline_inner(
+        hf,
+        &SplineFlattenConfig {
+            points: control_uv.clone(),
+            width_m: cfg.width_m,
+            falloff_m: cfg.falloff_m,
+            elevation_m: None,
+            max_grade,
+            cut_slope: cfg.cut_slope,
+            fill_slope: cfg.fill_slope,
+        },
+    )?;
+
+    let mut length_m = 0.0f32;
+    let mut realized_grade = 0.0f32;
+    for ab in points_m.windows(2) {
+        let ds = (ab[1][0] - ab[0][0]).hypot(ab[1][1] - ab[0][1]);
+        length_m += ds;
+        if ds > 1.0 {
+            let g = (ab[1][2] - ab[0][2]).abs() / ds;
+            if g > realized_grade {
+                realized_grade = g;
+            }
+        }
+    }
+
+    Ok(RoutedRoad {
+        points_uv: control_uv,
+        points_m,
+        length_m,
+        max_grade: realized_grade,
+        width_m: cfg.width_m.max(2.0),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -514,5 +994,114 @@ mod tests {
             },
         );
         assert_eq!(hf2.count_non_finite(), 0);
+    }
+
+    #[test]
+    fn auto_road_synthesizes_switchbacks_on_steep_ridge_and_avoids_lake() {
+        // 1. Steep inclined ramp (~28% straight-line slope) requiring switchbacks to stay near max_grade=0.12
+        let mut hf = HeightField::new(
+            80,
+            80,
+            WorldScale {
+                world_size_m: 1600.0,
+                max_elevation_m: 800.0,
+                sea_level_m: 0.0,
+                tileable: false,
+            },
+        );
+        for y in 0..80 {
+            let v = y as f32 / 79.0;
+            // Steep ramp across middle third (dy ~ 533m, dz = 160m -> ~30% straight-up slope!)
+            let z = if v < 0.25 {
+                100.0
+            } else if v < 0.75 {
+                100.0 + ((v - 0.25) / 0.50) * 210.0
+            } else {
+                310.0
+            };
+            for x in 0..80 {
+                let i = hf.idx(x, y);
+                hf.bedrock[i] = z;
+            }
+        }
+        let straight_dist = (0.85 - 0.15) * 1600.0;
+        let road = route_road(
+            &mut hf,
+            &AutoRoadConfig {
+                from: [0.50, 0.15],
+                to: [0.50, 0.85],
+                max_grade: 0.12,
+                width_m: 16.0,
+                falloff_m: 20.0,
+                ..AutoRoadConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(hf.count_non_finite(), 0);
+        // Switchbacking lengthens path significantly beyond the straight-line distance
+        assert!(
+            road.length_m > straight_dist * 1.15,
+            "expected switchback lengthening > {:.1}m, got {:.1}m",
+            straight_dist * 1.15,
+            road.length_m
+        );
+        assert!(
+            road.max_grade <= 0.121,
+            "expected graded switchback max_grade <= 0.121, got {:.4}",
+            road.max_grade
+        );
+        // Verify terrain heightfield itself was actually graded to match the roadbed along switchback arms
+        let mid_pt = road.points_m[road.points_m.len() / 3];
+        let hf_z = hf
+            .sample_height_and_grad(
+                (mid_pt[0] / 1600.0) * 79.0,
+                (mid_pt[1] / 1600.0) * 79.0,
+            )
+            .0;
+        assert!(
+            (hf_z - mid_pt[2]).abs() < 2.5,
+            "graded heightfield ({hf_z:.2}m) must match carved switchback elevation ({:.2}m)",
+            mid_pt[2]
+        );
+
+        // 2. Central deep lake obstacle: road must route cleanly around water_depth > 0.5m
+        let mut hf_lake = HeightField::new(64, 64, hf.scale);
+        hf_lake.bedrock.fill(200.0);
+        for y in 0..64 {
+            for x in 0..64 {
+                let dx = x as f32 - 32.0;
+                let dy = y as f32 - 32.0;
+                if dx * dx + dy * dy <= 11.0 * 11.0 {
+                    let i = hf_lake.idx(x, y);
+                    hf_lake.lake[i] = 15.0;
+                }
+            }
+        }
+        let detour = route_road(
+            &mut hf_lake,
+            &AutoRoadConfig {
+                from: [0.15, 0.50],
+                to: [0.85, 0.50],
+                max_grade: 0.12,
+                width_m: 14.0,
+                falloff_m: 18.0,
+                ..AutoRoadConfig::default()
+            },
+        )
+        .unwrap();
+        // Verify no routed centerline vertex passes through the deep lake center
+        let wet_hits = detour
+            .points_uv
+            .iter()
+            .filter(|&&[u, v]| {
+                let ix = (u * 63.0).round() as usize;
+                let iy = (v * 63.0).round() as usize;
+                hf_lake.lake[iy * 64 + ix] > 0.5
+            })
+            .count();
+        assert_eq!(
+            wet_hits, 0,
+            "auto_road must route cleanly around deep central lake"
+        );
     }
 }

@@ -22,7 +22,10 @@ use crate::io::dem::{DemFormat, DemImportConfig, import_dem_file};
 use crate::io::geojson::{
     GeoCoordSpace, GeoJsonImportConfig, GeoJsonMode, import_geojson_file,
 };
-use crate::level::{PlateauConfig, SplineFlattenConfig, apply_flatten_spline, apply_stamp_plateau};
+use crate::level::{
+    AutoRoadConfig, PlateauConfig, RoutedRoad, SplineFlattenConfig, apply_flatten_spline,
+    apply_stamp_plateau, route_road,
+};
 use crate::mask::{
     CurvatureMode, MaskCombineOp, MaskRegister, apply_hardness_mask, mask_blur, mask_cavity,
     mask_combine, mask_curvature, mask_flow, mask_height, mask_insolation, mask_slope,
@@ -63,6 +66,8 @@ pub struct TerrainPackage {
     pub masks: MaskRegister,
     /// True 3D volumetric SDF features (overhangs, natural arches, caves) breaking the 2.5D ceiling.
     pub volumetric_features: Vec<VolumetricFeature>,
+    /// Least-cost A* routed terrain roads (`auto_road`) exportable as `roads.geojson`.
+    pub roads: Vec<RoutedRoad>,
     pub theme: BiomeTheme,
     pub backend_name: String,
     pub used_gpu: bool,
@@ -376,6 +381,7 @@ pub fn execute_pipeline(
     let mut scatter_mask_spec: Option<String> = None;
     let mut masks = MaskRegister::new();
     let mut volumetric_features: Vec<VolumetricFeature> = Vec::new();
+    let mut roads: Vec<RoutedRoad> = Vec::new();
     let mut used_gpu = false;
     let mut stage_timings_ms = Vec::new();
 
@@ -534,6 +540,7 @@ pub fn execute_pipeline(
                 | "normalize"
                 | "flatten_spline"
                 | "stamp_plateau"
+                | "auto_road"
         );
         let active_mask = if op_uses_stage_mask {
             match stage_mask_spec.as_deref() {
@@ -963,6 +970,40 @@ pub fn execute_pipeline(
                 };
                 apply_stamp_plateau(&mut hf, &cfg);
             }
+            "auto_road" => {
+                let parse_uv = |key: &str, default: [f32; 2]| -> Result<[f32; 2], String> {
+                    match st.args.get(key) {
+                        None => Ok(default),
+                        Some(raw) => {
+                            let (a, b) = raw.split_once(',').ok_or_else(|| {
+                                format!("auto_road `{key}` expects `u,v`, got `{raw}`")
+                            })?;
+                            let u = a.trim().parse::<f32>().map_err(|_| {
+                                format!("invalid auto_road `{key}` u coord `{a}`")
+                            })?;
+                            let v = b.trim().parse::<f32>().map_err(|_| {
+                                format!("invalid auto_road `{key}` v coord `{b}`")
+                            })?;
+                            if !u.is_finite() || !v.is_finite() {
+                                return Err(format!("non-finite auto_road `{key}` coord"));
+                            }
+                            Ok([u, v])
+                        }
+                    }
+                };
+                let d = AutoRoadConfig::default();
+                let cfg = AutoRoadConfig {
+                    from: parse_uv("from", d.from)?,
+                    to: parse_uv("to", d.to)?,
+                    max_grade: get_f32(&st.args, "max_grade", d.max_grade),
+                    width_m: get_f32(&st.args, "width", d.width_m),
+                    falloff_m: get_f32(&st.args, "falloff", d.falloff_m),
+                    cut_slope: get_f32(&st.args, "cut_slope", d.cut_slope),
+                    fill_slope: get_f32(&st.args, "fill_slope", d.fill_slope),
+                };
+                let routed = route_road(&mut hf, &cfg)?;
+                roads.push(routed);
+            }
             "overhang_cliff" => {
                 volumetric_features.push(VolumetricFeature::OverhangCliff(OverhangCliffConfig {
                     cx: get_f32(&st.args, "cx", 0.5),
@@ -1096,6 +1137,7 @@ pub fn execute_pipeline(
         scatter,
         masks,
         volumetric_features,
+        roads,
         theme,
         backend_name: format!("{} ({})", dev.name, dev.backend),
         used_gpu,

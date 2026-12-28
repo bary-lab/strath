@@ -7,7 +7,9 @@
 
 use crate::field::HeightField;
 use crate::json::{JsonVal, parse_json};
-use crate::level::{PlateauConfig, SplineFlattenConfig, apply_flatten_spline, apply_stamp_plateau};
+use crate::level::{
+    PlateauConfig, RoutedRoad, SplineFlattenConfig, apply_flatten_spline, apply_stamp_plateau,
+};
 use crate::parallel::par_for_each_row_mut;
 use std::collections::HashMap;
 use std::fs::File;
@@ -969,6 +971,33 @@ pub fn export_contours_geojson(
     writeln!(f, "  ]")?;
     writeln!(f, "}}")?;
     Ok(contours.len())
+}
+
+/// Exports routed terrain roads (`auto_road`) as a standards-compliant GeoJSON
+/// `FeatureCollection` of `LineString` features (`length_m`, `max_grade`, `width_m`).
+pub fn export_roads_geojson(path: &Path, roads: &[RoutedRoad]) -> io::Result<usize> {
+    let mut f = BufWriter::new(File::create(path)?);
+    writeln!(f, "{{")?;
+    writeln!(f, "  \"type\": \"FeatureCollection\",")?;
+    writeln!(f, "  \"features\": [")?;
+    for (ri, r) in roads.iter().enumerate() {
+        write!(
+            f,
+            "    {{\"type\":\"Feature\",\"properties\":{{\"id\":{},\"length_m\":{:.2},\"max_grade\":{:.4},\"width_m\":{:.2}}},\"geometry\":{{\"type\":\"LineString\",\"coordinates\":[",
+            ri, r.length_m, r.max_grade, r.width_m
+        )?;
+        for (pi, &[xm, ym, zm]) in r.points_m.iter().enumerate() {
+            if pi > 0 {
+                write!(f, ",")?;
+            }
+            write!(f, "[{xm:.2},{ym:.2},{zm:.2}]")?;
+        }
+        let comma = if ri + 1 < roads.len() { "," } else { "" };
+        writeln!(f, "]}}}}{comma}")?;
+    }
+    writeln!(f, "  ]")?;
+    writeln!(f, "}}")?;
+    Ok(roads.len())
 }
 
 #[cfg(test)]
