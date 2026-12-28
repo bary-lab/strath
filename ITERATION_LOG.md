@@ -568,3 +568,17 @@
   - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
   - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**145/145**（115 单元测试 + 30 集成测试）全绿！
   - 双档 `release-lite` 体积：`lite` = **881.2 KiB (`902,304 B`, `<= 900 KB`)**、`full` = **2.32 MiB (`2,437,744 B`, `<= 2.64 MiB`)**。
+
+## `v3.5.20` — 突破 150+ 双模式测试里程碑 & `-32.4 KiB` 无损瘦身：Zakšek 天空开阔度 (`mask_svf`, 66 算子) & 逐算子剖析 (`strath bench`)
+- **Zakšek et al. (2011) 精确地平线天空开阔度系数 ([`src/mask.rs`](./src/mask.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs), [`src/wasm_api.rs`](./src/wasm_api.rs))**：
+  - 新增第 66 个 DSL 算子 `mask_svf`（`SvfConfig`、`SvfField`、`compute_svf`、`mask_svf`）：采用精确无超越函数恒等式 $\sin(\arctan s) = s/\sqrt{1+s^2}$ 计算 $\text{SVF} = 1 - \frac{1}{N}\sum_{i=1}^{N}\sin(\max(0,\gamma_i))$，输出 `[0, 1]` 漫射天空开阔度遮罩与统计（`mean_svf`、`min_svf`、`enclosed_pct`），同步透传至 `wasm_api::generate_and_eval_json` 与 MCP `strath_list`（精确 **66 算子**）。
+  - 解析单元测试验证水平无限平面 `SVF == 1.000`（误差 `< 1e-4`）、深天坑底 `< 0.50`、山脊顶 `> 0.90` 且 8/16 方位角各向同性对称。
+- **地形管线逐算子性能剖析命令 ([`src/dsl.rs`](./src/dsl.rs), [`src/main.rs`](./src/main.rs), [`src/wasm_api.rs`](./src/wasm_api.rs))**：
+  - 新增 `PipelineBenchReport`、`benchmark_pipeline`、`wasm_api::bench_dsl_json` 并升级 `strath bench <file.strath> [--res 256] [--json]`（完全兼容原 `--sizes` GPU/CPU 硬件基准），精确报告每个 DSL 算子耗时（`ms`）、占比（`%`）与总吞吐量（`MPix/s`）。
+- **`lite` 与 `full` 双档 `-32.4 KiB` 无损瘦身治理 ([`src/parallel.rs`](./src/parallel.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/main.rs`](./src/main.rs), [`src/mcp.rs`](./src/mcp.rs))**：
+  - 将 `par_for_each_row_mut` / `par_map_rows` 内部线程分发改为闭包类型擦除 `par_for_each_row_mut_dyn` / `par_map_rows_dyn`（彻底消除 30+ 处 `std::thread::scope` 闭包单态化膨胀），同时在 `dsl.rs` 合并 18 处重复 `mask_*` 分支与 `arg_out`、在 `main.rs`/`mcp.rs` 抽离共享 `load_positional_or_flag_dsl` 与 `io_str`，**零功能削弱、零性能损失**下直接回收整整 **2 个 Mach-O `__TEXT` 页（`-33,184 B`）**！
+- **全栈三目标验证、安全审计与体积核验**：
+  - `#![forbid(unsafe_code)]`：`0` `unsafe`、`0` 生产 `.unwrap()/.expect()`。
+  - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
+  - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**151/151**（120 单元测试 + 31 集成测试）全绿，正式突破 **150+ 双模式测试里程碑**！
+  - 双档 `release-lite` 体积：`lite` = **848.8 KiB (`869,120 B`, 较 `v3.5.19` 直降 `-32.4 KiB`, 远低于 `<= 868 KiB` 目标)**、`full` = **2.29 MiB (`2,404,544 B`, 较 `v3.5.19` 直降 `-32.4 KiB`, `<= 2.64 MiB`)**。

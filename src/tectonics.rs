@@ -484,6 +484,7 @@ impl Default for StratovolcanoConfig {
 /// Shapes a high-fidelity stratovolcano onto `hf` with concave exponential flanks (Mount Fuji),
 /// central steep-walled caldera (ready for Priority-Flood crater lakes), optional directional flank
 /// collapse breach notch (Mount St. Helens), and radial tephra gullies.
+#[inline(never)]
 pub fn apply_stratovolcano(hf: &mut HeightField, cfg: StratovolcanoConfig) {
     let w = hf.width;
     let h = hf.height;
@@ -1080,6 +1081,7 @@ impl Default for KarstConfig {
 
 /// Carves physically grounded karst limestone doline/cenote sinkholes biased toward gentler
 /// high-flow plateaus plus directional limestone joint karren fissures, strictly bounded by `cfg.depth_m`.
+#[inline(never)]
 pub fn apply_karst_dissolve(hf: &mut HeightField, cfg: KarstConfig) {
     let w = hf.width;
     let h = hf.height;
@@ -1298,6 +1300,7 @@ impl Default for SandDunesConfig {
 /// Sculpts asymmetric aeolian barchan & transverse sand dunes aligned with prevailing wind `azimuth_deg`:
 /// gentle windward stoss slopes rising to sharp crests followed by steep angle-of-repose leeward
 /// slip faces, depositing loose wind-blown sand into the terrain `sediment` layer.
+#[inline(never)]
 pub fn apply_sand_dunes(hf: &mut HeightField, cfg: SandDunesConfig) {
     let w = hf.width;
     let h = hf.height;

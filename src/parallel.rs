@@ -19,12 +19,12 @@ pub fn worker_count() -> usize {
     }
 }
 
-/// Executes `f(row_idx, row_slice)` across mutable rows of a 2D buffer in parallel.
-pub fn par_for_each_row_mut<T, F>(data: &mut [T], width: usize, f: F)
-where
-    T: Send,
-    F: Fn(usize, &mut [T]) + Sync,
-{
+#[inline(never)]
+fn par_for_each_row_mut_dyn<T: Send>(
+    data: &mut [T],
+    width: usize,
+    f: &(dyn Fn(usize, &mut [T]) + Sync),
+) {
     if width == 0 || data.is_empty() {
         return;
     }
@@ -46,13 +46,12 @@ where
         }
         let rows_per_chunk = height.div_ceil(threads);
         let elems_per_chunk = rows_per_chunk * width;
-        let f_ref = &f;
         std::thread::scope(|s| {
             for (chunk_idx, chunk) in data.chunks_mut(elems_per_chunk).enumerate() {
                 let start_y = chunk_idx * rows_per_chunk;
                 s.spawn(move || {
                     for (dy, row) in chunk.chunks_exact_mut(width).enumerate() {
-                        f_ref(start_y + dy, row);
+                        f(start_y + dy, row);
                     }
                 });
             }
@@ -60,12 +59,18 @@ where
     }
 }
 
-/// Executes `f(row_idx)` for `0..height` in parallel and collects row results in deterministic order.
-pub fn par_map_rows<T, F>(height: usize, f: F) -> Vec<T>
+/// Executes `f(row_idx, row_slice)` across mutable rows of a 2D buffer in parallel.
+#[inline]
+pub fn par_for_each_row_mut<T, F>(data: &mut [T], width: usize, f: F)
 where
     T: Send,
-    F: Fn(usize) -> T + Sync,
+    F: Fn(usize, &mut [T]) + Sync,
 {
+    par_for_each_row_mut_dyn(data, width, &f);
+}
+
+#[inline(never)]
+fn par_map_rows_dyn<T: Send>(height: usize, f: &(dyn Fn(usize) -> T + Sync)) -> Vec<T> {
     #[cfg(target_arch = "wasm32")]
     {
         (0..height).map(f).collect()
@@ -77,7 +82,6 @@ where
             return (0..height).map(f).collect();
         }
         let rows_per_chunk = height.div_ceil(threads);
-        let f_ref = &f;
         let chunks: Vec<Vec<T>> = std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(threads);
             for chunk_idx in 0..threads {
@@ -86,7 +90,7 @@ where
                     break;
                 }
                 let end = (start + rows_per_chunk).min(height);
-                handles.push(s.spawn(move || (start..end).map(f_ref).collect::<Vec<T>>()));
+                handles.push(s.spawn(move || (start..end).map(f).collect::<Vec<T>>()));
             }
             handles
                 .into_iter()
@@ -95,7 +99,7 @@ where
                     h.join().unwrap_or_else(|_| {
                         let start = chunk_idx * rows_per_chunk;
                         let end = (start + rows_per_chunk).min(height);
-                        (start..end).map(f_ref).collect::<Vec<T>>()
+                        (start..end).map(f).collect::<Vec<T>>()
                     })
                 })
                 .collect()
@@ -106,6 +110,16 @@ where
         }
         out
     }
+}
+
+/// Executes `f(row_idx)` for `0..height` in parallel and collects row results in deterministic order.
+#[inline]
+pub fn par_map_rows<T, F>(height: usize, f: F) -> Vec<T>
+where
+    T: Send,
+    F: Fn(usize) -> T + Sync,
+{
+    par_map_rows_dyn(height, &f)
 }
 
 #[cfg(test)]

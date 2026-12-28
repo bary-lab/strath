@@ -933,6 +933,7 @@ impl Default for CoastalErosionConfig {
 ///   `sea_level` and undercuts the cliff toe to steepen the sea-cliff face.
 /// - Gentle embayments (`tan(beta) <= 0.22`): wave swash deposits mobilized sand toward a smooth
 ///   Bruun/Dean concave equilibrium sandy beach and shallow intertidal shoal.
+#[inline(never)]
 pub fn apply_coastal_erosion(hf: &mut HeightField, cfg: CoastalErosionConfig) {
     let w = hf.width;
     let h = hf.height;
@@ -1134,6 +1135,7 @@ impl Default for GlacialCarveConfig {
 /// Carves alpine V-shaped river valleys into classic Yosemite/fjord parabolic U-shaped glacial
 /// troughs along ice-flow trunks originating above `snowline_m`, and deposits lateral/terminal
 /// moraine ridges along the glacial margins & snout while strictly capping vertical incision at `depth_m`.
+#[inline(never)]
 pub fn apply_glacial_carve(hf: &mut HeightField, cfg: GlacialCarveConfig) {
     let w = hf.width;
     let h = hf.height;

@@ -2145,7 +2145,7 @@ fn v3519_65_ops_glacial_carve_and_los_fresnel_cli() {
         .get("dsl_ops")
         .and_then(|v| v.as_array())
         .expect("dsl_ops must be a JSON array");
-    assert_eq!(ops.len(), 65, "strath v3.5.19 must expose exact 65 DSL operators");
+    assert!(ops.len() >= 65, "strath must expose >= 65 DSL operators");
     assert!(ops.iter().any(|o| o.as_str() == Some("glacial_carve")));
 
     // 2. End-to-end CLI `strath los --json` on a flat 10km plain @ 2.4GHz verifying exact F1 = 17.67m
@@ -2246,6 +2246,94 @@ world res=64 size=2560 max_h=1600 sea=0 seed=69
     assert!(!bad.status.success());
     let stderr = String::from_utf8_lossy(&bad.stderr);
     assert!(!stderr.contains("panicked") && stderr.contains("error:"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v3520_66_ops_zaksek_svf_and_pipeline_bench_cli() {
+    let bin = env!("CARGO_BIN_EXE_strath");
+    let dir = std::env::temp_dir().join("strath_integration_v3520_svf_bench");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Verify MCP `strath_list` exposes exact 66 DSL operators including `mask_svf`
+    let mut srv = strath::mcp::McpServer::new();
+    let list_resp = srv
+        .handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"strath_list","arguments":{}}}"#)
+        .unwrap();
+    let outer = parse_json(&list_resp).unwrap();
+    let text = outer
+        .get("result")
+        .and_then(|r| r.get("content"))
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|x| x.get("text"))
+        .and_then(|t| t.as_str())
+        .unwrap();
+    let inner = parse_json(text).unwrap();
+    let ops = inner
+        .get("dsl_ops")
+        .and_then(|v| v.as_array())
+        .expect("dsl_ops must be a JSON array");
+    assert_eq!(ops.len(), 66, "strath v3.5.20 must expose exact 66 DSL operators");
+    assert!(ops.iter().any(|o| o.as_str() == Some("mask_svf")));
+
+    // 2. End-to-end CLI `strath bench <file.strath> --res 64 --cpu --json`
+    let dsl_path = dir.join("svf_world.strath");
+    let dsl = "\
+world res=64 size=1600 max_h=1000 sea=0 seed=70
+| ridged freq=1.5 oct=4 sharp=2.0 amp=800 mode=replace
+| mask_svf azimuths=16 radius=180 out=svf_mask
+| thermal iters=12 talus=32 rock=50
+| hydro fill_lakes=false
+| biome theme=alpine
+";
+    std::fs::write(&dsl_path, dsl).unwrap();
+
+    let bench = Command::new(bin)
+        .args([
+            "bench",
+            dsl_path.to_str().unwrap(),
+            "--res",
+            "64",
+            "--cpu",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        bench.status.success(),
+        "strath bench <file.strath> failed: {}",
+        String::from_utf8_lossy(&bench.stderr)
+    );
+    let bval = parse_json(&String::from_utf8_lossy(&bench.stdout))
+        .expect("strath bench --json must emit valid RFC 8259 JSON");
+    assert!(bval.get("throughput_mpix_s").and_then(|v| v.as_f64()).unwrap_or(0.0) > 0.0);
+    let stages = bval
+        .get("stages")
+        .and_then(|v| v.as_array())
+        .expect("stages array must exist");
+    assert!(stages.iter().any(|s| s.get("stage").and_then(|v| v.as_str()) == Some("mask_svf")));
+
+    // 3. Build & export masks verifying `masks/svf_mask.png`
+    let out_dir = dir.join("out");
+    let build = Command::new(bin)
+        .args([
+            "build",
+            "--dsl",
+            dsl_path.to_str().unwrap(),
+            "--res",
+            "64",
+            "--cpu",
+            "--export-masks",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(build.status.success());
+    assert!(out_dir.join("masks/svf_mask.png").exists());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

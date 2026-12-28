@@ -124,7 +124,7 @@ impl McpServer {
                         "\"dsl_ops\":[\"world\",\"import_dem\",\"import_asc\",\"import_r16\",\"import_png\",\"import_geojson\",\"ridged\",\"swiss\",\"fbm\",\"warp\",\"tectonic\",\"strata\",",
                         "\"volcano\",\"stratovolcano\",\"canyon\",\"canyon_river\",\"glacial_valley\",\"island\",\"highland\",\"karst_dissolve\",\"sand_dunes\",\"loch\",\"normalize\",",
                         "\"flatten_spline\",\"stamp_plateau\",\"grade_pad\",\"carve_corridor\",\"auto_road\",\"overhang_cliff\",\"carve_arch\",\"carve_cave\",",
-                        "\"mask_height\",\"mask_slope\",\"mask_curvature\",\"mask_flow\",\"mask_cavity\",\"mask_insolation\",\"mask_watershed\",\"mask_snow_drift\",\"mask_viewshed\",\"mask_landslide\",\"mask_landform\",\"mask_flood\",\"mask_twi\",\"mask_wind_exposure\",\"mask_tpi\",\"mask_wildfire\",\"mask_soil_erosion\",\"mask_combine\",\"mask_blur\",\"apply_hardness\",",
+                        "\"mask_height\",\"mask_slope\",\"mask_curvature\",\"mask_flow\",\"mask_cavity\",\"mask_insolation\",\"mask_watershed\",\"mask_snow_drift\",\"mask_viewshed\",\"mask_landslide\",\"mask_landform\",\"mask_flood\",\"mask_twi\",\"mask_wind_exposure\",\"mask_tpi\",\"mask_wildfire\",\"mask_soil_erosion\",\"mask_svf\",\"mask_combine\",\"mask_blur\",\"apply_hardness\",",
                         "\"erode_sw\",\"erode_drop\",\"thermal\",\"erode_glacial\",\"glacial_carve\",\"erode_coastal\",\"coastal_erosion\",\"erode_wind\",\"hydro\",\"plunge_pools\",\"river_meander\",\"biome\",\"scatter\",\"scatter_points\"]}}"
                     ),
                     env!("CARGO_PKG_VERSION"),
@@ -291,6 +291,10 @@ impl McpServer {
                 ))
             }
             "strath_export" => {
+                #[inline(never)]
+                fn io_str<T>(r: std::io::Result<T>) -> Result<T, String> {
+                    r.map_err(|e| e.to_string())
+                }
                 let pkg = self
                     .current
                     .as_ref()
@@ -304,41 +308,29 @@ impl McpServer {
                     .and_then(JsonVal::as_f64)
                     .unwrap_or(5.0) as f32;
                 let dir = Path::new(out_dir);
-                std::fs::create_dir_all(dir).map_err(|e| format!("mkdir failed: {e}"))?;
+                io_str(std::fs::create_dir_all(dir))?;
 
-                let p_png = dir.join("height16.png");
-                let p_r16 = dir.join("height16.r16");
-                let p_raw = dir.join("height16_unity.raw");
-                let p_exr = dir.join("height32.exr");
-                let p_tif = dir.join("height32.tif");
-                let p_asc = dir.join("height32.asc");
-                let p_nrm = dir.join("normal.png");
-                let p_alb = dir.join("albedo.png");
-                let p_orm = dir.join("orm.png");
-                let p_msk = dir.join("erosion_masks.png");
-                let p_sp0 = dir.join("splat0.png");
-                let p_sp1 = dir.join("splat1.png");
-                let p_scat = dir.join("scatter.csv");
-                let p_riv = dir.join("rivers.geojson");
-                let p_cnt = dir.join("contours.geojson");
                 let p_obj = dir.join("terrain_lod0.obj");
                 let p_usd = dir.join("terrain_lod0.usda");
 
-                write_heightmap_png(&p_png, &pkg.field).map_err(|e| e.to_string())?;
-                write_r16(&p_r16, &pkg.field).map_err(|e| e.to_string())?;
-                write_unity_raw(&p_raw, &pkg.field).map_err(|e| e.to_string())?;
-                write_exr(&p_exr, &pkg.field).map_err(|e| e.to_string())?;
-                write_geotiff(&p_tif, &pkg.field).map_err(|e| e.to_string())?;
-                write_esri_asc(&p_asc, &pkg.field).map_err(|e| e.to_string())?;
-                write_normal_map_png(&p_nrm, &pkg.field).map_err(|e| e.to_string())?;
-                write_albedo_png(&p_alb, &pkg.field, &pkg.biomes).map_err(|e| e.to_string())?;
-                write_orm_png(&p_orm, &pkg.field, &pkg.biomes).map_err(|e| e.to_string())?;
-                write_erosion_masks_png(&p_msk, &pkg.field, &pkg.biomes)
-                    .map_err(|e| e.to_string())?;
-                write_splatmaps(&p_sp0, &p_sp1, &pkg.biomes).map_err(|e| e.to_string())?;
-                write_scatter_csv(&p_scat, &pkg.scatter).map_err(|e| e.to_string())?;
-                write_rivers_geojson(&p_riv, &pkg.hydrology.rivers, &pkg.field)
-                    .map_err(|e| e.to_string())?;
+                let rasters: [std::io::Result<()>; 13] = [
+                    write_heightmap_png(&dir.join("height16.png"), &pkg.field),
+                    write_r16(&dir.join("height16.r16"), &pkg.field),
+                    write_unity_raw(&dir.join("height16_unity.raw"), &pkg.field),
+                    write_exr(&dir.join("height32.exr"), &pkg.field),
+                    write_geotiff(&dir.join("height32.tif"), &pkg.field),
+                    write_esri_asc(&dir.join("height32.asc"), &pkg.field),
+                    write_normal_map_png(&dir.join("normal.png"), &pkg.field),
+                    write_albedo_png(&dir.join("albedo.png"), &pkg.field, &pkg.biomes),
+                    write_orm_png(&dir.join("orm.png"), &pkg.field, &pkg.biomes),
+                    write_erosion_masks_png(&dir.join("erosion_masks.png"), &pkg.field, &pkg.biomes),
+                    write_splatmaps(&dir.join("splat0.png"), &dir.join("splat1.png"), &pkg.biomes),
+                    write_scatter_csv(&dir.join("scatter.csv"), &pkg.scatter),
+                    write_rivers_geojson(&dir.join("rivers.geojson"), &pkg.hydrology.rivers, &pkg.field),
+                ];
+                for r in rasters {
+                    io_str(r)?;
+                }
                 let (lo_e, hi_e) = pkg.field.elevation_range();
                 let default_ci = if (hi_e - lo_e) > 1600.0 { 100.0 } else { 50.0 };
                 let contour_ci = args
@@ -346,56 +338,47 @@ impl McpServer {
                     .and_then(JsonVal::as_f64)
                     .map(|v| (v as f32).max(1.0))
                     .unwrap_or(default_ci);
-                export_contours_geojson(&p_cnt, &pkg.field, contour_ci)
-                    .map_err(|e| e.to_string())?;
-                std::fs::write(
+                io_str(export_contours_geojson(&dir.join("contours.geojson"), &pkg.field, contour_ci))?;
+                io_str(std::fs::write(
                     dir.join("watersheds.json"),
                     compute_watersheds(&pkg.field, 16).to_json(),
-                )
-                .map_err(|e| e.to_string())?;
+                ))?;
                 if !pkg.roads.is_empty() {
-                    export_roads_geojson(&dir.join("roads.geojson"), &pkg.roads)
-                        .map_err(|e| e.to_string())?;
+                    io_str(export_roads_geojson(&dir.join("roads.geojson"), &pkg.roads))?;
                 }
                 if let Some(ref ffield) = pkg.flood {
-                    export_flood_zones_geojson(
+                    io_str(export_flood_zones_geojson(
                         &dir.join("flood_zones.geojson"),
                         ffield,
                         pkg.field.scale.world_size_m,
-                    )
-                    .map_err(|e| e.to_string())?;
+                    ))?;
                 }
-                export_default_splatmap(&dir.join("splatmap.png"), &pkg.field, &pkg.biomes, 1.0)
-                    .map_err(|e| e.to_string())?;
-                export_scatter_geojson(
+                io_str(export_default_splatmap(&dir.join("splatmap.png"), &pkg.field, &pkg.biomes, 1.0))?;
+                io_str(export_scatter_geojson(
                     &dir.join("scatter.geojson"),
                     &pkg.pcg_points,
                     pkg.field.scale.world_size_m,
-                )
-                .map_err(|e| e.to_string())?;
+                ))?;
 
                 let [mesh0, mesh1, mesh2, mesh3] =
                     build_rtin_lod_pyramid(&pkg.field, lod_err, 513, true);
                 for (lvl, m) in [&mesh0, &mesh1, &mesh2, &mesh3].iter().enumerate() {
-                    write_glb(&dir.join(format!("terrain_lod{lvl}.glb")), m)
-                        .map_err(|e| e.to_string())?;
+                    io_str(write_glb(&dir.join(format!("terrain_lod{lvl}.glb")), m))?;
                 }
-                write_glb_textured(
+                io_str(write_glb_textured(
                     &dir.join("terrain_pbr_lod0.glb"),
                     &mesh0,
                     &pkg.field,
                     &pkg.biomes,
-                )
-                .map_err(|e| e.to_string())?;
-                write_obj(&p_obj, &mesh0).map_err(|e| e.to_string())?;
-                write_usda(&p_usd, &mesh0).map_err(|e| e.to_string())?;
+                ))?;
+                io_str(write_obj(&p_obj, &mesh0))?;
+                io_str(write_usda(&p_usd, &mesh0))?;
 
                 if !pkg.masks.is_empty() {
                     let mdir = dir.join("masks");
-                    std::fs::create_dir_all(&mdir).map_err(|e| e.to_string())?;
+                    io_str(std::fs::create_dir_all(&mdir))?;
                     for (name, mf) in &pkg.masks.masks {
-                        write_mask_png16(&mdir.join(format!("{name}.png")), mf)
-                            .map_err(|e| e.to_string())?;
+                        io_str(write_mask_png16(&mdir.join(format!("{name}.png")), mf))?;
                     }
                 }
                 if args
@@ -404,8 +387,7 @@ impl McpServer {
                     .unwrap_or(false)
                 {
                     let rep = evaluate_terrain(&pkg.field);
-                    write_html_inspector(&dir.join("inspector.html"), pkg, &rep)
-                        .map_err(|e| e.to_string())?;
+                    io_str(write_html_inspector(&dir.join("inspector.html"), pkg, &rep))?;
                 }
 
                 let mut vol_tris = 0usize;
@@ -416,20 +398,18 @@ impl McpServer {
                         .unwrap_or(false)
                 {
                     let vcfg = VolumetricMeshConfig::default();
-                    let vmesh = export_volumetric_glb(
+                    let vmesh = io_str(export_volumetric_glb(
                         &dir.join("terrain_volumetric.glb"),
                         &pkg.field,
                         &pkg.volumetric_features,
                         vcfg,
-                    )
-                    .map_err(|e| e.to_string())?;
-                    export_volumetric_obj(
+                    ))?;
+                    io_str(export_volumetric_obj(
                         &dir.join("terrain_volumetric.obj"),
                         &pkg.field,
                         &pkg.volumetric_features,
                         vcfg,
-                    )
-                    .map_err(|e| e.to_string())?;
+                    ))?;
                     vol_tris = vmesh.triangle_count();
                 }
 

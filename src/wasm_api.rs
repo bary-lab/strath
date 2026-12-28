@@ -4,7 +4,7 @@
 //! Every function operates strictly on `&str` / `&[u8]` -> `Result<String | Vec<u8>, String>`
 //! with zero filesystem calls, zero `unsafe`, and zero panics on malformed user input.
 
-use crate::dsl::{execute_pipeline, inspect_pipeline, parse_dsl, preset_dsl};
+use crate::dsl::{benchmark_pipeline, execute_pipeline, inspect_pipeline, parse_dsl, preset_dsl};
 use crate::eval::{
     LosLinkConfig, analyze_los_link, compute_terrain_diff, evaluate_terrain, extract_profile,
 };
@@ -94,6 +94,13 @@ pub fn generate_and_eval_json(
         ),
         None => "null".to_string(),
     };
+    let svf_json = match &pkg.svf {
+        Some(s) => format!(
+            "{{\"mean_svf\":{:.4},\"min_svf\":{:.4},\"enclosed_pct\":{:.2}}}",
+            s.mean_svf, s.min_svf, s.enclosed_pct
+        ),
+        None => "null".to_string(),
+    };
     let pads_json: Vec<String> = pkg
         .graded_pads
         .iter()
@@ -158,6 +165,7 @@ pub fn generate_and_eval_json(
             "  \"tpi\": {},\n",
             "  \"wildfire\": {},\n",
             "  \"rusle\": {},\n",
+            "  \"svf\": {},\n",
             "  \"eval\": {}\n",
             "}}"
         ),
@@ -183,6 +191,7 @@ pub fn generate_and_eval_json(
         tpi_json,
         wildfire_json,
         rusle_json,
+        svf_json,
         eval.to_json()
     ))
 }
@@ -342,6 +351,16 @@ pub fn analyze_los_link_json(
     let pipe = parse_dsl(&src)?;
     let pkg = execute_pipeline(&pipe, ComputeBackend::Auto, Some(res))?;
     let rep = analyze_los_link(&pkg.field, from_xy, to_xy, cfg)?;
+    Ok(rep.to_json())
+}
+
+/// Executes a terrain DSL pipeline or preset in memory and returns a per-operator timing
+/// benchmark profile (`ms`, `%` share, and `throughput_mpix_s`) as RFC 8259 JSON.
+pub fn bench_dsl_json(dsl_or_preset: &str, resolution: usize) -> Result<String, String> {
+    let res = resolution.clamp(32, 4096);
+    let src = resolve_dsl_source(dsl_or_preset, res, None)?;
+    let pipe = parse_dsl(&src)?;
+    let rep = benchmark_pipeline(&pipe, ComputeBackend::Auto, Some(res))?;
     Ok(rep.to_json())
 }
 
@@ -691,5 +710,30 @@ world res=64 size=10000 max_h=1200 sea=0 seed=69
         );
         assert!(parsed.get("optical_clear").and_then(JsonVal::as_bool).is_some());
         assert!(parsed.get("fresnel_60_clear").and_then(JsonVal::as_bool).is_some());
+    }
+
+    #[test]
+    fn wasm_api_supports_zaksek_svf_and_pipeline_benchmark_json() {
+        let dsl = "\
+world res=64 size=1280 max_h=800 sea=0 seed=70
+| ridged freq=1.4 oct=4 amp=700 mode=replace
+| mask_svf azimuths=8 radius=160 out=svf_mask
+| hydro fill_lakes=false
+| biome theme=alpine
+";
+        let ev = generate_and_eval_json(dsl, 64, None).unwrap();
+        let ev_p = parse_json(&ev).unwrap();
+        let svf = ev_p.get("svf").expect("svf telemetry must exist");
+        let mean_svf = svf.get("mean_svf").and_then(JsonVal::as_f64).unwrap_or(0.0);
+        assert!(mean_svf > 0.3 && mean_svf <= 1.0, "unexpected mean_svf {mean_svf}");
+
+        let bj = bench_dsl_json(dsl, 64).unwrap();
+        let bp = parse_json(&bj).unwrap();
+        assert!(bp.get("throughput_mpix_s").and_then(JsonVal::as_f64).unwrap_or(0.0) > 0.0);
+        let stages = bp
+            .get("stages")
+            .and_then(JsonVal::as_array)
+            .expect("stages array must exist");
+        assert!(stages.len() >= 3);
     }
 }

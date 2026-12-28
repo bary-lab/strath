@@ -36,11 +36,11 @@ use crate::level::{
 use crate::mask::{
     CurvatureMode, FloodConfig, FloodField, FloodMode, GeomorphonConfig, InsolationConfig,
     InsolationField, LandslideConfig, MaskCombineOp, MaskRegister, RusleConfig, RusleField,
-    SnowDriftConfig, SolarSeason, TpiConfig, TpiField, TpiMode, TwiConfig, TwiField,
-    ViewshedConfig, WildfireConfig, WildfireField, WindExposureConfig, WindExposureField,
+    SnowDriftConfig, SolarSeason, SvfConfig, SvfField, TpiConfig, TpiField, TpiMode, TwiConfig,
+    TwiField, ViewshedConfig, WildfireConfig, WildfireField, WindExposureConfig, WindExposureField,
     apply_hardness_mask, mask_blur, mask_cavity, mask_combine, mask_curvature, mask_flood,
     mask_flow, mask_height, mask_insolation_with_config, mask_landform, mask_landslide,
-    mask_slope, mask_snow_drift, mask_soil_erosion, mask_tpi, mask_twi, mask_viewshed,
+    mask_slope, mask_snow_drift, mask_soil_erosion, mask_svf, mask_tpi, mask_twi, mask_viewshed,
     mask_watershed, mask_wildfire, mask_wind_exposure,
 };
 use crate::noise::FractalParams;
@@ -129,6 +129,8 @@ pub struct TerrainPackage {
     pub wildfire: Option<WildfireField>,
     /// Optional USDA/FAO RUSLE soil-loss (`mask_soil_erosion`) physical metrics.
     pub rusle: Option<RusleField>,
+    /// Optional Zakšek (2011) Sky-View Factor (`mask_svf`) physical openness metrics.
+    pub svf: Option<SvfField>,
     pub theme: BiomeTheme,
     pub backend_name: String,
     pub used_gpu: bool,
@@ -407,30 +409,42 @@ fn parse_corridor_points(spec: &str) -> Result<Vec<[f32; 2]>, String> {
     }
 }
 
+#[inline(never)]
+fn arg_out(args: &HashMap<String, String>, default: &str) -> String {
+    args.get("out")
+        .cloned()
+        .unwrap_or_else(|| default.to_string())
+}
+
+#[inline(never)]
 fn get_f32(args: &HashMap<String, String>, key: &str, default: f32) -> f32 {
     args.get(key)
         .and_then(|s| s.trim_end_matches(['m', 'd', 'e', 'g']).parse::<f32>().ok())
         .unwrap_or(default)
 }
 
+#[inline(never)]
 fn get_u32(args: &HashMap<String, String>, key: &str, default: u32) -> u32 {
     args.get(key)
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(default)
 }
 
+#[inline(never)]
 fn get_usize(args: &HashMap<String, String>, key: &str, default: usize) -> usize {
     args.get(key)
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(default)
 }
 
+#[inline(never)]
 fn get_bool(args: &HashMap<String, String>, key: &str, default: bool) -> bool {
     args.get(key)
         .map(|s| matches!(s.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on"))
         .unwrap_or(default)
 }
 
+#[inline(never)]
 fn get_blend(args: &HashMap<String, String>, default: BlendMode) -> BlendMode {
     match args.get("mode").map(|s| s.to_ascii_lowercase()).as_deref() {
         Some("replace") => BlendMode::Replace,
@@ -488,6 +502,7 @@ pub fn execute_pipeline(
     let mut tpi: Option<TpiField> = None;
     let mut wildfire: Option<WildfireField> = None;
     let mut rusle: Option<RusleField> = None;
+    let mut svf: Option<SvfField> = None;
     let mut used_gpu = false;
     let mut stage_timings_ms = Vec::new();
 
@@ -664,22 +679,14 @@ pub fn execute_pipeline(
         match st.op.as_str() {
             "world" => {}
             "mask_height" => {
-                let out_name = st
-                    .args
-                    .get("out")
-                    .cloned()
-                    .unwrap_or_else(|| "height".to_string());
+                let out_name = arg_out(&st.args, "height");
                 let lo = get_f32(&st.args, "min", 0.0);
                 let hi = get_f32(&st.args, "max", hf.scale.max_elevation_m);
                 let falloff = get_f32(&st.args, "falloff", 100.0);
                 masks.insert(out_name, mask_height(&hf, lo, hi, falloff));
             }
             "mask_slope" => {
-                let out_name = st
-                    .args
-                    .get("out")
-                    .cloned()
-                    .unwrap_or_else(|| "slope".to_string());
+                let out_name = arg_out(&st.args, "slope");
                 let lo = get_opt_f32(&st.args, "min_deg")
                     .or_else(|| get_opt_f32(&st.args, "min"))
                     .unwrap_or(20.0);
@@ -690,11 +697,7 @@ pub fn execute_pipeline(
                 masks.insert(out_name, mask_slope(&hf, lo, hi, falloff));
             }
             "mask_curvature" => {
-                let out_name = st
-                    .args
-                    .get("out")
-                    .cloned()
-                    .unwrap_or_else(|| "curvature".to_string());
+                let out_name = arg_out(&st.args, "curvature");
                 let mode = st
                     .args
                     .get("mode")
@@ -704,31 +707,19 @@ pub fn execute_pipeline(
                 masks.insert(out_name, mask_curvature(&hf, mode, strength));
             }
             "mask_flow" => {
-                let out_name = st
-                    .args
-                    .get("out")
-                    .cloned()
-                    .unwrap_or_else(|| "flow".to_string());
+                let out_name = arg_out(&st.args, "flow");
                 let threshold = get_f32(&st.args, "threshold", 80.0);
                 let falloff = get_f32(&st.args, "falloff", threshold * 0.5);
                 masks.insert(out_name, mask_flow(&hf, threshold, falloff));
             }
             "mask_cavity" => {
-                let out_name = st
-                    .args
-                    .get("out")
-                    .cloned()
-                    .unwrap_or_else(|| "cavity".to_string());
+                let out_name = arg_out(&st.args, "cavity");
                 let radius = get_usize(&st.args, "radius", 5);
                 let strength = get_f32(&st.args, "strength", 1.2);
                 masks.insert(out_name, mask_cavity(&hf, radius, strength));
             }
             "mask_insolation" => {
-                let out_name = st
-                    .args
-                    .get("out")
-                    .cloned()
-                    .unwrap_or_else(|| "insolation".to_string());
+                let out_name = arg_out(&st.args, "insolation");
                 let lat = get_opt_f32(&st.args, "lat")
                     .or_else(|| get_opt_f32(&st.args, "latitude"))
                     .unwrap_or(45.0);
@@ -756,20 +747,12 @@ pub fn execute_pipeline(
                 insolation = Some(ifield);
             }
             "mask_watershed" => {
-                let out_name = st
-                    .args
-                    .get("out")
-                    .cloned()
-                    .unwrap_or_else(|| "basins".to_string());
+                let out_name = arg_out(&st.args, "basins");
                 let top_k = get_usize(&st.args, "top", 8).clamp(1, 64);
                 masks.insert(out_name, mask_watershed(&hf, top_k));
             }
             "mask_snow_drift" => {
-                let out_name = st
-                    .args
-                    .get("out")
-                    .cloned()
-                    .unwrap_or_else(|| "snow_depth".to_string());
+                let out_name = arg_out(&st.args, "snow_depth");
                 let d = SnowDriftConfig::default();
                 let cfg = SnowDriftConfig {
                     snowline_m: get_f32(&st.args, "snowline", d.snowline_m),
@@ -781,11 +764,7 @@ pub fn execute_pipeline(
                 masks.insert(out_name, mask_snow_drift(&hf, cfg));
             }
             "mask_viewshed" => {
-                let out_name = st
-                    .args
-                    .get("out")
-                    .cloned()
-                    .unwrap_or_else(|| "viewshed".to_string());
+                let out_name = arg_out(&st.args, "viewshed");
                 let d = ViewshedConfig::default();
                 let cfg = ViewshedConfig {
                     observer_uv: [
@@ -799,11 +778,7 @@ pub fn execute_pipeline(
                 masks.insert(out_name, mask_viewshed(&hf, cfg));
             }
             "mask_landslide" => {
-                let out_name = st
-                    .args
-                    .get("out")
-                    .cloned()
-                    .unwrap_or_else(|| "hazard".to_string());
+                let out_name = arg_out(&st.args, "hazard");
                 let d = LandslideConfig::default();
                 let cfg = LandslideConfig {
                     cohesion_kpa: get_f32(&st.args, "cohesion", d.cohesion_kpa),
@@ -815,11 +790,7 @@ pub fn execute_pipeline(
                 masks.insert(out_name, mask_landslide(&hf, cfg));
             }
             "mask_landform" => {
-                let out_name = st
-                    .args
-                    .get("out")
-                    .cloned()
-                    .unwrap_or_else(|| "landform".to_string());
+                let out_name = arg_out(&st.args, "landform");
                 let class_spec = st
                     .args
                     .get("class")
@@ -833,11 +804,7 @@ pub fn execute_pipeline(
                 masks.insert(out_name, mask_landform(&hf, class_spec, cfg)?);
             }
             "mask_flood" | "flood_sim" => {
-                let out_name = st
-                    .args
-                    .get("out")
-                    .cloned()
-                    .unwrap_or_else(|| "flood_mask".to_string());
+                let out_name = arg_out(&st.args, "flood_mask");
                 let mode_str = st
                     .args
                     .get("mode")
@@ -856,11 +823,7 @@ pub fn execute_pipeline(
                 flood = Some(ffield);
             }
             "mask_twi" => {
-                let out_name = st
-                    .args
-                    .get("out")
-                    .cloned()
-                    .unwrap_or_else(|| "twi_mask".to_string());
+                let out_name = arg_out(&st.args, "twi_mask");
                 let d = TwiConfig::default();
                 let cfg = TwiConfig {
                     min_slope: get_f32(&st.args, "min_slope", d.min_slope),
@@ -873,11 +836,7 @@ pub fn execute_pipeline(
                 twi = Some(tfield);
             }
             "mask_wind_exposure" => {
-                let out_name = st
-                    .args
-                    .get("out")
-                    .cloned()
-                    .unwrap_or_else(|| "wind_mask".to_string());
+                let out_name = arg_out(&st.args, "wind_mask");
                 let d = WindExposureConfig::default();
                 let cfg = WindExposureConfig {
                     azimuth_deg: get_f32(&st.args, "azimuth", d.azimuth_deg),
@@ -889,11 +848,7 @@ pub fn execute_pipeline(
                 wind_exposure = Some(wfield);
             }
             "mask_tpi" => {
-                let out_name = st
-                    .args
-                    .get("out")
-                    .cloned()
-                    .unwrap_or_else(|| "tpi_mask".to_string());
+                let out_name = arg_out(&st.args, "tpi_mask");
                 let d = TpiConfig::default();
                 let mode = match st.args.get("mode") {
                     None => d.mode,
@@ -911,11 +866,7 @@ pub fn execute_pipeline(
                 tpi = Some(tfield);
             }
             "mask_wildfire" => {
-                let out_name = st
-                    .args
-                    .get("out")
-                    .cloned()
-                    .unwrap_or_else(|| "fire_mask".to_string());
+                let out_name = arg_out(&st.args, "fire_mask");
                 let d = WildfireConfig::default();
                 let cfg = WildfireConfig {
                     azimuth_deg: get_f32(&st.args, "azimuth", d.azimuth_deg),
@@ -927,11 +878,7 @@ pub fn execute_pipeline(
                 wildfire = Some(wfield);
             }
             "mask_soil_erosion" => {
-                let out_name = st
-                    .args
-                    .get("out")
-                    .cloned()
-                    .unwrap_or_else(|| "rusle_mask".to_string());
+                let out_name = arg_out(&st.args, "rusle_mask");
                 let d = RusleConfig::default();
                 let cfg = RusleConfig {
                     r_factor: get_f32(&st.args, "r", d.r_factor),
@@ -943,6 +890,18 @@ pub fn execute_pipeline(
                 let (m, rfield) = mask_soil_erosion(&hf, cfg);
                 masks.insert(out_name, m);
                 rusle = Some(rfield);
+            }
+            "mask_svf" => {
+                let out_name = arg_out(&st.args, "svf_mask");
+                let d = SvfConfig::default();
+                let cfg = SvfConfig {
+                    azimuths: get_usize(&st.args, "azimuths", d.azimuths),
+                    radius_m: get_f32(&st.args, "radius", d.radius_m),
+                    enclosed_threshold: get_f32(&st.args, "enclosed", d.enclosed_threshold),
+                };
+                let (m, sfield) = mask_svf(&hf, cfg);
+                masks.insert(out_name, m);
+                svf = Some(sfield);
             }
             "mask_combine" => {
                 let a_name = st
@@ -1784,6 +1743,7 @@ pub fn execute_pipeline(
         tpi,
         wildfire,
         rusle,
+        svf,
         theme,
         backend_name: format!("{} ({})", dev.name, dev.backend),
         used_gpu,
@@ -1944,109 +1904,40 @@ pub fn inspect_pipeline(pipeline: &Pipeline, res_override: Option<usize>) -> Pip
             in_gpu_batch = false;
         }
 
+        let default_mask_out = match st.op.as_str() {
+            "mask_height" => Some("height"),
+            "mask_slope" => Some("slope"),
+            "mask_curvature" => Some("curvature"),
+            "mask_flow" => Some("flow"),
+            "mask_cavity" => Some("cavity"),
+            "mask_insolation" => Some("insolation"),
+            "mask_watershed" => Some("basins"),
+            "mask_snow_drift" => Some("snow_depth"),
+            "mask_viewshed" => Some("viewshed"),
+            "mask_landslide" => Some("hazard"),
+            "mask_landform" => Some("landform"),
+            "mask_flood" | "flood_sim" => Some("flood_mask"),
+            "mask_twi" => Some("twi_mask"),
+            "mask_wind_exposure" => Some("wind_mask"),
+            "mask_tpi" => Some("tpi_mask"),
+            "mask_wildfire" => Some("fire_mask"),
+            "mask_soil_erosion" => Some("rusle_mask"),
+            "mask_svf" => Some("svf_mask"),
+            _ => None,
+        };
+        if let Some(def_out) = default_mask_out {
+            let n = st
+                .args
+                .get("out")
+                .cloned()
+                .unwrap_or_else(|| def_out.to_string());
+            if !masks_created.contains(&n) {
+                masks_created.push(n);
+            }
+            continue;
+        }
+
         match st.op.as_str() {
-            "mask_height" => {
-                let n = st.args.get("out").cloned().unwrap_or_else(|| "height".into());
-                if !masks_created.contains(&n) {
-                    masks_created.push(n);
-                }
-            }
-            "mask_slope" => {
-                let n = st.args.get("out").cloned().unwrap_or_else(|| "slope".into());
-                if !masks_created.contains(&n) {
-                    masks_created.push(n);
-                }
-            }
-            "mask_curvature" => {
-                let n = st.args.get("out").cloned().unwrap_or_else(|| "curvature".into());
-                if !masks_created.contains(&n) {
-                    masks_created.push(n);
-                }
-            }
-            "mask_flow" => {
-                let n = st.args.get("out").cloned().unwrap_or_else(|| "flow".into());
-                if !masks_created.contains(&n) {
-                    masks_created.push(n);
-                }
-            }
-            "mask_cavity" => {
-                let n = st.args.get("out").cloned().unwrap_or_else(|| "cavity".into());
-                if !masks_created.contains(&n) {
-                    masks_created.push(n);
-                }
-            }
-            "mask_insolation" => {
-                let n = st.args.get("out").cloned().unwrap_or_else(|| "insolation".into());
-                if !masks_created.contains(&n) {
-                    masks_created.push(n);
-                }
-            }
-            "mask_watershed" => {
-                let n = st.args.get("out").cloned().unwrap_or_else(|| "basins".into());
-                if !masks_created.contains(&n) {
-                    masks_created.push(n);
-                }
-            }
-            "mask_snow_drift" => {
-                let n = st.args.get("out").cloned().unwrap_or_else(|| "snow_depth".into());
-                if !masks_created.contains(&n) {
-                    masks_created.push(n);
-                }
-            }
-            "mask_viewshed" => {
-                let n = st.args.get("out").cloned().unwrap_or_else(|| "viewshed".into());
-                if !masks_created.contains(&n) {
-                    masks_created.push(n);
-                }
-            }
-            "mask_landslide" => {
-                let n = st.args.get("out").cloned().unwrap_or_else(|| "hazard".into());
-                if !masks_created.contains(&n) {
-                    masks_created.push(n);
-                }
-            }
-            "mask_landform" => {
-                let n = st.args.get("out").cloned().unwrap_or_else(|| "landform".into());
-                if !masks_created.contains(&n) {
-                    masks_created.push(n);
-                }
-            }
-            "mask_flood" | "flood_sim" => {
-                let n = st.args.get("out").cloned().unwrap_or_else(|| "flood_mask".into());
-                if !masks_created.contains(&n) {
-                    masks_created.push(n);
-                }
-            }
-            "mask_twi" => {
-                let n = st.args.get("out").cloned().unwrap_or_else(|| "twi_mask".into());
-                if !masks_created.contains(&n) {
-                    masks_created.push(n);
-                }
-            }
-            "mask_wind_exposure" => {
-                let n = st.args.get("out").cloned().unwrap_or_else(|| "wind_mask".into());
-                if !masks_created.contains(&n) {
-                    masks_created.push(n);
-                }
-            }
-            "mask_tpi" => {
-                let n = st.args.get("out").cloned().unwrap_or_else(|| "tpi_mask".into());
-                if !masks_created.contains(&n) {
-                    masks_created.push(n);
-                }
-            }
-            "mask_wildfire" => {
-                let n = st.args.get("out").cloned().unwrap_or_else(|| "fire_mask".into());
-                if !masks_created.contains(&n) {
-                    masks_created.push(n);
-                }
-            }
-            "mask_soil_erosion" => {
-                let n = st.args.get("out").cloned().unwrap_or_else(|| "rusle_mask".into());
-                if !masks_created.contains(&n) {
-                    masks_created.push(n);
-                }
-            }
             "mask_combine" => {
                 if let Some(a) = st.args.get("a") {
                     record_consume(a, &masks_created, &mut masks_consumed, &mut unresolved_masks);
@@ -2106,6 +1997,83 @@ pub fn inspect_pipeline(pipeline: &Pipeline, res_override: Option<usize>) -> Pip
         est_host_ram_mb,
         est_gpu_vram_mb,
     }
+}
+
+/// Per-operator execution timing profile produced by [`benchmark_pipeline`] (`strath bench <file.strath>`).
+#[derive(Debug, Clone)]
+pub struct PipelineBenchReport {
+    pub resolution: usize,
+    pub backend: String,
+    pub used_gpu: bool,
+    pub total_ms: f64,
+    pub throughput_mpix_s: f64,
+    /// `(stage_name, elapsed_ms, share_pct)` for every executed stage.
+    pub stages: Vec<(String, f64, f64)>,
+}
+
+impl PipelineBenchReport {
+    pub fn to_json(&self) -> String {
+        use std::fmt::Write as _;
+        let mut s = String::with_capacity(256 + self.stages.len() * 64);
+        let _ = write!(
+            s,
+            concat!(
+                "{{\n",
+                "  \"resolution\": [{}, {}],\n",
+                "  \"backend\": \"{}\",\n",
+                "  \"used_gpu\": {},\n",
+                "  \"total_ms\": {:.3},\n",
+                "  \"throughput_mpix_s\": {:.3},\n",
+                "  \"stages\": [\n"
+            ),
+            self.resolution,
+            self.resolution,
+            crate::json::escape_json_str(&self.backend),
+            self.used_gpu,
+            self.total_ms,
+            self.throughput_mpix_s
+        );
+        for (idx, (name, ms, pct)) in self.stages.iter().enumerate() {
+            let comma = if idx + 1 < self.stages.len() { "," } else { "" };
+            let _ = writeln!(
+                s,
+                "    {{\"stage\":\"{}\",\"ms\":{:.3},\"pct\":{:.2}}}{}",
+                crate::json::escape_json_str(name),
+                ms,
+                pct,
+                comma
+            );
+        }
+        s.push_str("  ]\n}");
+        s
+    }
+}
+
+/// Executes `pipeline` and returns a per-stage timing breakdown (`ms`, `%`) and overall throughput (`MPix/s`).
+pub fn benchmark_pipeline(
+    pipeline: &Pipeline,
+    backend_pref: ComputeBackend,
+    res_override: Option<usize>,
+) -> Result<PipelineBenchReport, String> {
+    let pkg = execute_pipeline(pipeline, backend_pref, res_override)?;
+    let sum_ms: f64 = pkg.stage_timings_ms.iter().map(|(_, t)| *t).sum();
+    let total_ms = pkg.total_ms.max(sum_ms).max(1e-6);
+    let denom = sum_ms.max(1e-6);
+    let stages = pkg
+        .stage_timings_ms
+        .into_iter()
+        .map(|(name, ms)| (name, ms, (ms / denom) * 100.0))
+        .collect();
+    let mpix = ((pkg.field.width as f64) * (pkg.field.height as f64)) / 1_000_000.0;
+    let throughput_mpix_s = mpix / (total_ms / 1000.0);
+    Ok(PipelineBenchReport {
+        resolution: pkg.field.width,
+        backend: pkg.backend_name,
+        used_gpu: pkg.used_gpu,
+        total_ms,
+        throughput_mpix_s,
+        stages,
+    })
 }
 
 #[cfg(test)]
@@ -2309,5 +2277,45 @@ world res=1024 size=8192 max_h=2400 sea=0 seed=99
         assert!(rep.est_host_ram_mb > 100.0 && rep.est_gpu_vram_mb > 60.0);
         let j = rep.to_json();
         assert!(j.contains("\"fused_gpu_batches\": 1"));
+    }
+
+    #[test]
+    fn inspect_pipeline_tracks_all_mask_ops_including_rusle_and_svf() {
+        let dsl = "\
+world res=64 size=1280 max_h=800 sea=0 seed=70
+| ridged freq=1.4 oct=4 amp=600 mode=replace
+| mask_soil_erosion r=250 k=0.28 c=0.15 out=rusle_m
+| mask_svf azimuths=8 radius=160 out=svf_m
+| mask_combine a=rusle_m b=svf_m op=mul out=combined_m
+| hydro fill_lakes=false
+| biome theme=alpine
+";
+        let pipe = parse_dsl(dsl).unwrap();
+        let rep = inspect_pipeline(&pipe, None);
+        assert!(rep.masks_created.iter().any(|s| s == "rusle_m"));
+        assert!(rep.masks_created.iter().any(|s| s == "svf_m"));
+        assert!(rep.masks_created.iter().any(|s| s == "combined_m"));
+        assert!(rep.unresolved_masks.is_empty());
+    }
+
+    #[test]
+    fn benchmark_pipeline_profiles_stage_timings_percentages_and_throughput() {
+        let dsl = "\
+world res=64 size=1280 max_h=800 sea=0 seed=70
+| ridged freq=1.4 oct=4 amp=600 mode=replace
+| mask_svf azimuths=8 radius=140 out=svf_mask
+| thermal iters=12 talus=32 rock=50
+| hydro fill_lakes=false
+| biome theme=alpine
+";
+        let pipe = parse_dsl(dsl).unwrap();
+        let rep = benchmark_pipeline(&pipe, ComputeBackend::Cpu, Some(64)).unwrap();
+        assert_eq!(rep.resolution, 64);
+        assert!(rep.stages.len() >= 4);
+        let pct_sum: f64 = rep.stages.iter().map(|(_, _, p)| *p).sum();
+        assert!((pct_sum - 100.0).abs() < 0.5, "stage pct sum must be ~100%, got {pct_sum}");
+        assert!(rep.throughput_mpix_s > 0.0 && rep.total_ms > 0.0);
+        let j = rep.to_json();
+        assert!(j.contains("\"throughput_mpix_s\":") && j.contains("\"mask_svf\""));
     }
 }

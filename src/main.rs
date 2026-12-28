@@ -2,7 +2,9 @@
 
 use std::path::Path;
 use std::time::Instant;
-use strath::dsl::{execute_pipeline, inspect_pipeline, parse_dsl, preset_dsl, preset_names};
+use strath::dsl::{
+    benchmark_pipeline, execute_pipeline, inspect_pipeline, parse_dsl, preset_dsl, preset_names,
+};
 use strath::erosion::{DropletConfig, ShallowWaterConfig, ThermalConfig};
 use strath::eval::{
     LosLinkConfig, analyze_los_link, compute_terrain_diff, evaluate_and_autofix, evaluate_terrain,
@@ -66,7 +68,8 @@ fn print_usage() {
             "                 [--res <N>] [--seed <S>] [--cpu] [--tx-height 30] [--rx-height 20]\n",
             "                 [--freq-ghz 2.4] [--samples 257] [--earth-curvature] [--json]\n",
             "  strath inspect [<file.strath> | --dsl <file> | --preset <name>] [--res <N>] [--json]\n",
-            "  strath bench   [--sizes 1024,2048,4096] [--iters 200] [--droplets 250000] [--cpu-compare]\n",
+            "  strath bench   [<file.strath> | --dsl <file> | --preset <name>] [--res 256] [--cpu] [--json]\n",
+            "                 [--sizes 1024,2048,4096] [--iters 200] [--droplets 250000] [--cpu-compare]\n",
             "  strath mcp\n"
         ),
         env!("CARGO_PKG_VERSION")
@@ -127,6 +130,7 @@ impl<'a> ParsedArgs<'a> {
             .map(|(_, v)| *v)
     }
 
+    #[inline(never)]
     fn parse_usize(&self, flag: &str, default: usize, min: usize, max: usize) -> Result<usize, String> {
         match self.str_opt(flag) {
             None => Ok(default),
@@ -144,6 +148,7 @@ impl<'a> ParsedArgs<'a> {
         }
     }
 
+    #[inline(never)]
     fn parse_u32_opt(&self, flag: &str) -> Result<Option<u32>, String> {
         match self.str_opt(flag) {
             None => Ok(None),
@@ -154,6 +159,7 @@ impl<'a> ParsedArgs<'a> {
         }
     }
 
+    #[inline(never)]
     fn parse_u32(&self, flag: &str, default: u32) -> Result<u32, String> {
         match self.str_opt(flag) {
             None => Ok(default),
@@ -163,6 +169,7 @@ impl<'a> ParsedArgs<'a> {
         }
     }
 
+    #[inline(never)]
     fn parse_f32(&self, flag: &str, default: f32) -> Result<f32, String> {
         match self.str_opt(flag) {
             None => Ok(default),
@@ -178,6 +185,7 @@ impl<'a> ParsedArgs<'a> {
         }
     }
 
+    #[inline(never)]
     fn parse_f32_opt(&self, flag: &str) -> Result<Option<f32>, String> {
         match self.str_opt(flag) {
             None => Ok(None),
@@ -255,6 +263,7 @@ fn load_dsl(parsed: &ParsedArgs<'_>, res: usize) -> Result<String, String> {
     }
 }
 
+#[inline(never)]
 fn cmd_info(args: &[String]) -> Result<(), String> {
     let _ = ParsedArgs::parse("info", args, &[], &[])?;
     let dev = active_device_info(ComputeBackend::Auto);
@@ -275,6 +284,7 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[inline(never)]
 fn cmd_presets(args: &[String]) -> Result<(), String> {
     let parsed = ParsedArgs::parse("presets", args, &["--show"], &[])?;
     if let Some(name) = parsed.str_opt("--show") {
@@ -292,10 +302,12 @@ fn cmd_presets(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[inline(never)]
 fn io_err(action: &str, path: &Path, err: std::io::Error) -> String {
     format!("failed to {action} `{}`: {err}", path.display())
 }
 
+#[inline(never)]
 fn cmd_build(args: &[String]) -> Result<(), String> {
     let parsed = ParsedArgs::parse(
         "build",
@@ -828,6 +840,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[inline(never)]
 fn cmd_tile(args: &[String]) -> Result<(), String> {
     let parsed = ParsedArgs::parse(
         "tile",
@@ -902,6 +915,7 @@ fn cmd_tile(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[inline(never)]
 fn cmd_eval(args: &[String]) -> Result<(), String> {
     let parsed = ParsedArgs::parse(
         "eval",
@@ -930,6 +944,7 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[inline(never)]
 fn cmd_diff(args: &[String]) -> Result<(), String> {
     let mut positional: Vec<&str> = Vec::new();
     let mut flag_args: Vec<String> = Vec::new();
@@ -1071,6 +1086,23 @@ fn split_positional_and_flags<'a>(
     Ok((positional, flag_args))
 }
 
+#[inline(never)]
+fn load_positional_or_flag_dsl(
+    positional: Option<&str>,
+    parsed: &ParsedArgs<'_>,
+    res: usize,
+    usage: &str,
+) -> Result<String, String> {
+    if let Some(pos) = positional {
+        std::fs::read_to_string(pos).map_err(|e| format!("failed to read `{pos}`: {e}"))
+    } else if parsed.str_opt("--dsl").is_some() || parsed.str_opt("--preset").is_some() {
+        load_dsl(parsed, res)
+    } else {
+        Err(format!("usage: `{usage}`"))
+    }
+}
+
+#[inline(never)]
 fn cmd_profile(args: &[String]) -> Result<(), String> {
     const VFLAGS: &[&str] = &[
         "--preset", "--dsl", "--res", "--seed", "--from", "--to", "--samples", "--format", "--out",
@@ -1098,16 +1130,12 @@ fn cmd_profile(args: &[String]) -> Result<(), String> {
     }
 
     let res = parsed.parse_usize("--res", 256, 32, 4096)?;
-    let dsl_src = if let Some(pos) = positional {
-        std::fs::read_to_string(pos).map_err(|e| format!("failed to read `{pos}`: {e}"))?
-    } else if parsed.str_opt("--dsl").is_some() || parsed.str_opt("--preset").is_some() {
-        load_dsl(&parsed, res)?
-    } else {
-        return Err(
-            "usage: `strath profile [<file.strath> | --dsl <file> | --preset <name>] --from x0,y0 --to x1,y1 [--samples 128] [--format json|csv|svg] [--out <file>]`"
-                .into(),
-        );
-    };
+    let dsl_src = load_positional_or_flag_dsl(
+        positional,
+        &parsed,
+        res,
+        "strath profile [<file.strath> | --dsl <file> | --preset <name>] --from x0,y0 --to x1,y1 [--samples 128] [--format json|csv|svg] [--out <file>]",
+    )?;
 
     let pipe = parse_dsl(&dsl_src).map_err(|e| format!("DSL parse error: {e}"))?;
     let pref = if parsed.has("--cpu") {
@@ -1152,6 +1180,7 @@ fn cmd_profile(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[inline(never)]
 fn cmd_los(args: &[String]) -> Result<(), String> {
     const VFLAGS: &[&str] = &[
         "--preset",
@@ -1185,16 +1214,12 @@ fn cmd_los(args: &[String]) -> Result<(), String> {
     };
 
     let res = parsed.parse_usize("--res", 256, 32, 4096)?;
-    let dsl_src = if let Some(pos) = positional {
-        std::fs::read_to_string(pos).map_err(|e| format!("failed to read `{pos}`: {e}"))?
-    } else if parsed.str_opt("--dsl").is_some() || parsed.str_opt("--preset").is_some() {
-        load_dsl(&parsed, res)?
-    } else {
-        return Err(
-            "usage: `strath los [<file.strath> | --dsl <file> | --preset <name>] --from x0,y0 --to x1,y1 [--tx-height 30] [--rx-height 20] [--freq-ghz 2.4] [--earth-curvature] [--json]`"
-                .into(),
-        );
-    };
+    let dsl_src = load_positional_or_flag_dsl(
+        positional,
+        &parsed,
+        res,
+        "strath los [<file.strath> | --dsl <file> | --preset <name>] --from x0,y0 --to x1,y1 [--tx-height 30] [--rx-height 20] [--freq-ghz 2.4] [--earth-curvature] [--json]",
+    )?;
 
     let pipe = parse_dsl(&dsl_src).map_err(|e| format!("DSL parse error: {e}"))?;
     let pref = if parsed.has("--cpu") {
@@ -1227,6 +1252,7 @@ fn cmd_los(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[inline(never)]
 fn cmd_inspect(args: &[String]) -> Result<(), String> {
     const VFLAGS: &[&str] = &["--preset", "--dsl", "--res", "--seed"];
     let (positional, flag_args) = split_positional_and_flags("inspect", args, VFLAGS)?;
@@ -1235,16 +1261,12 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
         Some(_) => Some(parsed.parse_usize("--res", 512, 32, 4096)?),
         None => None,
     };
-    let dsl_src = if let Some(pos) = positional {
-        std::fs::read_to_string(pos).map_err(|e| format!("failed to read `{pos}`: {e}"))?
-    } else if parsed.str_opt("--dsl").is_some() || parsed.str_opt("--preset").is_some() {
-        load_dsl(&parsed, res_override.unwrap_or(512))?
-    } else {
-        return Err(
-            "usage: `strath inspect [<file.strath> | --dsl <file> | --preset <name>] [--res <N>] [--json]`"
-                .into(),
-        );
-    };
+    let dsl_src = load_positional_or_flag_dsl(
+        positional,
+        &parsed,
+        res_override.unwrap_or(512),
+        "strath inspect [<file.strath> | --dsl <file> | --preset <name>] [--res <N>] [--json]",
+    )?;
     let pipe = parse_dsl(&dsl_src).map_err(|e| format!("DSL parse error: {e}"))?;
     let info = inspect_pipeline(&pipe, res_override);
 
@@ -1277,13 +1299,49 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[inline(never)]
 fn cmd_bench(args: &[String]) -> Result<(), String> {
+    const VFLAGS: &[&str] = &[
+        "--sizes", "--iters", "--droplets", "--preset", "--dsl", "--res", "--seed",
+    ];
+    let (positional, flag_args) = split_positional_and_flags("bench", args, VFLAGS)?;
     let parsed = ParsedArgs::parse(
         "bench",
-        args,
-        &["--sizes", "--iters", "--droplets"],
-        &["--cpu-compare"],
+        &flag_args,
+        VFLAGS,
+        &["--cpu-compare", "--cpu", "--json"],
     )?;
+
+    // Pipeline per-operator profiling mode: `strath bench <file.strath> [--res 256] [--json]`
+    if positional.is_some() || parsed.str_opt("--dsl").is_some() || parsed.str_opt("--preset").is_some() {
+        let res = parsed.parse_usize("--res", 256, 32, 4096)?;
+        let dsl_src = load_positional_or_flag_dsl(
+            positional,
+            &parsed,
+            res,
+            "strath bench [<file.strath> | --dsl <file> | --preset <name>] [--res 256] [--cpu] [--json]",
+        )?;
+        let pipe = parse_dsl(&dsl_src).map_err(|e| format!("DSL parse error: {e}"))?;
+        let pref = if parsed.has("--cpu") {
+            ComputeBackend::Cpu
+        } else {
+            ComputeBackend::Auto
+        };
+        let rep = benchmark_pipeline(&pipe, pref, Some(res))?;
+        if parsed.has("--json") {
+            println!("{}", rep.to_json());
+        } else {
+            println!(
+                "Pipeline Profile ({}x{}, {}, gpu={}): total={:.2}ms ({:.3} MPix/s)",
+                rep.resolution, rep.resolution, rep.backend, rep.used_gpu, rep.total_ms, rep.throughput_mpix_s
+            );
+            for (stage, ms, pct) in &rep.stages {
+                println!("  {stage:<22} {ms:8.2} ms ({pct:5.1}%)");
+            }
+        }
+        return Ok(());
+    }
+
     let sizes_str = parsed.str_opt("--sizes").unwrap_or("1024,2048,4096");
     let sw_iters = parsed.parse_u32("--iters", 200)?;
     let droplets = parsed.parse_u32("--droplets", 500_000)?;

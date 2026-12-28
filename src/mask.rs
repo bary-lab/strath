@@ -1066,6 +1066,7 @@ pub struct ViewshedField {
 
 /// Computes exact 3D terrain viewshed / line-of-sight visibility from an observer located at
 /// `cfg.observer_uv` elevated by `cfg.observer_height_m` meters above local ground.
+#[inline(never)]
 pub fn compute_viewshed(hf: &HeightField, cfg: ViewshedConfig) -> ViewshedField {
     let w = hf.width;
     let h = hf.height;
@@ -1236,6 +1237,7 @@ pub struct LandslideField {
 
 /// Computes Infinite-Slope geotechnical Factor of Safety and landslide hazard:
 /// `FoS = c / (gamma_s * z * sin(theta) * cos(theta)) + (tan(phi) / tan(theta)) * (1 - m * gamma_w / gamma_s)`.
+#[inline(never)]
 pub fn compute_landslide_risk(hf: &HeightField, cfg: LandslideConfig) -> LandslideField {
     let w = hf.width;
     let h = hf.height;
@@ -1460,6 +1462,7 @@ impl GeomorphonField {
 
 /// Classifies every terrain cell into one of the 10 canonical Jasiewicz & Stepinski (2013)
 /// Geomorphon landform classes via 8-compass zenith/nadir ternary line-of-sight patterns.
+#[inline(never)]
 pub fn classify_geomorphons(hf: &HeightField, cfg: GeomorphonConfig) -> GeomorphonField {
     let w = hf.width;
     let h = hf.height;
@@ -1694,6 +1697,7 @@ fn f32_to_ordered_u32(v: f32) -> u32 {
 /// Executes physically grounded flood inundation (`Surge` boundary-connected levee-respecting
 /// flooding or `Lake` Barnes Priority-Flood $O(N \log N)$ depression filling) and computes exact
 /// water depth, flooded area, and 2D trapezoidal storage volume ($\text{m}^3$).
+#[inline(never)]
 pub fn simulate_flood(hf: &HeightField, cfg: FloodConfig) -> FloodField {
     let w = hf.width;
     let h = hf.height;
@@ -1938,6 +1942,7 @@ pub struct TwiField {
 /// Computes Beven & Kirkby (1979) Topographic Wetness Index:
 /// `TWI = ln(a / max(tan(beta), min_slope))` using Priority-Flood hydrological conditioning
 /// and Freeman/Quinn Multiple Flow Direction (MFD) specific upslope catchment area `a`.
+#[inline(never)]
 pub fn compute_twi(hf: &HeightField, cfg: TwiConfig) -> TwiField {
     let w = hf.width;
     let h = hf.height;
@@ -2165,6 +2170,7 @@ pub struct WindExposureField {
 /// Computes Winstral (2002) upwind terrain exposure index $Sx$:
 /// `Sx = max atan2(h_upwind - h0, d)` averaged over an upwind sector `cfg.sector_deg` centered at
 /// meteorological wind-from azimuth `cfg.azimuth_deg` up to `cfg.max_dist_m`.
+#[inline(never)]
 pub fn compute_wind_exposure(hf: &HeightField, cfg: WindExposureConfig) -> WindExposureField {
     let w = hf.width;
     let h = hf.height;
@@ -2399,6 +2405,7 @@ pub struct TpiField {
 
 /// Computes $O(N)$ multiscale Weiss (2001) Topographic Position Index via an `f64` 2D Summed-Area
 /// Table (integral image) alongside exact Riley (1999) 8-neighbor Terrain Ruggedness Index (TRI).
+#[inline(never)]
 pub fn compute_tpi(hf: &HeightField, cfg: TpiConfig) -> TpiField {
     let w = hf.width;
     let h = hf.height;
@@ -2623,6 +2630,7 @@ pub struct WildfireField {
 /// Computes Rothermel (1972) physical slope-wind coupled wildfire spread hazard combining
 /// the slope preheating term ($\phi_s \propto \tan^2\beta$), upslope wind-alignment coupling
 /// ($\phi_w \propto U^{1.5}\max(0, \cos\Delta\theta)$), and local fuel dryness/exposure.
+#[inline(never)]
 pub fn compute_wildfire_risk(hf: &HeightField, cfg: WildfireConfig) -> WildfireField {
     let w = hf.width;
     let h = hf.height;
@@ -2798,6 +2806,7 @@ pub struct RusleField {
 
 /// Computes the 2D USDA/FAO Revised Universal Soil Loss Equation (RUSLE) using Priority-Flood
 /// conditioned Freeman/Quinn MFD specific upslope catchment area $a$ and Moore & Burch (1986) $LS$.
+#[inline(never)]
 pub fn compute_rusle(hf: &HeightField, cfg: RusleConfig) -> RusleField {
     let w = hf.width;
     let h = hf.height;
@@ -2896,6 +2905,173 @@ pub fn mask_soil_erosion(hf: &HeightField, cfg: RusleConfig) -> (MaskField, Rusl
         width: field.width,
         height: field.height,
         values,
+    };
+    (mask, field)
+}
+
+/// Configuration for Zakšek et al. (2011) Horizon Sky-View Factor (`mask_svf`).
+///
+/// Computes diffuse sky openness $\text{SVF} = 1 - \frac{1}{N}\sum_{i=1}^{N}\sin(\max(0, \gamma_i))$
+/// across `azimuths` compass directions up to `radius_m` (zero directional hillshade bias).
+#[derive(Debug, Clone, Copy)]
+pub struct SvfConfig {
+    /// Number of compass horizon search directions (`4..=32`, typically `8` or `16`, default `16`).
+    pub azimuths: usize,
+    /// Maximum horizon search radius in meters (default `200.0`).
+    pub radius_m: f32,
+    /// SVF threshold below which cells are classified as enclosed canyons/pits (default `0.75`).
+    pub enclosed_threshold: f32,
+}
+
+impl Default for SvfConfig {
+    fn default() -> Self {
+        Self {
+            azimuths: 16,
+            radius_m: 200.0,
+            enclosed_threshold: 0.75,
+        }
+    }
+}
+
+/// Physical Zakšek et al. (2011) Sky-View Factor field & summary metrics.
+#[derive(Debug, Clone)]
+pub struct SvfField {
+    pub width: usize,
+    pub height: usize,
+    /// Diffuse sky-view factor in `[0.0, 1.0]` per cell (`1.0` = open flat/peak, `0.0` = deep pit).
+    pub svf: Vec<f32>,
+    /// Spatial mean SVF across all cells.
+    pub mean_svf: f32,
+    /// Minimum SVF observed across the terrain.
+    pub min_svf: f32,
+    /// Percentage of cells with `svf < cfg.enclosed_threshold`.
+    pub enclosed_pct: f32,
+}
+
+/// Computes Zakšek et al. (2011) exact horizon Sky-View Factor:
+/// `SVF = 1 - (1/N) * sum_{i=1..N} sin(max(0, gamma_i))` using exact `sin(atan(s)) = s / sqrt(1 + s^2)`.
+#[inline(never)]
+pub fn compute_svf(hf: &HeightField, cfg: SvfConfig) -> SvfField {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    if w < 2 || h < 2 {
+        return SvfField {
+            width: w,
+            height: h,
+            svf: vec![1.0; n],
+            mean_svf: 1.0,
+            min_svf: 1.0,
+            enclosed_pct: 0.0,
+        };
+    }
+
+    let n_az = cfg.azimuths.clamp(4, 32);
+    let cell_m = hf.cell_size_m().max(0.25);
+    let radius_m = cfg.radius_m.clamp(cell_m, hf.scale.world_size_m.max(cell_m));
+    let max_cells = (radius_m / cell_m).max(1.0);
+    let enclosed_thr = cfg.enclosed_threshold.clamp(0.05, 0.99);
+
+    let dirs: Vec<[f32; 2]> = (0..n_az)
+        .map(|k| {
+            let ang = (k as f32 / n_az as f32) * std::f32::consts::TAU;
+            [ang.cos(), ang.sin()]
+        })
+        .collect();
+
+    // Near-dense, far-progressive radial step schedule
+    let mut steps: Vec<f32> = Vec::with_capacity(28);
+    let mut s = 1.0f32;
+    while s <= max_cells {
+        steps.push(s);
+        s += (s * 0.28).max(1.0);
+    }
+    if steps.last().copied().unwrap_or(0.0) < max_cells {
+        steps.push(max_cells);
+    }
+
+    let raw_h = hf.combined_heights();
+    let heights: Vec<f32> = raw_h
+        .iter()
+        .map(|&z| if z.is_finite() { z } else { 0.0 })
+        .collect();
+
+    let mut svf = vec![1.0f32; n];
+    let inv_az = 1.0 / n_az as f32;
+    let max_xf = (w - 1) as f32;
+    let max_yf = (h - 1) as f32;
+    let dirs_ref = &dirs;
+    let steps_ref = &steps;
+
+    par_for_each_row_mut(&mut svf, w, |y, row| {
+        for (x, dst) in row.iter_mut().enumerate() {
+            let h0 = heights[y * w + x];
+            let mut sin_sum = 0.0f32;
+            for &[dx, dy] in dirs_ref {
+                let mut max_tan = 0.0f32;
+                for &sc in steps_ref {
+                    let fx = x as f32 + dx * sc;
+                    let fy = y as f32 + dy * sc;
+                    if fx < 0.0 || fy < 0.0 || fx > max_xf || fy > max_yf {
+                        break;
+                    }
+                    let x0 = (fx.floor() as usize).min(w - 1);
+                    let y0 = (fy.floor() as usize).min(h - 1);
+                    let x1 = (x0 + 1).min(w - 1);
+                    let y1 = (y0 + 1).min(h - 1);
+                    let tx = fx - x0 as f32;
+                    let ty = fy - y0 as f32;
+                    let hs = heights[y0 * w + x0] * (1.0 - tx) * (1.0 - ty)
+                        + heights[y0 * w + x1] * tx * (1.0 - ty)
+                        + heights[y1 * w + x0] * (1.0 - tx) * ty
+                        + heights[y1 * w + x1] * tx * ty;
+                    let dz = hs - h0;
+                    if dz > 0.0 {
+                        let t = dz / (sc * cell_m);
+                        if t > max_tan {
+                            max_tan = t;
+                        }
+                    }
+                }
+                if max_tan > 0.0 {
+                    sin_sum += max_tan / (1.0 + max_tan * max_tan).sqrt();
+                }
+            }
+            *dst = (1.0 - sin_sum * inv_az).clamp(0.0, 1.0);
+        }
+    });
+
+    let mut sum = 0.0f64;
+    let mut min_v = 1.0f32;
+    let mut enclosed = 0usize;
+    for &v in &svf {
+        sum += v as f64;
+        if v < min_v {
+            min_v = v;
+        }
+        if v < enclosed_thr {
+            enclosed += 1;
+        }
+    }
+
+    SvfField {
+        width: w,
+        height: h,
+        svf,
+        mean_svf: (sum / n as f64) as f32,
+        min_svf: min_v,
+        enclosed_pct: (enclosed as f32 * 100.0) / n as f32,
+    }
+}
+
+/// Procedural selector computing a `[0.0, 1.0]` Zakšek et al. (2011) Sky-View Factor mask
+/// plus full `SvfField` openness statistics.
+pub fn mask_svf(hf: &HeightField, cfg: SvfConfig) -> (MaskField, SvfField) {
+    let field = compute_svf(hf, cfg);
+    let mask = MaskField {
+        width: field.width,
+        height: field.height,
+        values: field.svf.clone(),
     };
     (mask, field)
 }
@@ -3870,5 +4046,82 @@ mod tests {
         let r = compute_rusle(&flat, RusleConfig::default());
         assert_eq!(r.loss_t_ha_yr[5 * 33 + 16], 0.0, "submerged cells must have zero soil loss");
         assert_eq!(r.loss_t_ha_yr[25 * 33 + 16], 0.0, "flat plateau must have zero soil loss");
+    }
+
+    #[test]
+    fn svf_is_unity_on_flat_plane_low_in_sinkhole_canyon_and_high_on_ridge() {
+        let scale = WorldScale {
+            world_size_m: 1280.0, // 65x65 => cell_m = 20m
+            max_elevation_m: 800.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        // 1. Flat horizontal plane => exact SVF == 1.000 everywhere
+        let mut flat = HeightField::new(65, 65, scale);
+        flat.bedrock.fill(200.0);
+        let f_svf = compute_svf(&flat, SvfConfig::default());
+        assert!((f_svf.svf[32 * 65 + 32] - 1.0).abs() < 1e-4);
+        assert!((f_svf.mean_svf - 1.0).abs() < 1e-4);
+        assert_eq!(f_svf.enclosed_pct, 0.0);
+
+        // 2. Deep circular sinkhole centered at (20, 32) + sharp ridge peak at (46, 32)
+        let mut relief = HeightField::new(65, 65, scale);
+        relief.bedrock.fill(250.0);
+        for y in 0..65 {
+            for x in 0..65 {
+                let d_pit = ((x as f32 - 20.0).hypot(y as f32 - 32.0)) * 20.0;
+                let d_peak = ((x as f32 - 46.0).hypot(y as f32 - 32.0)) * 20.0;
+                let i = relief.idx(x, y);
+                if d_pit < 120.0 {
+                    relief.bedrock[i] -= 180.0 * (1.0 - d_pit / 120.0);
+                }
+                if d_peak < 140.0 {
+                    relief.bedrock[i] += 160.0 * (1.0 - d_peak / 140.0);
+                }
+            }
+        }
+        let (m, s) = mask_svf(
+            &relief,
+            SvfConfig {
+                azimuths: 16,
+                radius_m: 200.0,
+                enclosed_threshold: 0.75,
+            },
+        );
+        let pit_svf = s.svf[32 * 65 + 20];
+        let ridge_svf = s.svf[32 * 65 + 46];
+        assert!(pit_svf < 0.50, "deep sinkhole bottom SVF must be < 0.50, got {pit_svf:.3}");
+        assert!(ridge_svf > 0.90, "ridge peak SVF must be > 0.90, got {ridge_svf:.3}");
+        assert!(s.enclosed_pct > 0.5);
+        assert!(m.values.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+    }
+
+    #[test]
+    fn svf_is_rotationally_isotropic_and_consistent_across_8_and_16_azimuths() {
+        let scale = WorldScale {
+            world_size_m: 1280.0,
+            max_elevation_m: 800.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let mut bowl = HeightField::new(65, 65, scale);
+        for y in 0..65 {
+            for x in 0..65 {
+                let r = (x as f32 - 32.0).hypot(y as f32 - 32.0) * 20.0;
+                let i = bowl.idx(x, y);
+                bowl.bedrock[i] = (r * 0.85).min(240.0);
+            }
+        }
+        let s8 = compute_svf(&bowl, SvfConfig { azimuths: 8, radius_m: 200.0, enclosed_threshold: 0.75 });
+        let s16 = compute_svf(&bowl, SvfConfig { azimuths: 16, radius_m: 200.0, enclosed_threshold: 0.75 });
+        let c8 = s8.svf[32 * 65 + 32];
+        let c16 = s16.svf[32 * 65 + 32];
+        assert!((c8 - c16).abs() < 0.03, "8-az ({c8:.3}) vs 16-az ({c16:.3}) mismatch");
+        // 4 symmetric cardinal rim points must have identical SVF
+        let e = s16.svf[32 * 65 + 37];
+        let w = s16.svf[32 * 65 + 27];
+        let n = s16.svf[27 * 65 + 32];
+        let s = s16.svf[37 * 65 + 32];
+        assert!((e - w).abs() < 1e-3 && (n - s).abs() < 1e-3 && (e - n).abs() < 1e-3);
     }
 }

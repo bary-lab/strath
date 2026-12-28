@@ -1045,6 +1045,7 @@ impl Default for RiverMeanderConfig {
 /// Carves a geomorphologically realistic sinusoidal meandering river channel with asymmetric
 /// cross-sections (steep outer concave cutbank + gentle inner convex point-bar deposition)
 /// nested inside a wide, smooth alluvial floodplain terrace.
+#[inline(never)]
 pub fn apply_river_meander(hf: &mut HeightField, cfg: RiverMeanderConfig) {
     let w = hf.width;
     let h = hf.height;
