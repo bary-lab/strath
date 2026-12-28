@@ -784,3 +784,77 @@ world res=64 size=2048 max_h=1200 sea=0 seed=52
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v353_terrain_diff_cut_fill_cli_and_heatmap_png() {
+    let bin = env!("CARGO_BIN_EXE_strath");
+    let dir = std::env::temp_dir().join("strath_integration_v353_diff");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let before_path = dir.join("before.strath");
+    let after_path = dir.join("after.strath");
+    let png_path = dir.join("diff_heatmap.png");
+
+    let base = "\
+world res=64 size=1024 max_h=800 sea=0 seed=53
+| ridged freq=1.6 oct=5 sharp=2.0 amp=600 mode=replace
+| hydro fill_lakes=false
+";
+    let modified = format!(
+        "{base}| stamp_plateau cx=0.5 cy=0.5 radius=160 falloff=80 elev=420\n\
+         | auto_road from=0.15,0.20 to=0.85,0.80 max_grade=0.12 width=16 falloff=20\n"
+    );
+    std::fs::write(&before_path, base).unwrap();
+    std::fs::write(&after_path, &modified).unwrap();
+
+    let out = Command::new(bin)
+        .args([
+            "diff",
+            before_path.to_str().unwrap(),
+            after_path.to_str().unwrap(),
+            "--res",
+            "64",
+            "--cpu",
+            "--json",
+            "--out-png",
+            png_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "strath diff failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let parsed = parse_json(&stdout).expect("strath diff --json must output valid JSON");
+    let cut = parsed
+        .get("cut_volume_m3")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let fill = parsed
+        .get("fill_volume_m3")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    assert!(
+        cut > 1000.0 || fill > 1000.0,
+        "expected substantial cut/fill volume from plateau + road grading, got cut={cut}, fill={fill}"
+    );
+    assert!(parsed.get("rmse_elevation_m").is_some());
+    assert!(parsed.get("score_delta").is_some());
+
+    let png_bytes = std::fs::read(&png_path).expect("missing diff_heatmap.png");
+    assert_eq!(&png_bytes[0..8], b"\x89PNG\r\n\x1a\n");
+
+    // Bad argument count must return clean error without panic
+    let bad = Command::new(bin)
+        .args(["diff", before_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(!stderr.contains("panicked") && stderr.contains("error:"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

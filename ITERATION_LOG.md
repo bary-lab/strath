@@ -343,3 +343,17 @@
   - `RUSTFLAGS="-D warnings" cargo clippy --all-targets -- -D warnings`（`full` & `lite` 双模式）：**0 警告**。
   - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**79/79**（66 单元测试 + 13 集成测试）全绿。
   - 双档 `release-lite` 体积：`lite` = **751.1 KiB (`769,136 B`, `<= 810 KB`)**、`full` = **2.20 MiB (`2,304,672 B`, `<= 2.52 MiB`)**。
+
+## `v3.5.3` — 浏览器 `wasm32-unknown-unknown` 原生兼容与土方挖/填量对比 (`strath diff`)
+- **浏览器 `wasm32-unknown-unknown` 库兼容 ([`src/parallel.rs`](./src/parallel.rs), [`src/dsl.rs`](./src/dsl.rs), [`.github/workflows/ci.yml`](./.github/workflows/ci.yml))**：
+  - 在 `src/parallel.rs` 为 `wasm32` 提供零开销单线程顺序执行回退，在 `src/dsl.rs` 封装跨平台 `StageTimer` 避免 `wasm32` 上 `Instant::now()` 运行时 panic。
+  - `RUSTFLAGS="-D warnings" cargo check --lib --no-default-features --target wasm32-unknown-unknown` 零警告通过，并已接入 GitHub Actions `ubuntu-latest` CI 矩阵持续守卫。
+- **工程级地形差异与挖/填土方量计算器 ([`src/eval.rs`](./src/eval.rs), [`src/main.rs`](./src/main.rs))**：
+  - 新增 `compute_terrain_diff`（2D 梯形积分精确计算挖方量 `cut_volume_m3`、填方量 `fill_volume_m3`、净土方平衡 `net_earthwork_m3`、RMSE 高程变化、最大抬升/下切、平均坡度与可通行性变化及评估分差值）与红蓝发散山体阴影差异热力图 `render_diff_heatmap_rgb`。
+  - 新增零 Panic CLI 子命令 `strath diff <before.strath> <after.strath> [--res <N>] [--cpu] [--json] [--out-png <file>]`。
+  - 新增解析矩形挖填场单元测试（体积精度误差 `< 0.01%`）与 CLI `--json` + `--out-png` 集成测试。
+- **全栈三目标验证、安全审计与体积核验**：
+  - `#![forbid(unsafe_code)]`：`0` `unsafe`、`0` 生产 `.unwrap()/.expect()`。
+  - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
+  - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**81/81**（67 单元测试 + 14 集成测试）全绿。
+  - 双档 `release-lite` 体积：`lite` = **751.1 KiB (`769,168 B`, `<= 825 KB`)**、`full` = **2.20 MiB (`2,304,704 B`, `<= 2.54 MiB`)**。

@@ -40,7 +40,34 @@ use crate::tectonics::{
 };
 use crate::volumetric::{ArchConfig, CaveConfig, OverhangCliffConfig, VolumetricFeature};
 use std::collections::HashMap;
-use std::time::Instant;
+
+/// Cross-platform monotonic timer (no-op returning `0.0 ms` on `wasm32-unknown-unknown`).
+struct StageTimer {
+    #[cfg(not(target_arch = "wasm32"))]
+    start: std::time::Instant,
+}
+
+impl StageTimer {
+    #[inline]
+    fn now() -> Self {
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            start: std::time::Instant::now(),
+        }
+    }
+
+    #[inline]
+    fn elapsed_ms(&self) -> f64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.start.elapsed().as_secs_f64() * 1000.0
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            0.0
+        }
+    }
+}
 
 /// Parsed pipeline stage.
 #[derive(Debug, Clone)]
@@ -351,7 +378,7 @@ pub fn execute_pipeline(
     backend_pref: ComputeBackend,
     res_override: Option<usize>,
 ) -> Result<TerrainPackage, String> {
-    let total_t0 = Instant::now();
+    let total_t0 = StageTimer::now();
     let dev = active_device_info(backend_pref);
 
     // Initialize world parameters from first `world` stage if present
@@ -434,11 +461,11 @@ pub fn execute_pipeline(
         if pending.is_empty() {
             return;
         }
-        let tf = Instant::now();
+        let tf = StageTimer::now();
         let count = pending.len();
         let g = erode_fused_sequence(hf, pending, backend_pref);
         *used_gpu |= g;
-        timings.push((format!("gpu_fused({count}ops)"), tf.elapsed().as_secs_f64() * 1000.0));
+        timings.push((format!("gpu_fused({count}ops)"), tf.elapsed_ms()));
         pending.clear();
     };
 
@@ -503,14 +530,11 @@ pub fn execute_pipeline(
                 flush_gpu_ops(&mut hf, &mut pending_gpu_ops, &mut used_gpu, &mut stage_timings_ms);
                 let mask_vals = resolve_mask(&masks, mspec)?;
                 let snap = take_snapshot(&hf);
-                let tm = Instant::now();
+                let tm = StageTimer::now();
                 let g = erode_fused_sequence(&mut hf, &[gpu_op], backend_pref);
                 used_gpu |= g;
                 blend_snapshot(&mut hf, snap, &mask_vals);
-                stage_timings_ms.push((
-                    format!("{}[masked]", st.op),
-                    tm.elapsed().as_secs_f64() * 1000.0,
-                ));
+                stage_timings_ms.push((format!("{}[masked]", st.op), tm.elapsed_ms()));
             } else {
                 pending_gpu_ops.push(gpu_op);
             }
@@ -551,7 +575,7 @@ pub fn execute_pipeline(
             None
         };
 
-        let t0 = Instant::now();
+        let t0 = StageTimer::now();
         match st.op.as_str() {
             "world" => {}
             "mask_height" => {
@@ -1103,7 +1127,7 @@ pub fn execute_pipeline(
         if let Some((snap, mask_vals)) = active_mask {
             blend_snapshot(&mut hf, snap, &mask_vals);
         }
-        stage_timings_ms.push((st.op.clone(), t0.elapsed().as_secs_f64() * 1000.0));
+        stage_timings_ms.push((st.op.clone(), t0.elapsed_ms()));
     }
     flush_gpu_ops(&mut hf, &mut pending_gpu_ops, &mut used_gpu, &mut stage_timings_ms);
 
@@ -1113,22 +1137,22 @@ pub fn execute_pipeline(
         None => solve_hydrology(&mut hf, HydrologyConfig::default()),
     };
     let b_cfg = biome_cfg.unwrap_or_else(|| BiomeConfig::for_theme(theme));
-    let t_b = Instant::now();
+    let t_b = StageTimer::now();
     let biomes = compute_biomes(&hf, b_cfg);
-    stage_timings_ms.push(("compute_biomes".into(), t_b.elapsed().as_secs_f64() * 1000.0));
+    stage_timings_ms.push(("compute_biomes".into(), t_b.elapsed_ms()));
 
     let scatter_mask_vals = match scatter_mask_spec.as_deref() {
         Some(mspec) => Some(resolve_mask(&masks, mspec)?),
         None => None,
     };
-    let t_s = Instant::now();
+    let t_s = StageTimer::now();
     let scatter = scatter_vegetation_masked(
         &hf,
         &biomes,
         scatter_cfg.unwrap_or_default(),
         scatter_mask_vals.as_deref(),
     );
-    stage_timings_ms.push(("scatter_exec".into(), t_s.elapsed().as_secs_f64() * 1000.0));
+    stage_timings_ms.push(("scatter_exec".into(), t_s.elapsed_ms()));
 
     Ok(TerrainPackage {
         field: hf,
@@ -1142,7 +1166,7 @@ pub fn execute_pipeline(
         backend_name: format!("{} ({})", dev.name, dev.backend),
         used_gpu,
         stage_timings_ms,
-        total_ms: total_t0.elapsed().as_secs_f64() * 1000.0,
+        total_ms: total_t0.elapsed_ms(),
     })
 }
 

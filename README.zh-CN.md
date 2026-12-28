@@ -26,10 +26,10 @@
 
 ## 核心优势与竞品对比
 
-| 维度 | SideFX Houdini HeightFields | QuadSpinner Gaea 2 | World Machine | **`strath` (`v3.5.2`)** |
+| 维度 | SideFX Houdini HeightFields | QuadSpinner Gaea 2 | World Machine | **`strath` (`v3.5.3`)** |
 | :--- | :--- | :--- | :--- | :--- |
 | **安装体量** | 3–5 GB+ | ~10 GB | 数百 MB | **`751.1 KiB` (`lite` 纯 CPU) / `2.20 MiB` (`full` GPU)** |
-| **跨平台支持** | Win / macOS / Linux | **仅限 Windows** | Win 主力 | **全平台单文件：macOS Metal · Linux Vulkan · Win DX12/Vulkan（三端 CI + 自动发布 6 份二进制）** |
+| **跨平台支持** | Win / macOS / Linux | **仅限 Windows** | Win 主力 | **全平台单文件：macOS Metal · Linux Vulkan · Win DX12/Vulkan + 浏览器 `wasm32-unknown-unknown`（三端 + WASM CI）** |
 | **授权定价** | 订阅制（\$269–\$4,495/年） | 免费限 1K / \$99–\$299 | 免费限 1K / \$119–\$1,999 | **MIT / Apache-2.0 开源免费，无分辨率锁、无核数锁** |
 | **GPU 侵蚀与真 3D 体积** | OpenCL / VDB（重型） | 仅 2.5D 高度场 | 仅 2.5D 高度场 | **100% GPU 6 核融合 `GpuSession` + 瀑布深潭与冲积扇地貌 + 真 3D 体积 SDF 悬崖倒挂、天然石拱桥与山洞（闭合流形 `.glb`/`.obj` + 真 3D SDF 球追踪渲染）** |
 | **太阳辐射生态、GIS 与关卡寻路** | 重型 DCC 管线 | PNG16 / RAW / EXR / Mesh | 分块需高阶付费版 | **多方位角太阳辐射生态 (`mask_insolation`) + A* 盘山公路寻路 (`auto_road` → `roads.geojson`) + 命名遮罩图 + GeoJSON 雕刻 & 等高线 + 双向 GeoTIFF `.tif` / ESRI `.asc` / `.r16` / `.raw` + 内嵌 PBR `.glb` & OpenUSD `.usda` + `LOD0`–`LOD3`** |
@@ -61,6 +61,7 @@
    - **物理时辰大气与双层体积云 (`--lighting golden_hour|noon|alpenglow|overcast`、`--sun-az`/`--sun-el`/`--fog`/`--clouds`)**：Rayleigh/Mie 霞光散射、低层积云+高层卷云双层程序化体积云与太阳银边前向散射、海拔感知谷雾。
    - **真实 GIS GeoJSON 矢量河网/道路/台地雕刻 (`src/io/geojson.rs`)**：零新依赖解析 `FeatureCollection` / `LineString` / `MultiLineString` / `Polygon`，自动识别归一化 UV / 米制坐标 / 经纬度外包框并执行河道下切+河岸斜坡+水深填充或道路/多边形台地整平。
    - **内嵌贴图影院级 PBR `.glb` 直出 (`--textured-glb` / `--export-all`)**：直接将 Albedo PNG、切线空间法线 PNG 与 ORM（AO/粗糙度/金属度）PNG 打包进严格 4 字节对齐的 glTF 2.0 二进制块（含 `TEXCOORD_0` 与 Gram-Schmidt `TANGENT`），开箱即拖入 Blender / UE5 / Three.js 渲染。
+   - **浏览器 `wasm32-unknown-unknown` 库原生兼容 & 工程土方量对比 (`strath diff`)**：零警告编译至 `wasm32-unknown-unknown`（自动单线程回退）；新增 `compute_terrain_diff` 与 `strath diff <before.strath> <after.strath>`，精确计算挖方量 / 填方量 / 净土方平衡 ($\text{m}^3$)、RMSE 高程变化、坡度与可通行性变化、评分差值及红蓝发散差异热力图 PNG（`--out-png`）。
    - **最小代价 A* 盘山公路寻路与路网导出 (`auto_road` / `--export-roads` → `roads.geojson`)**：24 方向含浅角等高线移动的 A* 寻路器在陡峭山脊自动生成逼真高山盘山之字回头弯（严格控制 `max_grade`）、自动绕避深湖/海洋并自动执行 `flatten_spline` 挖填方整平。
    - **对称无损 ESRI ASCII Grid (`.asc`) 导出 (`write_esri_asc` / `--export-asc`)**：与 `import_dem` 的 `.asc` 读取形成双向闭环（`< 1e-3 m` 精度往返）。
    - **纯 Rust Marching Squares 地形等高线导出 (`--contours <m>` / `contours.geojson`)**：零依赖提取连通等高线折线（每 5 档自动标注计曲线 `is_index: true`），直出标准 GeoJSON `FeatureCollection` 供 QGIS / Mapbox / Cesium / 飞行模拟地图使用。
@@ -84,11 +85,11 @@
 | **4096 × 4096** | **21.53 s** *(1.56 亿单元/秒)* | — | 32.79 s → **30.83 s** *(-6.0%)* | **24.7 ms** *(30.6 万面)* | **3.05 GiB** |
 
 ### 两档极致体量编译（`--profile release-lite`）
-- **`lite` 档**（纯 CPU 多核，零 GPU 依赖）：**`751.1 KiB`**（`769,136 bytes`，符合 `<= 810 KB` 红线）
+- **`lite` 档**（纯 CPU 多核，零 GPU 依赖，同时支持 `wasm32-unknown-unknown` 浏览器库编译）：**`751.1 KiB`**（`769,168 bytes`，符合 `<= 825 KB` 红线）
   ```bash
   cargo build --profile release-lite --no-default-features
   ```
-- **`full` 正式版**（`wgpu 31` Metal/Vulkan/DX12 Compute + CPU 自动回退）：**`2.20 MiB`**（`2,304,672 bytes`，远低于 `<= 2.52 MiB` 红线）
+- **`full` 正式版**（`wgpu 31` Metal/Vulkan/DX12 Compute + CPU 自动回退）：**`2.20 MiB`**（`2,304,704 bytes`，远低于 `<= 2.54 MiB` 红线）
   ```bash
   cargo build --profile release-lite
   ```
@@ -116,6 +117,9 @@ strath tile --preset alpine --res 2049 --grid 4x4 --lods 4 --out out/ue5_tiles
 # 审计地貌与开放世界可玩性并输出 JSON 报告
 strath eval --preset highland --res 1024 --autofix
 
+# 对比两个地形脚本的工程挖/填土方量 (m³)、可玩性变化并输出差异热力图 PNG
+strath diff before.strath after.strath --res 256 --json --out-png out/diff_heatmap.png
+
 # 运行同机 1K/2K/4K 融合 GPU vs 分阶段 GPU vs CPU 性能基准
 strath bench --sizes 1024,2048,4096 --iters 200 --droplets 500000 --cpu-compare
 
@@ -132,11 +136,11 @@ strath mcp
 
 ---
 
-## 37 版本演进与三端 CI 零警告验证
+## 38 版本演进与三端 + WASM CI 零警告验证
 
-- 三端全自动 CI（`ubuntu-latest`、`macos-latest`、`windows-latest`）+ 标签自动构建 6 份预编译二进制发布工作流（`macos-arm64`、`linux-x86_64`、`windows-x86_64` 含 `SHA256SUMS.txt`）。
-- 全仓 `#![forbid(unsafe_code)]`（`0` 处 `unsafe`）+ `0` 处生产 `.unwrap()/.expect()` + 双模式全量零警告校验：`RUSTFLAGS="-D warnings" cargo test`（`full` GPU 与 `lite` `--no-default-features` 纯 CPU 双模式共 **79/79** 项单元与集成测试全绿）及双模式 `cargo clippy --all-targets -- -D warnings`。
-- 完整演进迭代日志（`v0.1.0` → `v3.5.2`）与 6 轮肉眼审片精修过程见 [`ITERATION_LOG.md`](./ITERATION_LOG.md)。
+- 三端全自动 CI（`ubuntu-latest`、`macos-latest`、`windows-latest` + `wasm32-unknown-unknown` 浏览器库检查）+ 标签自动构建 6 份预编译二进制发布工作流（`macos-arm64`、`linux-x86_64`、`windows-x86_64` 含 `SHA256SUMS.txt`）。
+- 全仓 `#![forbid(unsafe_code)]`（`0` 处 `unsafe`）+ `0` 处生产 `.unwrap()/.expect()` + 双模式全量零警告校验：`RUSTFLAGS="-D warnings" cargo test`（`full` GPU 与 `lite` `--no-default-features` 纯 CPU 双模式共 **81/81** 项单元与集成测试全绿）及双模式 `cargo clippy --all-targets -- -D warnings`。
+- 完整演进迭代日志（`v0.1.0` → `v3.5.3`）与 6 轮肉眼审片精修过程见 [`ITERATION_LOG.md`](./ITERATION_LOG.md)。
 
 ## 开源协议
 

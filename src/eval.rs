@@ -509,6 +509,213 @@ pub fn stitch_tileable_edges(hf: &mut HeightField, blend_px: usize) {
     }
 }
 
+/// Civil-engineering Cut/Fill Earthwork Volume & geomorphological diff between two terrains.
+#[derive(Debug, Clone)]
+pub struct TerrainDiff {
+    pub width: usize,
+    pub height: usize,
+    pub cell_area_m2: f64,
+    /// Total excavated rock/soil volume in cubic meters (`after < before`).
+    pub cut_volume_m3: f64,
+    /// Total deposited embankment/sediment volume in cubic meters (`after > before`).
+    pub fill_volume_m3: f64,
+    /// Net earthwork balance (`fill_volume_m3 - cut_volume_m3`).
+    pub net_earthwork_m3: f64,
+    /// Root-mean-square elevation delta across the map in meters.
+    pub rmse_elevation_m: f32,
+    /// Mean absolute elevation delta across the map in meters.
+    pub mean_abs_delta_m: f32,
+    /// Maximum positive elevation gain (`after - before`) in meters.
+    pub max_rise_m: f32,
+    /// Maximum negative elevation drop (`before - after`) in meters.
+    pub max_drop_m: f32,
+    /// Change in mean land slope (`after - before`) in degrees.
+    pub mean_slope_delta_deg: f32,
+    /// Change in walkable ratio (`after - before`, in `[-1, 1]`).
+    pub walkable_ratio_delta: f32,
+    pub score_before: u32,
+    pub score_after: u32,
+    pub score_delta: i32,
+}
+
+impl TerrainDiff {
+    pub fn to_json(&self) -> String {
+        format!(
+            concat!(
+                "{{\n",
+                "  \"resolution\": [{}, {}],\n",
+                "  \"cell_area_m2\": {:.4},\n",
+                "  \"cut_volume_m3\": {:.2},\n",
+                "  \"fill_volume_m3\": {:.2},\n",
+                "  \"net_earthwork_m3\": {:.2},\n",
+                "  \"rmse_elevation_m\": {:.4},\n",
+                "  \"mean_abs_delta_m\": {:.4},\n",
+                "  \"max_rise_m\": {:.4},\n",
+                "  \"max_drop_m\": {:.4},\n",
+                "  \"mean_slope_delta_deg\": {:.4},\n",
+                "  \"walkable_ratio_delta\": {:.4},\n",
+                "  \"score_before\": {},\n",
+                "  \"score_after\": {},\n",
+                "  \"score_delta\": {}\n",
+                "}}"
+            ),
+            self.width,
+            self.height,
+            self.cell_area_m2,
+            self.cut_volume_m3,
+            self.fill_volume_m3,
+            self.net_earthwork_m3,
+            self.rmse_elevation_m,
+            self.mean_abs_delta_m,
+            self.max_rise_m,
+            self.max_drop_m,
+            self.mean_slope_delta_deg,
+            self.walkable_ratio_delta,
+            self.score_before,
+            self.score_after,
+            self.score_delta,
+        )
+    }
+}
+
+/// Computes exact 2D trapezoidal Cut/Fill earthwork volumes ($\text{m}^3$), elevation deltas,
+/// slope change, walkability delta, and eval score delta between `before` and `after`.
+pub fn compute_terrain_diff(
+    before: &HeightField,
+    after: &HeightField,
+) -> Result<TerrainDiff, String> {
+    if before.width != after.width || before.height != after.height {
+        return Err(format!(
+            "terrain dimensions mismatch: before={}x{} vs after={}x{}",
+            before.width, before.height, after.width, after.height
+        ));
+    }
+    let w = before.width;
+    let h = before.height;
+    if w < 2 || h < 2 {
+        return Err("heightfield too small for terrain diff".into());
+    }
+    let dx = (before.scale.world_size_m as f64) / (w - 1) as f64;
+    let dy = (before.scale.world_size_m as f64) / (h - 1) as f64;
+    let cell_area_m2 = dx * dy;
+
+    let h0 = before.combined_heights();
+    let h1 = after.combined_heights();
+    let mut cut_vol = 0.0f64;
+    let mut fill_vol = 0.0f64;
+    let mut sq_sum = 0.0f64;
+    let mut abs_sum = 0.0f64;
+    let mut max_rise = 0.0f32;
+    let mut max_drop = 0.0f32;
+
+    for y in 0..h {
+        let wy = if y == 0 || y + 1 == h { 0.5 } else { 1.0 };
+        let row_off = y * w;
+        for x in 0..w {
+            let wx = if x == 0 || x + 1 == w { 0.5 } else { 1.0 };
+            let i = row_off + x;
+            let a = h0[i];
+            let b = h1[i];
+            if !a.is_finite() || !b.is_finite() {
+                continue;
+            }
+            let dz = b - a;
+            let vol = (dz.abs() as f64) * cell_area_m2 * wx * wy;
+            if dz > 0.0 {
+                fill_vol += vol;
+                if dz > max_rise {
+                    max_rise = dz;
+                }
+            } else if dz < 0.0 {
+                cut_vol += vol;
+                if -dz > max_drop {
+                    max_drop = -dz;
+                }
+            }
+            let dz64 = dz as f64;
+            sq_sum += dz64 * dz64;
+            abs_sum += dz64.abs();
+        }
+    }
+
+    let n = (w * h) as f64;
+    let rep0 = evaluate_terrain(before);
+    let rep1 = evaluate_terrain(after);
+
+    Ok(TerrainDiff {
+        width: w,
+        height: h,
+        cell_area_m2,
+        cut_volume_m3: cut_vol,
+        fill_volume_m3: fill_vol,
+        net_earthwork_m3: fill_vol - cut_vol,
+        rmse_elevation_m: (sq_sum / n.max(1.0)).sqrt() as f32,
+        mean_abs_delta_m: (abs_sum / n.max(1.0)) as f32,
+        max_rise_m: max_rise,
+        max_drop_m: max_drop,
+        mean_slope_delta_deg: rep1.mean_slope_deg - rep0.mean_slope_deg,
+        walkable_ratio_delta: rep1.walkable_ratio - rep0.walkable_ratio,
+        score_before: rep0.score,
+        score_after: rep1.score,
+        score_delta: rep1.score as i32 - rep0.score as i32,
+    })
+}
+
+/// Renders a diverging cut/fill elevation-difference heatmap (`RGB8`, `width × height × 3`):
+/// deep blue/cyan = excavation (cut), neutral slate hillshade = unchanged, amber/crimson = fill.
+pub fn render_diff_heatmap_rgb(
+    before: &HeightField,
+    after: &HeightField,
+) -> Result<Vec<u8>, String> {
+    if before.width != after.width || before.height != after.height {
+        return Err(format!(
+            "terrain dimensions mismatch: before={}x{} vs after={}x{}",
+            before.width, before.height, after.width, after.height
+        ));
+    }
+    let w = before.width;
+    let h = before.height;
+    let h0 = before.combined_heights();
+    let h1 = after.combined_heights();
+
+    let mut max_abs = 0.0f32;
+    for (&a, &b) in h0.iter().zip(h1.iter()) {
+        if a.is_finite() && b.is_finite() {
+            max_abs = max_abs.max((b - a).abs());
+        }
+    }
+    let scale = max_abs.max(1.0);
+    let mut rgb = vec![0u8; w * h * 3];
+
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let dz = (h1[i] - h0[i]).clamp(-scale, scale);
+            let t = (dz.abs() / scale).powf(0.65).clamp(0.0, 1.0);
+            let nrm = after.normal_at(x, y);
+            let shade = (0.45 + 0.55 * (nrm[0] * 0.5 + nrm[1] * 0.72 + nrm[2] * 0.48).max(0.0))
+                .clamp(0.35, 1.05);
+
+            let base = [0.22 * shade, 0.24 * shade, 0.27 * shade];
+            let tint = if dz < 0.0 {
+                // Cut / excavation -> crisp glacier cyan-blue
+                [0.08, 0.52, 0.96]
+            } else {
+                // Fill / deposition -> vivid vermilion-amber
+                [0.98, 0.34, 0.12]
+            };
+            let r = (base[0] * (1.0 - t) + tint[0] * t).clamp(0.0, 1.0);
+            let g = (base[1] * (1.0 - t) + tint[1] * t).clamp(0.0, 1.0);
+            let b = (base[2] * (1.0 - t) + tint[2] * t).clamp(0.0, 1.0);
+            let p = i * 3;
+            rgb[p] = (r * 255.0).round() as u8;
+            rgb[p + 1] = (g * 255.0).round() as u8;
+            rgb[p + 2] = (b * 255.0).round() as u8;
+        }
+    }
+    Ok(rgb)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -549,5 +756,58 @@ mod tests {
         assert_eq!(after.spike_count, 0);
         assert!(after.seam_max_diff_m < 1e-3, "seam={}", after.seam_max_diff_m);
         assert!(after.score > before.score);
+    }
+
+    #[test]
+    fn terrain_diff_computes_exact_analytical_cut_fill_volumes() {
+        // 65x65 grid over 640m x 640m => exact cell size = 10.0m, cell area = 100.0 m^2!
+        let scale = WorldScale {
+            world_size_m: 640.0,
+            max_elevation_m: 1000.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let mut before = HeightField::new(65, 65, scale);
+        before.bedrock.fill(200.0);
+        let mut after = before.clone();
+
+        // Excavate an interior 20x10 cell rectangle by -5.0 m => exact cut = 20 * 10 * 100 * 5 = 100,000 m^3
+        for y in 10..20 {
+            for x in 10..30 {
+                let i = after.idx(x, y);
+                after.bedrock[i] -= 5.0;
+            }
+        }
+        // Fill an interior 15x10 cell rectangle by +8.0 m => exact fill = 15 * 10 * 100 * 8 = 120,000 m^3
+        for y in 35..45 {
+            for x in 20..35 {
+                let i = after.idx(x, y);
+                after.bedrock[i] += 8.0;
+            }
+        }
+
+        let diff = compute_terrain_diff(&before, &after).unwrap();
+        let cut_err = ((diff.cut_volume_m3 - 100_000.0) / 100_000.0).abs();
+        let fill_err = ((diff.fill_volume_m3 - 120_000.0) / 120_000.0).abs();
+        assert!(
+            cut_err < 1e-4,
+            "expected cut ~100,000 m^3, got {:.2}",
+            diff.cut_volume_m3
+        );
+        assert!(
+            fill_err < 1e-4,
+            "expected fill ~120,000 m^3, got {:.2}",
+            diff.fill_volume_m3
+        );
+        assert!((diff.net_earthwork_m3 - 20_000.0).abs() < 1.0);
+        assert!((diff.max_drop_m - 5.0).abs() < 1e-4);
+        assert!((diff.max_rise_m - 8.0).abs() < 1e-4);
+
+        let json = diff.to_json();
+        assert!(json.contains("\"cut_volume_m3\": 100000.00"));
+        assert!(json.contains("\"fill_volume_m3\": 120000.00"));
+
+        let hm = render_diff_heatmap_rgb(&before, &after).unwrap();
+        assert_eq!(hm.len(), 65 * 65 * 3);
     }
 }

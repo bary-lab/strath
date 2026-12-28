@@ -4,7 +4,9 @@ use std::path::Path;
 use std::time::Instant;
 use strath::dsl::{execute_pipeline, parse_dsl, preset_dsl, preset_names};
 use strath::erosion::{DropletConfig, ShallowWaterConfig, ThermalConfig};
-use strath::eval::{evaluate_and_autofix, evaluate_terrain};
+use strath::eval::{
+    compute_terrain_diff, evaluate_and_autofix, evaluate_terrain, render_diff_heatmap_rgb,
+};
 use strath::field::{HeightField, WorldScale};
 use strath::gpu::{
     ComputeBackend, GpuErosionOp, active_device_info, erode_droplets, erode_fused_sequence,
@@ -50,6 +52,7 @@ fn print_usage() {
             "  strath tile  [--preset <name> | --dsl <file>] [--res <N>] [--seed <S>] [--cpu]\n",
             "               [--grid <GxG>] [--lods <1..4>] [--out <dir>] [--lod-error <m>] [--no-glb]\n",
             "  strath eval  [--preset <name> | --dsl <file>] [--res <N>] [--seed <S>] [--cpu] [--autofix]\n",
+            "  strath diff  <before.strath> <after.strath> [--res <N>] [--cpu] [--json] [--out-png <file>]\n",
             "  strath bench [--sizes 1024,2048,4096] [--iters 200] [--droplets 250000] [--cpu-compare]\n",
             "  strath mcp\n"
         ),
@@ -721,6 +724,96 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_diff(args: &[String]) -> Result<(), String> {
+    let mut positional: Vec<&str> = Vec::new();
+    let mut flag_args: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if matches!(tok, "--res" | "--out-png") {
+            flag_args.push(args[i].clone());
+            if let Some(v) = args.get(i + 1) {
+                flag_args.push(v.clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else if tok.starts_with("--") {
+            flag_args.push(args[i].clone());
+            i += 1;
+        } else {
+            positional.push(tok);
+            i += 1;
+        }
+    }
+    let parsed = ParsedArgs::parse("diff", &flag_args, &["--res", "--out-png"], &["--cpu", "--json"])?;
+    if positional.len() != 2 {
+        return Err(
+            "usage: `strath diff <before.strath> <after.strath> [--res <N>] [--cpu] [--json] [--out-png <file>]`"
+                .into(),
+        );
+    }
+
+    let res = parsed.parse_usize("--res", 256, 32, 4096)?;
+    let use_cpu = parsed.has("--cpu");
+    let as_json = parsed.has("--json");
+    let pref = if use_cpu {
+        ComputeBackend::Cpu
+    } else {
+        ComputeBackend::Auto
+    };
+
+    let src_before = std::fs::read_to_string(positional[0])
+        .map_err(|e| format!("failed to read `{}`: {e}", positional[0]))?;
+    let src_after = std::fs::read_to_string(positional[1])
+        .map_err(|e| format!("failed to read `{}`: {e}", positional[1]))?;
+
+    let pipe_before =
+        parse_dsl(&src_before).map_err(|e| format!("before DSL parse error: {e}"))?;
+    let pipe_after = parse_dsl(&src_after).map_err(|e| format!("after DSL parse error: {e}"))?;
+
+    let pkg_before = execute_pipeline(&pipe_before, pref, Some(res))
+        .map_err(|e| format!("before pipeline error: {e}"))?;
+    let pkg_after = execute_pipeline(&pipe_after, pref, Some(res))
+        .map_err(|e| format!("after pipeline error: {e}"))?;
+
+    let diff = compute_terrain_diff(&pkg_before.field, &pkg_after.field)?;
+
+    if let Some(png_out) = parsed.str_opt("--out-png") {
+        let rgb = render_diff_heatmap_rgb(&pkg_before.field, &pkg_after.field)?;
+        let p = Path::new(png_out);
+        if let Some(parent) = p.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| io_err("create directory", parent, e))?;
+        }
+        write_rgb8_png(p, diff.width, diff.height, &rgb).map_err(|e| io_err("write", p, e))?;
+    }
+
+    if as_json {
+        println!("{}", diff.to_json());
+    } else {
+        println!(
+            "Terrain Diff ({}x{}, cell={:.1} m²):\n  Cut Volume:    {:>14.1} m³\n  Fill Volume:   {:>14.1} m³\n  Net Balance:   {:>+14.1} m³\n  RMSE Delta:    {:>10.3} m (max rise +{:.2} m / max drop -{:.2} m)\n  Slope Delta:   {:>+10.3}° | Walkability Delta: {:>+.2}%\n  Eval Score:    {} -> {} ({:+})",
+            diff.width,
+            diff.height,
+            diff.cell_area_m2,
+            diff.cut_volume_m3,
+            diff.fill_volume_m3,
+            diff.net_earthwork_m3,
+            diff.rmse_elevation_m,
+            diff.max_rise_m,
+            diff.max_drop_m,
+            diff.mean_slope_delta_deg,
+            diff.walkable_ratio_delta * 100.0,
+            diff.score_before,
+            diff.score_after,
+            diff.score_delta,
+        );
+    }
+    Ok(())
+}
+
 fn cmd_bench(args: &[String]) -> Result<(), String> {
     let parsed = ParsedArgs::parse(
         "bench",
@@ -901,6 +994,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "build" => cmd_build(rest),
         "tile" => cmd_tile(rest),
         "eval" => cmd_eval(rest),
+        "diff" => cmd_diff(rest),
         "bench" => cmd_bench(rest),
         "mcp" => {
             let _ = ParsedArgs::parse("mcp", rest, &[], &[])?;

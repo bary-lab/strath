@@ -26,10 +26,10 @@ All four worlds below were synthesized purely from `< 240`-token `strath` DSL pi
 
 ## Why `strath`?
 
-| Capability | Houdini HeightFields | QuadSpinner Gaea 2 | World Machine | **`strath` (`v3.5.2`)** |
+| Capability | Houdini HeightFields | QuadSpinner Gaea 2 | World Machine | **`strath` (`v3.5.3`)** |
 | :--- | :--- | :--- | :--- | :--- |
 | **Install Footprint** | 3–5 GB+ | ~10 GB | Hundreds of MB | **`751.1 KiB` (`lite` CPU) / `2.20 MiB` (`full` GPU)** |
-| **Platform** | Win / macOS / Linux | **Windows only** | Win (macOS limited) | **Native macOS Metal · Linux Vulkan · Win DX12/Vulkan (3-OS CI + 6-binary Releases)** |
+| **Platform** | Win / macOS / Linux | **Windows only** | Win (macOS limited) | **Native macOS Metal · Linux Vulkan · Win DX12/Vulkan + Browser `wasm32-unknown-unknown` (3-OS + WASM CI)** |
 | **Licensing** | Subscription (\$269–\$4,495/yr) | Free 1K / \$99–\$299 | Free 1K / \$119–\$1,999 | **MIT / Apache-2.0, zero resolution or core locks** |
 | **GPU Erosion & True 3D** | OpenCL / VDB (heavy) | 2.5D heightfield only | 2.5D heightfield only | **100% GPU Parity 6-Kernel Fused `GpuSession` + Waterfall Plunge Pools & Alluvial Fans + True 3D Volumetric SDF Overhangs, Natural Arches & Caves (`overhang_cliff`, `carve_arch`, `carve_cave` -> Closed Manifold `.glb`/`.obj` + 3D SDF Sphere-Traced Renderer)** |
 | **Solar Ecology, GIS & Level Tools** | Heavy DCC pipeline | PNG16 / RAW / EXR / Mesh | Tiled build (paid) | **Multi-Azimuth Solar Insolation Ecology (`mask_insolation`) + A* Switchback Auto-Road Pathfinder (`auto_road` -> `roads.geojson`) + Named Mask Graph + GeoJSON Carving & Contours + Symmetrical GeoTIFF `.tif` / ESRI `.asc` / `.r16` / `.raw` + Textured PBR `.glb` & OpenUSD `.usda` + `LOD0`–`LOD3`** |
@@ -94,11 +94,11 @@ Full methodology, fused vs staged GPU timings, UE5 tiling speed, and OS peak RSS
 | **4096 × 4096** | **21.53 s** *(156M cells/s)* | — | 32.79 s → **30.83 s** *(-6.0%)* | **24.7 ms** *(306k tris)* | **3.05 GiB** |
 
 ### Two Ultra-Compact Single-Binary Tiers (`--profile release-lite`)
-- **`lite` tier** (pure multi-core CPU, zero GPU deps): **`751.1 KiB`** (`769,136 bytes`, target `<= 810 KB`)
+- **`lite` tier** (pure multi-core CPU, zero GPU deps, plus `wasm32-unknown-unknown` browser lib): **`751.1 KiB`** (`769,168 bytes`, target `<= 825 KB`)
   ```bash
   cargo build --profile release-lite --no-default-features
   ```
-- **`full` tier** (`wgpu 31` Metal/Vulkan/DX12 Compute + CPU fallback): **`2.20 MiB`** (`2,304,672 bytes`, target `<= 2.52 MiB`)
+- **`full` tier** (`wgpu 31` Metal/Vulkan/DX12 Compute + CPU fallback): **`2.20 MiB`** (`2,304,704 bytes`, target `<= 2.54 MiB`)
   ```bash
   cargo build --profile release-lite
   ```
@@ -125,6 +125,9 @@ strath tile --preset alpine --res 2049 --grid 4x4 --lods 4 --out out/ue5_tiles
 
 # Audit playability, slope distribution, spikes, tileable seams & hydrology connectivity
 strath eval --preset highland --res 1024 --autofix
+
+# Compute civil-engineering Cut/Fill earthwork volume (m³) & diverging heatmap PNG between two terrain pipelines
+strath diff before.strath after.strath --res 256 --json --out-png out/diff_heatmap.png
 
 # Run on-device 1K/2K/4K fused GPU vs staged GPU vs CPU benchmark
 strath bench --sizes 1024,2048,4096 --iters 200 --droplets 500000 --cpu-compare
@@ -166,12 +169,12 @@ strath mcp
 
 ---
 
-## Verification & 37-Version Evolution
+## Verification & 38-Version Evolution
 
-- Cross-platform CI (`ubuntu-latest`, `macos-latest`, `windows-latest`) + automated 6-binary Release workflow (`strath` + `strath-lite` for `macos-arm64`, `linux-x86_64`, `windows-x86_64` with `SHA256SUMS.txt`).
+- Cross-platform CI (`ubuntu-latest`, `macos-latest`, `windows-latest` + `wasm32-unknown-unknown` browser library target) + automated 6-binary Release workflow (`strath` + `strath-lite` for `macos-arm64`, `linux-x86_64`, `windows-x86_64` with `SHA256SUMS.txt`).
 - **100% Safe & Zero-Panic Production Rust**: crate-wide `#![forbid(unsafe_code)]` (`0` `unsafe` blocks across the entire codebase) + `0` production `.unwrap()/.expect()` calls across `src/`.
-- Dual-mode zero-warning verification: `RUSTFLAGS="-D warnings" cargo test` (both `full` GPU and `lite` `--no-default-features` CPU modes: **79/79** unit + integration tests, including A* alpine switchback road pathfinding & lake avoidance, symmetrical ESRI `.asc` `< 1e-3 m` roundtrip, Marching Squares analytical contour radii, waterfall plunge-pool & alluvial-fan geomorphology, multi-azimuth solar insolation ecology, 3D SDF sphere-traced arch-sky visibility, PBR OpenUSD `.usda`, GeoJSON carving, embedded-PBR `.glb`, 3D manifold topology, CPU↔GPU parity, GeoTIFF roundtrip, mixed-LOD zero-crack tiling, and Named Mask Graph) and dual-mode `cargo clippy --all-targets -- -D warnings`.
-- Complete evolution chronicle (`v0.1.0` → `v3.5.2`, 6 rounds of visual inspection) in [`ITERATION_LOG.md`](./ITERATION_LOG.md).
+- Dual-mode zero-warning verification: `RUSTFLAGS="-D warnings" cargo test` (both `full` GPU and `lite` `--no-default-features` CPU modes: **81/81** unit + integration tests, including analytical Cut/Fill earthwork volume `strath diff`, `wasm32-unknown-unknown` browser compilation, A* alpine switchback road pathfinding & lake avoidance, symmetrical ESRI `.asc` `< 1e-3 m` roundtrip, Marching Squares analytical contour radii, waterfall plunge-pool & alluvial-fan geomorphology, multi-azimuth solar insolation ecology, 3D SDF sphere-traced arch-sky visibility, PBR OpenUSD `.usda`, GeoJSON carving, embedded-PBR `.glb`, 3D manifold topology, CPU↔GPU parity, GeoTIFF roundtrip, mixed-LOD zero-crack tiling, and Named Mask Graph) and dual-mode `cargo clippy --all-targets -- -D warnings`.
+- Complete evolution chronicle (`v0.1.0` → `v3.5.3`, 6 rounds of visual inspection) in [`ITERATION_LOG.md`](./ITERATION_LOG.md).
 
 ## License
 

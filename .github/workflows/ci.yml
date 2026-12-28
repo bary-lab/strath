@@ -27,11 +27,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - name: Clippy (full & lite)
         run: |
           cargo clippy --all-targets -- -D warnings
           cargo clippy --no-default-features --all-targets -- -D warnings
+      - name: Check wasm32-unknown-unknown (browser lib)
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo check --lib --no-default-features --target wasm32-unknown-unknown
       - name: Test (lite CPU)
         run: cargo test --no-default-features
       - name: Test (default GPU/CPU)

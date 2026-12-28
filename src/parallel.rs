@@ -1,13 +1,22 @@
-//! Zero-dependency deterministic multi-core parallel execution helpers built on `std::thread::scope`.
+//! Zero-dependency deterministic multi-core parallel execution helpers built on `std::thread::scope`
+//! (with transparent single-threaded sequential fallback on `wasm32-unknown-unknown`).
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::num::NonZeroUsize;
 
-/// Returns the number of worker threads to use (capped sensibly for memory bandwidth).
+/// Returns the number of worker threads to use (capped sensibly for memory bandwidth; `1` on `wasm32`).
 pub fn worker_count() -> usize {
-    std::thread::available_parallelism()
-        .map(NonZeroUsize::get)
-        .unwrap_or(4)
-        .max(1)
+    #[cfg(target_arch = "wasm32")]
+    {
+        1
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::thread::available_parallelism()
+            .map(NonZeroUsize::get)
+            .unwrap_or(4)
+            .max(1)
+    }
 }
 
 /// Executes `f(row_idx, row_slice)` across mutable rows of a 2D buffer in parallel.
@@ -19,27 +28,36 @@ where
     if width == 0 || data.is_empty() {
         return;
     }
-    let height = data.len() / width;
-    let threads = worker_count().min(height.max(1));
-    if threads <= 1 || height < 32 {
+    #[cfg(target_arch = "wasm32")]
+    {
         for (y, row) in data.chunks_exact_mut(width).enumerate() {
             f(y, row);
         }
-        return;
     }
-    let rows_per_chunk = height.div_ceil(threads);
-    let elems_per_chunk = rows_per_chunk * width;
-    let f_ref = &f;
-    std::thread::scope(|s| {
-        for (chunk_idx, chunk) in data.chunks_mut(elems_per_chunk).enumerate() {
-            let start_y = chunk_idx * rows_per_chunk;
-            s.spawn(move || {
-                for (dy, row) in chunk.chunks_exact_mut(width).enumerate() {
-                    f_ref(start_y + dy, row);
-                }
-            });
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let height = data.len() / width;
+        let threads = worker_count().min(height.max(1));
+        if threads <= 1 || height < 32 {
+            for (y, row) in data.chunks_exact_mut(width).enumerate() {
+                f(y, row);
+            }
+            return;
         }
-    });
+        let rows_per_chunk = height.div_ceil(threads);
+        let elems_per_chunk = rows_per_chunk * width;
+        let f_ref = &f;
+        std::thread::scope(|s| {
+            for (chunk_idx, chunk) in data.chunks_mut(elems_per_chunk).enumerate() {
+                let start_y = chunk_idx * rows_per_chunk;
+                s.spawn(move || {
+                    for (dy, row) in chunk.chunks_exact_mut(width).enumerate() {
+                        f_ref(start_y + dy, row);
+                    }
+                });
+            }
+        });
+    }
 }
 
 /// Executes `f(row_idx)` for `0..height` in parallel and collects row results in deterministic order.
@@ -48,39 +66,46 @@ where
     T: Send,
     F: Fn(usize) -> T + Sync,
 {
-    let threads = worker_count().min(height.max(1));
-    if threads <= 1 || height < 32 {
-        return (0..height).map(f).collect();
+    #[cfg(target_arch = "wasm32")]
+    {
+        (0..height).map(f).collect()
     }
-    let rows_per_chunk = height.div_ceil(threads);
-    let f_ref = &f;
-    let chunks: Vec<Vec<T>> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(threads);
-        for chunk_idx in 0..threads {
-            let start = chunk_idx * rows_per_chunk;
-            if start >= height {
-                break;
-            }
-            let end = (start + rows_per_chunk).min(height);
-            handles.push(s.spawn(move || (start..end).map(f_ref).collect::<Vec<T>>()));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let threads = worker_count().min(height.max(1));
+        if threads <= 1 || height < 32 {
+            return (0..height).map(f).collect();
         }
-        handles
-            .into_iter()
-            .enumerate()
-            .map(|(chunk_idx, h)| {
-                h.join().unwrap_or_else(|_| {
-                    let start = chunk_idx * rows_per_chunk;
-                    let end = (start + rows_per_chunk).min(height);
-                    (start..end).map(f_ref).collect::<Vec<T>>()
+        let rows_per_chunk = height.div_ceil(threads);
+        let f_ref = &f;
+        let chunks: Vec<Vec<T>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(threads);
+            for chunk_idx in 0..threads {
+                let start = chunk_idx * rows_per_chunk;
+                if start >= height {
+                    break;
+                }
+                let end = (start + rows_per_chunk).min(height);
+                handles.push(s.spawn(move || (start..end).map(f_ref).collect::<Vec<T>>()));
+            }
+            handles
+                .into_iter()
+                .enumerate()
+                .map(|(chunk_idx, h)| {
+                    h.join().unwrap_or_else(|_| {
+                        let start = chunk_idx * rows_per_chunk;
+                        let end = (start + rows_per_chunk).min(height);
+                        (start..end).map(f_ref).collect::<Vec<T>>()
+                    })
                 })
-            })
-            .collect()
-    });
-    let mut out = Vec::with_capacity(height);
-    for mut c in chunks {
-        out.append(&mut c);
+                .collect()
+        });
+        let mut out = Vec::with_capacity(height);
+        for mut c in chunks {
+            out.append(&mut c);
+        }
+        out
     }
-    out
 }
 
 #[cfg(test)]
