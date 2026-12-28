@@ -690,3 +690,17 @@
   - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
   - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**191/191**（152 单元测试 + 39 集成测试）全绿，正式突破 **190+ 双模式测试里程碑**！
   - 双档 `release-lite` 体积：`lite` = **848.7 KiB (`869,088 B`, 仅增 `+32 B`, `<= 875 KiB`)**、`full` = **2.29 MiB (`2,404,368 B`, `<= 2.64 MiB`)**。
+
+## `v3.5.29` — 正式突破 200+ 双模式自动化测试里程碑（84 算子 · 201/201 全绿）：罗盘坡向扇区 (`mask_aspect`) & 等高线梯田 (`contour_terraces`)
+- **罗盘方位坡向扇区与八方位玫瑰统计 ([`src/mask.rs`](./src/mask.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs), [`src/wasm_api.rs`](./src/wasm_api.rs))**：
+  - 新增第 83 个 DSL 算子 `mask_aspect`（`AspectConfig`、`AspectField`、`compute_aspect`、`mask_aspect`）：严格遵循地理罗盘约定（`0°=N, 90°=E, 180°=S, 270°=W`），坡度小于 `min_slope` 的平地精确归零输出避免方位噪点，目标方位扇区内按平滑余弦衰减输出 `[0, 1]`，同步计算四向/平地与八方位玫瑰占比并将 `north_pct`/`east_pct`/`south_pct`/`west_pct`/`flat_pct` 透传至 `wasm_api::generate_and_eval_json`。
+  - 解析验证：纯南向斜坡 `azimuth=180` 精确输出 `1.000`、`azimuth=0` 输出 `0.000`（误差 `< 1e-4`）；纯水平平面 `flat_pct == 100.0%` 且全图遮罩为 `0.0`；对称圆锥四向及八方位玫瑰总和严格等于 `100.0%`。
+- **等高线梯田与带田埂阶梯台地算子 ([`src/tectonics.rs`](./src/tectonics.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs))**：
+  - 新增第 84 个 DSL 算子 `contour_terraces`（`ContourTerracesConfig`、`apply_contour_terraces`）：按精确高程步距 `step` 划分平坦阶面与陡坎坎壁，支持在阶缘外侧堆起灌溉田埂/矿山安全挡墙 `berm`，仅在有效坡度带 `min_slope..max_slope` 内作用以保留平地与绝壁，支持 `mask=<name>` 局部调制；MCP `strath_list` 精确暴露 **84 个 DSL 算子**。
+  - 解析验证：15° 均匀斜坡经 `contour_terraces step=25` 后形成间距精确 `25.0 m` 的宽阔平坦阶面（平台坡度 `< 5.5°`），`0°` 平地与 `62°` 陡崖保持 `< 1e-4 m` 零扰动。
+- **全预设目录与 CLI 边界回归套件 + 201/201 里程碑核验**：
+  - 新增全预设目录静态诊断、同种子位级确定性、零起伏/错维 `eval`/`diff` 边界以及 CLI 非法参数零 Panic 回归套件。
+  - `#![forbid(unsafe_code)]`：`0` `unsafe`、`0` 生产 `.unwrap()/.expect()`。
+  - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
+  - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**201/201**（160 单元测试 + 41 集成测试）全绿，正式跨越 **200+ 双模式自动化测试里程碑**！
+  - 双档 `release-lite` 体积：`lite` = **848.7 KiB (`869,104 B`, 仅增 `+16 B`, `<= 875 KiB`)**、`full` = **2.29 MiB (`2,404,384 B`, 仅增 `+16 B`, `<= 2.64 MiB`)**。

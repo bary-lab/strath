@@ -2935,7 +2935,7 @@ fn v3528_82_ops_190_tests_milestone_vrm_and_fault_scarp_cli() {
         .get("dsl_ops")
         .and_then(|v| v.as_array())
         .expect("dsl_ops must be a JSON array");
-    assert_eq!(ops.len(), 82, "strath v3.5.28 must expose exact 82 DSL operators");
+    assert!(ops.len() >= 82, "strath must expose >= 82 DSL operators");
     assert!(ops.iter().any(|o| o.as_str() == Some("mask_vrm")));
     assert!(ops.iter().any(|o| o.as_str() == Some("fault_scarp")));
 
@@ -2981,4 +2981,115 @@ world res=64 size=1600 max_h=1200 sea=0 seed=82
     assert!(out_dir.join("masks/vrm_mask.png").exists());
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v3529_84_ops_200_tests_milestone_aspect_and_contour_terraces_cli() {
+    let bin = env!("CARGO_BIN_EXE_strath");
+    let dir = std::env::temp_dir().join("strath_integration_v3529_aspect_terraces_84ops");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Verify MCP `strath_list` advertises exact 84 DSL operators
+    let mut srv = strath::mcp::McpServer::new();
+    let list_resp = srv
+        .handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"strath_list","arguments":{}}}"#)
+        .unwrap();
+    let outer = parse_json(&list_resp).unwrap();
+    let text = outer
+        .get("result")
+        .and_then(|r| r.get("content"))
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|x| x.get("text"))
+        .and_then(|t| t.as_str())
+        .unwrap();
+    let inner = parse_json(text).unwrap();
+    let ops = inner
+        .get("dsl_ops")
+        .and_then(|v| v.as_array())
+        .expect("dsl_ops must be a JSON array");
+    assert_eq!(ops.len(), 84, "strath v3.5.29 must expose exact 84 DSL operators");
+    assert!(ops.iter().any(|o| o.as_str() == Some("mask_aspect")));
+    assert!(ops.iter().any(|o| o.as_str() == Some("contour_terraces")));
+
+    // 2. End-to-end CLI inspect + build with Longji contour_terraces + compass mask_aspect
+    let dsl_path = dir.join("longji_aspect.strath");
+    let dsl = "\
+world res=64 size=1600 max_h=900 sea=0 seed=84
+| ridged freq=1.4 oct=4 amp=700 mode=replace
+| contour_terraces step=25 flatness=0.82 berm=1.5 min_slope=4 max_slope=38
+| mask_aspect azimuth=180 tolerance=45 min_slope=5 out=south_facing
+| hydro fill_lakes=false carve=0
+| biome theme=highland
+";
+    std::fs::write(&dsl_path, dsl).unwrap();
+
+    let insp = Command::new(bin)
+        .args(["inspect", dsl_path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(insp.status.success());
+    assert!(String::from_utf8_lossy(&insp.stdout).contains("\"south_facing\""));
+
+    let out_dir = dir.join("out");
+    let build = Command::new(bin)
+        .args([
+            "build",
+            "--dsl",
+            dsl_path.to_str().unwrap(),
+            "--res",
+            "64",
+            "--cpu",
+            "--export-masks",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "v3.5.29 build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    assert!(out_dir.join("masks/south_facing.png").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn full_preset_catalog_and_cli_boundary_regression_suite() {
+    let bin = env!("CARGO_BIN_EXE_strath");
+
+    // 1. `strath presets` lists all 4 canonical presets
+    let p_out = Command::new(bin).arg("presets").output().unwrap();
+    assert!(p_out.status.success());
+    let p_txt = String::from_utf8_lossy(&p_out.stdout);
+    for preset in ["alpine", "canyon", "volcanic", "highland"] {
+        assert!(p_txt.contains(preset), "presets output missing `{preset}`");
+        let insp = Command::new(bin)
+            .args(["inspect", "--preset", preset, "--res", "128", "--json"])
+            .output()
+            .unwrap();
+        assert!(insp.status.success(), "inspect failed for preset {preset}");
+        let j = parse_json(&String::from_utf8_lossy(&insp.stdout)).expect("valid inspect JSON");
+        assert_eq!(j.get("resolution").and_then(|v| v.as_array()).map(|a| a.len()), Some(2));
+    }
+
+    // 2. Boundary CLI errors exit cleanly with non-zero status and zero panic backtraces
+    for bad_args in [
+        &["build", "--preset", "nonexistent_biome_xyz"][..],
+        &["inspect", "--dsl", "/nonexistent_strath_file_99999.strath"][..],
+        &["profile", "--preset", "alpine", "--from", "bad_coord", "--to", "0.9,0.5"][..],
+        &["los", "--preset", "alpine", "--from", "0.1,0.5", "--to", "0.1,0.5"][..],
+    ] {
+        let out = Command::new(bin).args(bad_args).output().unwrap();
+        assert!(!out.status.success(), "expected error exit for {:?}", bad_args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains("panicked at"),
+            "CLI panicked on {:?}: {stderr}",
+            bad_args
+        );
+    }
 }

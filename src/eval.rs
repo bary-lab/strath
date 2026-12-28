@@ -1539,4 +1539,27 @@ mod tests {
         assert!(j.contains("\"optical_clear\": false"));
         assert!(j.contains("\"fresnel_60_clear\": false"));
     }
+
+    #[test]
+    fn eval_and_diff_handle_edge_cases_flat_zero_relief_and_identical_fields() {
+        let scale = WorldScale::default();
+        let mut flat = HeightField::new(32, 32, scale);
+        flat.bedrock.fill(100.0);
+
+        // Eval on zero-relief flat plane must be finite & zero NaN/spikes
+        let rep = evaluate_terrain(&flat);
+        assert_eq!(rep.non_finite_count, 0);
+        assert_eq!(rep.spike_count, 0);
+        assert!(rep.hypsometric_integral.is_finite());
+
+        // Diff of identical fields yields exact 0 cut, 0 fill, 0 RMSE
+        let same = compute_terrain_diff(&flat, &flat).unwrap();
+        assert_eq!(same.cut_volume_m3, 0.0);
+        assert_eq!(same.fill_volume_m3, 0.0);
+        assert_eq!(same.rmse_elevation_m, 0.0);
+
+        // Mismatched dimensions must return clean Err without panicking
+        let other = HeightField::new(16, 16, scale);
+        assert!(compute_terrain_diff(&flat, &other).is_err());
+    }
 }

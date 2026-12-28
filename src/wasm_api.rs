@@ -186,6 +186,13 @@ pub fn generate_and_eval_json(
         ),
         None => "null".to_string(),
     };
+    let aspect_json = match &pkg.aspect {
+        Some(a) => format!(
+            "{{\"north_pct\":{:.2},\"east_pct\":{:.2},\"south_pct\":{:.2},\"west_pct\":{:.2},\"flat_pct\":{:.2}}}",
+            a.north_pct, a.east_pct, a.south_pct, a.west_pct, a.flat_pct
+        ),
+        None => "null".to_string(),
+    };
     let lava_json: Vec<String> = pkg
         .lava_flows
         .iter()
@@ -276,6 +283,7 @@ pub fn generate_and_eval_json(
             "  \"avalanche\": {},\n",
             "  \"spi\": {},\n",
             "  \"vrm\": {},\n",
+            "  \"aspect\": {},\n",
             "  \"lava_flows\": [{}],\n",
             "  \"eval\": {}\n",
             "}}"
@@ -312,6 +320,7 @@ pub fn generate_and_eval_json(
         av_json,
         spi_json,
         vrm_json,
+        aspect_json,
         lava_json.join(","),
         eval.to_json()
     ))
@@ -1031,5 +1040,26 @@ world res=64 size=1600 max_h=1200 sea=0 seed=82
         let v = parsed.get("vrm").expect("vrm telemetry must exist");
         assert!(v.get("mean_vrm").and_then(JsonVal::as_f64).unwrap_or(0.0) > 0.005);
         assert!(v.get("max_vrm").and_then(JsonVal::as_f64).unwrap_or(0.0) > 0.04);
+    }
+
+    #[test]
+    fn wasm_api_supports_compass_aspect_and_contour_terraces() {
+        let dsl = "\
+world res=64 size=1600 max_h=900 sea=0 seed=84
+| ridged freq=1.4 oct=4 amp=700 mode=replace
+| contour_terraces step=25 flatness=0.82 berm=1.5 min_slope=4 max_slope=38
+| mask_aspect azimuth=180 tolerance=45 min_slope=5 out=south_aspect
+| hydro fill_lakes=false carve=0
+| biome theme=highland
+";
+        let out = generate_and_eval_json(dsl, 64, None).unwrap();
+        let parsed = parse_json(&out).unwrap();
+        let asp = parsed.get("aspect").expect("aspect telemetry must exist");
+        let sum = asp.get("north_pct").and_then(JsonVal::as_f64).unwrap_or(0.0)
+            + asp.get("east_pct").and_then(JsonVal::as_f64).unwrap_or(0.0)
+            + asp.get("south_pct").and_then(JsonVal::as_f64).unwrap_or(0.0)
+            + asp.get("west_pct").and_then(JsonVal::as_f64).unwrap_or(0.0)
+            + asp.get("flat_pct").and_then(JsonVal::as_f64).unwrap_or(0.0);
+        assert!((sum - 100.0).abs() < 0.2, "aspect pct sum must be ~100%, got {sum}");
     }
 }

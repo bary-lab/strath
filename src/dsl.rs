@@ -34,31 +34,33 @@ use crate::level::{
     route_road,
 };
 use crate::mask::{
-    AvalancheConfig, AvalancheField, CurvatureKind, CurvatureMode, CurvatureZtConfig,
-    CurvatureZtField, FloodConfig, FloodField, FloodMode, GeomorphonConfig, HillshadeConfig,
-    HillshadeField, HillshadeMode, InsolationConfig, InsolationField, LandslideConfig,
-    MaskCombineOp, MaskRegister, MultiViewshedConfig, MultiViewshedField, MultiViewshedMode,
-    OpennessConfig, OpennessField, OpennessMode, RusleConfig, RusleField, SnowDriftConfig,
-    SolarSeason, SpiConfig, SpiField, StreamDistanceConfig, StreamDistanceField,
+    AspectConfig, AspectField, AvalancheConfig, AvalancheField, CurvatureKind, CurvatureMode,
+    CurvatureZtConfig, CurvatureZtField, FloodConfig, FloodField, FloodMode, GeomorphonConfig,
+    HillshadeConfig, HillshadeField, HillshadeMode, InsolationConfig, InsolationField,
+    LandslideConfig, MaskCombineOp, MaskRegister, MultiViewshedConfig, MultiViewshedField,
+    MultiViewshedMode, OpennessConfig, OpennessField, OpennessMode, RusleConfig, RusleField,
+    SnowDriftConfig, SolarSeason, SpiConfig, SpiField, StreamDistanceConfig, StreamDistanceField,
     SuitabilityConfig, SuitabilityField, SvfConfig, SvfField, TpiConfig, TpiField, TpiMode,
     TwiConfig, TwiField, ViewshedConfig, VrmConfig, VrmField, WildfireConfig, WildfireField,
-    WindExposureConfig, WindExposureField, apply_hardness_mask, mask_avalanche, mask_blur,
-    mask_cavity, mask_combine, mask_curvature, mask_curvature_zt, mask_distance_to_stream,
-    mask_flood, mask_flow, mask_height, mask_hillshade, mask_insolation_with_config,
-    mask_landform, mask_landslide, mask_openness, mask_slope, mask_snow_drift, mask_soil_erosion,
-    mask_spi, mask_suitability, mask_svf, mask_tpi, mask_twi, mask_viewshed, mask_viewshed_multi,
-    mask_vrm, mask_watershed, mask_wildfire, mask_wind_exposure,
+    WindExposureConfig, WindExposureField, apply_hardness_mask, mask_aspect, mask_avalanche,
+    mask_blur, mask_cavity, mask_combine, mask_curvature, mask_curvature_zt,
+    mask_distance_to_stream, mask_flood, mask_flow, mask_height, mask_hillshade,
+    mask_insolation_with_config, mask_landform, mask_landslide, mask_openness, mask_slope,
+    mask_snow_drift, mask_soil_erosion, mask_spi, mask_suitability, mask_svf, mask_tpi, mask_twi,
+    mask_viewshed, mask_viewshed_multi, mask_vrm, mask_watershed, mask_wildfire,
+    mask_wind_exposure,
 };
 use crate::noise::FractalParams;
 use crate::tectonics::{
-    BadlandsConfig, BlendMode, CanyonMeanderConfig, FaultScarpConfig, ImpactCraterConfig,
-    KarstConfig, LavaFlowConfig, LavaFlowResult, LochConfig, MesaStrataConfig, SandDunesConfig,
-    StrataConfig, StratovolcanoConfig, TectonicConfig, VolcanoConfig, apply_badlands,
-    apply_canyon_meander, apply_canyon_river_ribbon, apply_domain_warp, apply_fault_scarp,
-    apply_fbm, apply_glacial_valley, apply_highland_escarpment, apply_impact_crater,
-    apply_island_archipelago, apply_karst_dissolve, apply_lava_flow, apply_mesa_strata,
-    apply_ridged, apply_river_or_loch_basin, apply_sand_dunes, apply_strata_terrace,
-    apply_stratovolcano, apply_swiss, apply_tectonic_voronoi, apply_volcano_caldera,
+    BadlandsConfig, BlendMode, CanyonMeanderConfig, ContourTerracesConfig, FaultScarpConfig,
+    ImpactCraterConfig, KarstConfig, LavaFlowConfig, LavaFlowResult, LochConfig, MesaStrataConfig,
+    SandDunesConfig, StrataConfig, StratovolcanoConfig, TectonicConfig, VolcanoConfig,
+    apply_badlands, apply_canyon_meander, apply_canyon_river_ribbon, apply_contour_terraces,
+    apply_domain_warp, apply_fault_scarp, apply_fbm, apply_glacial_valley,
+    apply_highland_escarpment, apply_impact_crater, apply_island_archipelago, apply_karst_dissolve,
+    apply_lava_flow, apply_mesa_strata, apply_ridged, apply_river_or_loch_basin, apply_sand_dunes,
+    apply_strata_terrace, apply_stratovolcano, apply_swiss, apply_tectonic_voronoi,
+    apply_volcano_caldera,
 };
 use crate::volumetric::{ArchConfig, CaveConfig, OverhangCliffConfig, VolumetricFeature};
 use std::collections::HashMap;
@@ -157,6 +159,8 @@ pub struct TerrainPackage {
     pub spi: Option<SpiField>,
     /// Optional Sappington et al. (2007) 3D Vector Ruggedness Measure (`mask_vrm`) metrics.
     pub vrm: Option<VrmField>,
+    /// Optional compass aspect sector & 8-direction rose distribution (`mask_aspect`) metrics.
+    pub aspect: Option<AspectField>,
     /// Terrain-routed viscous basalt lava flows (`lava_flow`) telemetry.
     pub lava_flows: Vec<LavaFlowResult>,
     pub theme: BiomeTheme,
@@ -602,6 +606,7 @@ pub fn execute_pipeline(
     let mut avalanche: Option<AvalancheField> = None;
     let mut spi: Option<SpiField> = None;
     let mut vrm: Option<VrmField> = None;
+    let mut aspect: Option<AspectField> = None;
     let mut lava_flows: Vec<LavaFlowResult> = Vec::new();
     let mut used_gpu = false;
     let mut stage_timings_ms = Vec::new();
@@ -760,6 +765,7 @@ pub fn execute_pipeline(
                 | "karst_dissolve"
                 | "badlands"
                 | "fault_scarp"
+                | "contour_terraces"
                 | "coastal_erosion"
                 | "glacial_carve"
                 | "river_meander"
@@ -1173,6 +1179,18 @@ pub fn execute_pipeline(
                 let (m, vfield) = mask_vrm(&hf, cfg);
                 masks.insert(out_name, m);
                 vrm = Some(vfield);
+            }
+            "mask_aspect" => {
+                let out_name = arg_out(&st.args, "aspect_mask");
+                let d = AspectConfig::default();
+                let cfg = AspectConfig {
+                    azimuth_deg: get_f32(&st.args, "azimuth", d.azimuth_deg),
+                    tolerance_deg: get_f32(&st.args, "tolerance", d.tolerance_deg),
+                    min_slope_deg: get_f32(&st.args, "min_slope", d.min_slope_deg),
+                };
+                let (m, afield) = mask_aspect(&hf, cfg);
+                masks.insert(out_name, m);
+                aspect = Some(afield);
             }
             "mask_combine" => {
                 let a_name = req_arg(&st.args, "a", "mask_combine")?;
@@ -1855,6 +1873,17 @@ pub fn execute_pipeline(
                 };
                 apply_fault_scarp(&mut hf, cfg);
             }
+            "contour_terraces" => {
+                let d = ContourTerracesConfig::default();
+                let cfg = ContourTerracesConfig {
+                    step_m: get_f32(&st.args, "step", d.step_m),
+                    flatness: get_f32(&st.args, "flatness", d.flatness),
+                    berm_m: get_f32(&st.args, "berm", d.berm_m),
+                    min_slope_deg: get_f32(&st.args, "min_slope", d.min_slope_deg),
+                    max_slope_deg: get_f32(&st.args, "max_slope", d.max_slope_deg),
+                };
+                apply_contour_terraces(&mut hf, cfg);
+            }
             other => {
                 return Err(format!("unknown DSL stage `{other}`"));
             }
@@ -1917,6 +1946,7 @@ pub fn execute_pipeline(
         avalanche,
         spi,
         vrm,
+        aspect,
         lava_flows,
         theme,
         backend_name: format!("{} ({})", dev.name, dev.backend),
@@ -2105,6 +2135,7 @@ pub fn inspect_pipeline(pipeline: &Pipeline, res_override: Option<usize>) -> Pip
             "mask_avalanche" => Some("avalanche_mask"),
             "mask_spi" => Some("spi_mask"),
             "mask_vrm" => Some("vrm_mask"),
+            "mask_aspect" => Some("aspect_mask"),
             _ => None,
         };
         if let Some(def_out) = default_mask_out {
@@ -2530,5 +2561,40 @@ world res=64 size=1280 max_h=800 sea=0 seed=70
         assert!(rep.throughput_mpix_s > 0.0 && rep.total_ms > 0.0);
         let j = rep.to_json();
         assert!(j.contains("\"throughput_mpix_s\":") && j.contains("\"mask_svf\""));
+    }
+
+    #[test]
+    fn all_presets_inspect_with_zero_unresolved_masks_and_positive_ram_estimates() {
+        assert_eq!(preset_names().len(), 4);
+        for &name in preset_names() {
+            let src = preset_dsl(name, 256, Some(42)).expect("preset must resolve");
+            let pipe = parse_dsl(&src).expect("preset must parse");
+            let rep = inspect_pipeline(&pipe, Some(256));
+            assert_eq!(rep.resolution, 256);
+            assert!(rep.stage_count >= 5, "preset {name} too few stages");
+            assert!(rep.approx_tokens < 320, "preset {name} exceeded concise token budget");
+            assert!(rep.unresolved_masks.is_empty(), "preset {name} had unresolved masks");
+            assert!(rep.est_host_ram_mb > 1.0 && rep.est_gpu_vram_mb > 0.0);
+        }
+    }
+
+    #[test]
+    fn dsl_preset_determinism_same_seed_bit_identical_different_seed_distinct() {
+        let dsl_a = "\
+world res=48 size=1280 max_h=900 sea=0 seed=101
+| ridged freq=1.6 oct=4 amp=700 mode=replace
+| contour_terraces step=25 flatness=0.80 berm=1.2
+| hydro fill_lakes=false carve=0
+| biome theme=alpine
+";
+        let dsl_b = dsl_a.replace("seed=101", "seed=202");
+        let p_a = parse_dsl(dsl_a).unwrap();
+        let p_b = parse_dsl(&dsl_b).unwrap();
+        let r1 = execute_pipeline(&p_a, ComputeBackend::Cpu, Some(48)).unwrap();
+        let r2 = execute_pipeline(&p_a, ComputeBackend::Cpu, Some(48)).unwrap();
+        let r3 = execute_pipeline(&p_b, ComputeBackend::Cpu, Some(48)).unwrap();
+        assert_eq!(r1.field.bedrock, r2.field.bedrock);
+        assert_eq!(r1.field.sediment, r2.field.sediment);
+        assert_ne!(r1.field.bedrock, r3.field.bedrock);
     }
 }

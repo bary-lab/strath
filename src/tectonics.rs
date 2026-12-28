@@ -2240,6 +2240,118 @@ pub fn apply_fault_scarp(hf: &mut HeightField, cfg: FaultScarpConfig) {
     hf.hardness = new_hard;
 }
 
+/// Configuration for contour agricultural rice terraces & open-pit mine benches (`contour_terraces`).
+#[derive(Debug, Clone, Copy)]
+pub struct ContourTerracesConfig {
+    /// Vertical elevation step between successive terrace benches in meters (default `25.0`).
+    pub step_m: f32,
+    /// Bench tread flatness in `[0.0, 0.99]` (`0.82` = wide flat treads & crisp riser walls).
+    pub flatness: f32,
+    /// Raised outer-edge irrigation bund / safety berm height in meters (default `1.5`).
+    pub berm_m: f32,
+    /// Minimum local slope in degrees where terracing engages (preserves valley flats; default `4.0`).
+    pub min_slope_deg: f32,
+    /// Maximum local slope in degrees where terracing engages (preserves sheer cliffs; default `38.0`).
+    pub max_slope_deg: f32,
+}
+
+impl Default for ContourTerracesConfig {
+    fn default() -> Self {
+        Self {
+            step_m: 25.0,
+            flatness: 0.82,
+            berm_m: 1.5,
+            min_slope_deg: 4.0,
+            max_slope_deg: 38.0,
+        }
+    }
+}
+
+/// Sculpted contour agricultural terraces (Longji / Bali rice paddies) or open-pit mine benches:
+/// quantizes elevations into crisp `step_m` flat treads with optional outer-lip retention berms,
+/// active strictly within `[min_slope_deg..max_slope_deg]` to preserve flats and sheer rock cliffs.
+#[inline(never)]
+pub fn apply_contour_terraces(hf: &mut HeightField, cfg: ContourTerracesConfig) {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    if w < 3 || h < 3 || !cfg.step_m.is_finite() || cfg.step_m < 0.5 {
+        return;
+    }
+
+    let step = cfg.step_m.clamp(0.5, 500.0);
+    let flat = cfg.flatness.clamp(0.0, 0.99);
+    let berm = cfg.berm_m.clamp(0.0, step * 0.35);
+    let min_s = cfg.min_slope_deg.clamp(0.0, 80.0);
+    let max_s = cfg.max_slope_deg.clamp(min_s + 1.0, 88.0);
+    let sea = hf.scale.sea_level_m;
+    let heights = hf.combined_heights();
+    let tread = (0.20 + 0.68 * flat).clamp(0.20, 0.88);
+    let tread_slope = (1.0 - flat) * 0.30;
+
+    let mut deltas = vec![0.0f32; n];
+    for y in 0..h {
+        let row_off = y * w;
+        for x in 0..w {
+            let i = row_off + x;
+            let z = heights[i];
+            if !z.is_finite() || z <= sea {
+                continue;
+            }
+            let s_deg = hf.slope_rad(x, y).to_degrees();
+            if s_deg <= min_s * 0.5 || s_deg >= max_s + 6.0 {
+                continue;
+            }
+            let lo_env = if min_s > 1e-3 {
+                smoothstep(min_s * 0.5, min_s + 1.5, s_deg)
+            } else {
+                1.0
+            };
+            let hi_env = 1.0 - smoothstep((max_s - 2.0).max(min_s), max_s + 4.0, s_deg);
+            let env = (lo_env * hi_env).clamp(0.0, 1.0);
+            if env <= 1e-4 {
+                continue;
+            }
+
+            let u = z / step;
+            let k = u.floor();
+            let f = u - k;
+            let f_base = if f < tread {
+                f * tread_slope
+            } else {
+                let t = smoothstep(tread, 1.0, f);
+                tread * tread_slope + (1.0 - tread * tread_slope) * t
+            };
+
+            // Optional outer-rim retention bund peaking near the lower edge of the bench tread
+            let berm_add = if berm > 1e-4 && f > 0.02 && f < 0.28 {
+                let p = ((f - 0.02) / 0.26).clamp(0.0, 1.0);
+                let s = (p * std::f32::consts::PI).sin();
+                berm * s * s
+            } else {
+                0.0
+            };
+
+            let z_terr = (k + f_base) * step + berm_add;
+            deltas[i] = (z_terr - z) * env;
+        }
+    }
+
+    for (i, &dz) in deltas.iter().enumerate() {
+        if dz.abs() <= 1e-5 {
+            continue;
+        }
+        if dz > 0.0 {
+            hf.sediment[i] += dz;
+        } else {
+            let cut = -dz;
+            let take_sed = hf.sediment[i].min(cut);
+            hf.sediment[i] -= take_sed;
+            hf.bedrock[i] -= cut - take_sed;
+        }
+    }
+}
+
 #[inline]
 pub fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
@@ -2940,5 +3052,99 @@ mod tests {
         let z_left = a.elevation(10, 38);
         let z_right = a.elevation(38, 10);
         assert!((z_left - z_right + 60.0).abs() < 0.2, "expected -60m reverse throw, got {:.2}", z_left - z_right);
+    }
+
+    #[test]
+    fn contour_terraces_creates_exact_step_benches_and_reduces_tread_slope() {
+        let scale = WorldScale {
+            world_size_m: 1280.0, // 129x129 => cell_m = 10m
+            max_elevation_m: 800.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        // Uniform ~15° ramp rising from 20m to 360m along +y
+        let mut ramp = HeightField::new(129, 129, scale);
+        for y in 0..129 {
+            for x in 0..129 {
+                let i = ramp.idx(x, y);
+                ramp.bedrock[i] = 20.0 + (y as f32) * 2.68; // tan(15°) = 0.268 => 2.68 m/cell
+            }
+        }
+        let mut clone_b = ramp.clone();
+        let cfg = ContourTerracesConfig {
+            step_m: 25.0,
+            flatness: 0.85,
+            berm_m: 1.5,
+            min_slope_deg: 4.0,
+            max_slope_deg: 38.0,
+        };
+        apply_contour_terraces(&mut ramp, cfg);
+        apply_contour_terraces(&mut clone_b, cfg);
+        assert_eq!(ramp.count_non_finite(), 0);
+        assert_eq!(ramp.bedrock, clone_b.bedrock);
+        assert_eq!(ramp.sediment, clone_b.sediment);
+
+        // Verify bench treads drop dramatically below the original 15° slope and sit at 25.0m steps
+        let mut flat_tread_cells = 0usize;
+        for y in 15..115 {
+            let s = ramp.slope_rad(64, y).to_degrees();
+            if s < 5.5 {
+                flat_tread_cells += 1;
+            }
+        }
+        assert!(
+            flat_tread_cells >= 40,
+            "expected wide flat terrace treads (<5.5°), got only {flat_tread_cells} rows"
+        );
+
+        // Sample two successive mid-tread benches separated by 25m of original ramp (~9.33 cells -> compare k=3 vs k=4)
+        let mut z_k3 = None;
+        let mut z_k4 = None;
+        for y in 10..120 {
+            let orig_z = 20.0 + (y as f32) * 2.68;
+            let f = (orig_z / 25.0).fract();
+            if (0.38..=0.62).contains(&f) {
+                let k = (orig_z / 25.0).floor() as i32;
+                if k == 3 && z_k3.is_none() {
+                    z_k3 = Some(ramp.elevation(64, y));
+                } else if k == 4 && z_k4.is_none() {
+                    z_k4 = Some(ramp.elevation(64, y));
+                }
+            }
+        }
+        let step_gap = z_k4.unwrap() - z_k3.unwrap();
+        assert!(
+            (step_gap - 25.0).abs() < 1.0,
+            "terrace bench vertical spacing must be ~25.0m, got {step_gap:.2}m"
+        );
+    }
+
+    #[test]
+    fn contour_terraces_respects_slope_band_preserving_flats_and_sheer_cliffs() {
+        let scale = WorldScale {
+            world_size_m: 1280.0,
+            max_elevation_m: 1500.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let cfg = ContourTerracesConfig::default();
+
+        // 1. 0° horizontal plateau (< min_slope=4°) must remain completely untouched
+        let mut flat = HeightField::new(33, 33, scale);
+        flat.bedrock.fill(112.5);
+        apply_contour_terraces(&mut flat, cfg);
+        assert!((flat.elevation(16, 16) - 112.5).abs() < 1e-4);
+
+        // 2. 62° sheer rock cliff (> max_slope=38°) must remain untouched
+        let mut cliff = HeightField::new(33, 33, scale);
+        for y in 0..33 {
+            for x in 0..33 {
+                let i = cliff.idx(x, y);
+                cliff.bedrock[i] = 100.0 + (y as f32) * 75.0; // tan 62° = 1.88 * 40m = 75m/cell
+            }
+        }
+        let before = cliff.combined_heights();
+        apply_contour_terraces(&mut cliff, cfg);
+        assert!((cliff.elevation(16, 16) - before[16 * 33 + 16]).abs() < 1e-4);
     }
 }

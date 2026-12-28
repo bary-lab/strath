@@ -4815,6 +4815,161 @@ pub fn mask_vrm(hf: &HeightField, cfg: VrmConfig) -> (MaskField, VrmField) {
     (mask, field)
 }
 
+/// Configuration for compass aspect sector selection & 8-direction rose statistics (`mask_aspect`).
+///
+/// Uses geographic compass convention (`0° = N (-y)`, `90° = E (+x)`, `180° = S (+y)`, `270° = W (-x)`).
+#[derive(Debug, Clone, Copy)]
+pub struct AspectConfig {
+    /// Target downslope compass azimuth in degrees clockwise from North (`0..360`, default `180.0` = South).
+    pub azimuth_deg: f32,
+    /// Angular half-width tolerance in degrees (`1..=180`, default `45.0`); smooth cosine falloff to `0.0`.
+    pub tolerance_deg: f32,
+    /// Minimum slope angle in degrees (default `5.0`); gentler cells classify as flat (`mask = 0.0`).
+    pub min_slope_deg: f32,
+}
+
+impl Default for AspectConfig {
+    fn default() -> Self {
+        Self {
+            azimuth_deg: 180.0,
+            tolerance_deg: 45.0,
+            min_slope_deg: 5.0,
+        }
+    }
+}
+
+/// Compass aspect azimuth map & 4-cardinal + 8-octant rose distribution statistics.
+#[derive(Debug, Clone)]
+pub struct AspectField {
+    pub width: usize,
+    pub height: usize,
+    /// Downslope compass azimuth in `[0.0, 360.0)` degrees clockwise from North, or `-1.0` on flats.
+    pub aspect_deg: Vec<f32>,
+    /// Percentage of cells facing North `[315°, 45°)`.
+    pub north_pct: f32,
+    /// Percentage of cells facing East `[45°, 135°)`.
+    pub east_pct: f32,
+    /// Percentage of cells facing South `[135°, 225°)`.
+    pub south_pct: f32,
+    /// Percentage of cells facing West `[225°, 315°)`.
+    pub west_pct: f32,
+    /// Percentage of cells below `min_slope_deg` (undefined flat aspect).
+    pub flat_pct: f32,
+    /// 8-octant compass rose percentages `[N, NE, E, SE, S, SW, W, NW]`.
+    pub octants_pct: [f32; 8],
+}
+
+/// Computes downslope geographic compass aspect (`0°=N, 90°=E, 180°=S, 270°=W`) and cardinal/octant
+/// rose distribution statistics, classifying cells gentler than `cfg.min_slope_deg` as flat (`-1.0`).
+#[inline(never)]
+pub fn compute_aspect(hf: &HeightField, cfg: AspectConfig) -> AspectField {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    if w < 2 || h < 2 {
+        return AspectField {
+            width: w,
+            height: h,
+            aspect_deg: vec![-1.0; n],
+            north_pct: 0.0,
+            east_pct: 0.0,
+            south_pct: 0.0,
+            west_pct: 0.0,
+            flat_pct: if n > 0 { 100.0 } else { 0.0 },
+            octants_pct: [0.0; 8],
+        };
+    }
+
+    let cell_m = hf.cell_size_m().max(0.25);
+    let min_tan = cfg.min_slope_deg.clamp(0.0, 85.0).to_radians().tan();
+    let heights = hf.combined_heights();
+    let mut aspect_deg = vec![-1.0f32; n];
+    let mut card = [0usize; 4]; // N, E, S, W
+    let mut oct = [0usize; 8]; // N, NE, E, SE, S, SW, W, NW
+    let mut flat_c = 0usize;
+
+    for y in 0..h {
+        let y0 = y.saturating_sub(1);
+        let y1 = (y + 1).min(h - 1);
+        let dy_m = ((y1 - y0).max(1) as f32) * cell_m;
+        let row_off = y * w;
+        for x in 0..w {
+            let x0 = x.saturating_sub(1);
+            let x1 = (x + 1).min(w - 1);
+            let dx_m = ((x1 - x0).max(1) as f32) * cell_m;
+            let gx = (heights[row_off + x1] - heights[row_off + x0]) / dx_m;
+            let gy = (heights[y1 * w + x] - heights[y0 * w + x]) / dy_m;
+            let slope_tan = if gx.is_finite() && gy.is_finite() {
+                gx.hypot(gy)
+            } else {
+                0.0
+            };
+            if slope_tan < min_tan || slope_tan <= 1e-6 {
+                flat_c += 1;
+                continue;
+            }
+            // Downslope vector = (-gx, -gy); map convention: +x = East (90°), -y = North (0°), +y = South (180°)
+            let az = (-gx).atan2(gy).to_degrees().rem_euclid(360.0);
+            aspect_deg[row_off + x] = az;
+
+            let q = (((az + 45.0).rem_euclid(360.0)) / 90.0).floor() as usize;
+            card[q.min(3)] += 1;
+            let o = (((az + 22.5).rem_euclid(360.0)) / 45.0).floor() as usize;
+            oct[o.min(7)] += 1;
+        }
+    }
+
+    let inv = 100.0 / n as f32;
+    let mut octants_pct = [0.0f32; 8];
+    for (dst, &cnt) in octants_pct.iter_mut().zip(oct.iter()) {
+        *dst = cnt as f32 * inv;
+    }
+    AspectField {
+        width: w,
+        height: h,
+        aspect_deg,
+        north_pct: card[0] as f32 * inv,
+        east_pct: card[1] as f32 * inv,
+        south_pct: card[2] as f32 * inv,
+        west_pct: card[3] as f32 * inv,
+        flat_pct: flat_c as f32 * inv,
+        octants_pct,
+    }
+}
+
+/// Procedural selector computing a smooth cosine-attenuated `[0.0, 1.0]` compass aspect sector
+/// mask (`0.0` on flats below `min_slope_deg`) plus cardinal/octant rose statistics.
+pub fn mask_aspect(hf: &HeightField, cfg: AspectConfig) -> (MaskField, AspectField) {
+    let field = compute_aspect(hf, cfg);
+    let target = cfg.azimuth_deg.rem_euclid(360.0);
+    let tol = cfg.tolerance_deg.clamp(1.0, 180.0);
+    let values = field
+        .aspect_deg
+        .iter()
+        .map(|&az| {
+            if az < 0.0 {
+                0.0
+            } else {
+                let mut diff = (az - target).abs();
+                if diff > 180.0 {
+                    diff = 360.0 - diff;
+                }
+                if diff >= tol {
+                    0.0
+                } else {
+                    0.5 * (1.0 + (std::f32::consts::PI * diff / tol).cos())
+                }
+            }
+        })
+        .collect();
+    let mask = MaskField {
+        width: field.width,
+        height: field.height,
+        values,
+    };
+    (mask, field)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6646,5 +6801,75 @@ mod tests {
             v_broken.mean_vrm,
             v_broken.rugged_pct
         );
+    }
+
+    #[test]
+    fn aspect_matches_exact_cardinal_directions_and_classifies_flats() {
+        let scale = WorldScale {
+            world_size_m: 1280.0,
+            max_elevation_m: 1000.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+
+        // 1. Pure South-facing slope (high at North y=0, descending toward South +y => 180°)
+        let mut south = HeightField::new(33, 33, scale);
+        for y in 0..33 {
+            for x in 0..33 {
+                let i = south.idx(x, y);
+                south.bedrock[i] = 600.0 - y as f32 * 12.0; // ~16.7°
+            }
+        }
+        let (m_s, f_s) = mask_aspect(&south, AspectConfig { azimuth_deg: 180.0, tolerance_deg: 45.0, min_slope_deg: 5.0 });
+        let (m_n, _) = mask_aspect(&south, AspectConfig { azimuth_deg: 0.0, tolerance_deg: 45.0, min_slope_deg: 5.0 });
+        assert!((m_s.values[16 * 33 + 16] - 1.0).abs() < 1e-4, "South slope at az=180 must be 1.0");
+        assert!(m_n.values[16 * 33 + 16].abs() < 1e-4, "South slope at az=0 must be 0.0");
+        assert!((f_s.south_pct - 100.0).abs() < 1e-3 && f_s.flat_pct.abs() < 1e-3);
+
+        // 2. Pure East-facing slope (high at West x=0, descending toward East +x => 90°)
+        let mut east = HeightField::new(33, 33, scale);
+        for y in 0..33 {
+            for x in 0..33 {
+                let i = east.idx(x, y);
+                east.bedrock[i] = 600.0 - x as f32 * 12.0;
+            }
+        }
+        let (m_e, f_e) = mask_aspect(&east, AspectConfig { azimuth_deg: 90.0, tolerance_deg: 45.0, min_slope_deg: 5.0 });
+        assert!((m_e.values[16 * 33 + 16] - 1.0).abs() < 1e-4);
+        assert!((f_e.east_pct - 100.0).abs() < 1e-3);
+
+        // 3. Pure horizontal flat plane => flat_pct == 100.0% and all mask cells strictly 0.0
+        let mut flat = HeightField::new(33, 33, scale);
+        flat.bedrock.fill(250.0);
+        let (m_f, f_f) = mask_aspect(&flat, AspectConfig::default());
+        assert!((f_f.flat_pct - 100.0).abs() < 1e-4);
+        assert_eq!(m_f.range(), (0.0, 0.0));
+    }
+
+    #[test]
+    fn aspect_rose_distribution_sums_to_hundred_percent_on_radial_cone() {
+        let scale = WorldScale {
+            world_size_m: 1280.0,
+            max_elevation_m: 1000.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let mut cone = HeightField::new(65, 65, scale);
+        for y in 0..65 {
+            for x in 0..65 {
+                let r = ((x as f32 - 32.0).hypot(y as f32 - 32.0)) * 20.0;
+                let i = cone.idx(x, y);
+                cone.bedrock[i] = (800.0 - r * 0.45).max(50.0);
+            }
+        }
+        let f = compute_aspect(&cone, AspectConfig::default());
+        let card_sum = f.north_pct + f.east_pct + f.south_pct + f.west_pct + f.flat_pct;
+        let oct_sum: f32 = f.octants_pct.iter().sum::<f32>() + f.flat_pct;
+        assert!((card_sum - 100.0).abs() < 0.05, "cardinal + flat must sum to 100%, got {card_sum}");
+        assert!((oct_sum - 100.0).abs() < 0.05, "octants + flat must sum to 100%, got {oct_sum}");
+        // Symmetric radial cone must have balanced ~20-26% on each cardinal quadrant
+        for q in [f.north_pct, f.east_pct, f.south_pct, f.west_pct] {
+            assert!((18.0..=28.0).contains(&q), "cone quadrant aspect imbalanced: {q:.2}%");
+        }
     }
 }
