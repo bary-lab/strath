@@ -7,7 +7,7 @@
 use crate::dsl::{execute_pipeline, inspect_pipeline, parse_dsl, preset_dsl};
 use crate::eval::{compute_terrain_diff, evaluate_terrain};
 use crate::gpu::ComputeBackend;
-use crate::io::mesh::{build_rtin_lod_mesh, encode_glb_textured};
+use crate::io::mesh::{build_rtin_lod_mesh, encode_glb_textured, encode_web_tile_json};
 use crate::io::png::encode_rgb8_png;
 use crate::io::raster::{encode_albedo_png, encode_normal_map_png, encode_orm_png};
 use crate::json::escape_json_str;
@@ -150,6 +150,25 @@ pub fn export_textured_glb_bytes(
     Ok(encode_glb_textured(&mesh, &albedo, &normal, &orm))
 }
 
+/// Generates a terrain world in memory, builds a watertight RTIN LOD0 mesh, and returns a compact
+/// browser-ready quantized terrain tile JSON string (`u16` positions + indices + bbox + elevation).
+pub fn export_web_tile_json_str(
+    dsl_or_preset: &str,
+    resolution: usize,
+    lod_error_m: f32,
+) -> Result<String, String> {
+    if !lod_error_m.is_finite() || lod_error_m <= 0.0 {
+        return Err("`lod_error_m` must be finite and > 0".into());
+    }
+    let res = resolution.clamp(32, 4096);
+    let src = resolve_dsl_source(dsl_or_preset, res, None)?;
+    let pipe = parse_dsl(&src)?;
+    let pkg = execute_pipeline(&pipe, ComputeBackend::Auto, Some(res))?;
+    let mesh = build_rtin_lod_mesh(&pkg.field, lod_error_m, 513);
+    mesh.verify_watertight()?;
+    Ok(encode_web_tile_json(&mesh))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,6 +200,11 @@ mod tests {
         let glb = export_textured_glb_bytes(dsl_a, 64, 8.0).unwrap();
         assert_eq!(&glb[0..4], b"glTF");
         assert!(glb.len() > 1024);
+
+        let web_tile = export_web_tile_json_str(dsl_a, 64, 8.0).unwrap();
+        let wp = parse_json(&web_tile).unwrap();
+        assert_eq!(wp.get("format").and_then(JsonVal::as_str), Some("strath_web_tile_v1"));
+        assert!(wp.get("triangle_count").and_then(JsonVal::as_f64).unwrap_or(0.0) >= 8.0);
     }
 
     #[test]
@@ -192,5 +216,6 @@ mod tests {
         assert!(render_aerial_png_bytes("alpine", 64, 96, 64, Some("neon_disco")).is_err());
         assert!(export_textured_glb_bytes("alpine", 64, 0.0).is_err());
         assert!(export_textured_glb_bytes("alpine", 64, f32::NAN).is_err());
+        assert!(export_web_tile_json_str("alpine", 64, -1.0).is_err());
     }
 }

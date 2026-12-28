@@ -1037,3 +1037,35 @@ world res=64 size=2048 max_h=1200 sea=0 seed=100
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v357_landslide_hazard_dsl_and_quantized_web_tile_json() {
+    use strath::wasm_api::{export_web_tile_json_str, generate_and_eval_json, inspect_dsl_json};
+
+    let dsl = "\
+world res=64 size=2048 max_h=1800 sea=0 seed=57
+| ridged freq=1.8 oct=5 sharp=2.2 amp=1500 mode=replace
+| thermal iters=20 talus=32 rock=50
+| hydro fill_lakes=false
+| mask_landslide cohesion=4.0 friction_deg=32 wetness=0.5 out=hazard
+| biome theme=alpine
+| scatter min_dist=32 max=1500 mask=!hazard
+";
+    let insp = inspect_dsl_json(dsl, None).unwrap();
+    assert!(insp.contains("\"hazard\""));
+
+    let gen_json = generate_and_eval_json(dsl, 64, None).unwrap();
+    let gp = parse_json(&gen_json).unwrap();
+    assert_eq!(gp.get("status").and_then(|v| v.as_str()), Some("ok"));
+    assert_eq!(gp.get("masks").and_then(|v| v.as_f64()), Some(1.0));
+
+    let tile_json = export_web_tile_json_str(dsl, 64, 8.0).unwrap();
+    let tp = parse_json(&tile_json).expect("web tile JSON must parse cleanly");
+    assert_eq!(
+        tp.get("format").and_then(|v| v.as_str()),
+        Some("strath_web_tile_v1")
+    );
+    assert!(tp.get("positions_u16").is_some());
+    assert!(tp.get("indices").is_some());
+    assert!(tp.get("elevation_max_m").and_then(|v| v.as_f64()).unwrap_or(0.0) > 400.0);
+}

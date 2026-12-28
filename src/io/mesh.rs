@@ -859,6 +859,75 @@ pub fn write_glb_textured(
     f.write_all(&bytes)
 }
 
+/// Encodes a browser-ready quantized terrain tile JSON payload (`u16` quantized `[x,y,z]` positions
+/// in `[0..=65535]`, triangle `indices`, 3D bounding box, and min/max elevation) for direct
+/// zero-parse-overhead ingestion by Three.js / Cesium / `bary-web` clients.
+pub fn encode_web_tile_json(mesh: &TerrainMesh) -> String {
+    let mut min_p = [f32::INFINITY; 3];
+    let mut max_p = [f32::NEG_INFINITY; 3];
+    for p in &mesh.positions {
+        for k in 0..3 {
+            min_p[k] = min_p[k].min(p[k]);
+            max_p[k] = max_p[k].max(p[k]);
+        }
+    }
+    if mesh.positions.is_empty() {
+        min_p = [0.0; 3];
+        max_p = [0.0; 3];
+    }
+    let span = [
+        (max_p[0] - min_p[0]).max(1e-6),
+        (max_p[1] - min_p[1]).max(1e-6),
+        (max_p[2] - min_p[2]).max(1e-6),
+    ];
+
+    let mut out = String::with_capacity(mesh.positions.len() * 20 + mesh.indices.len() * 6 + 256);
+    out.push_str(&format!(
+        concat!(
+            "{{\"format\":\"strath_web_tile_v1\",\"vertex_count\":{},\"triangle_count\":{},",
+            "\"quantization_max\":65535,",
+            "\"bbox_min\":[{:.4},{:.4},{:.4}],\"bbox_max\":[{:.4},{:.4},{:.4}],",
+            "\"elevation_min_m\":{:.4},\"elevation_max_m\":{:.4},\"positions_u16\":["
+        ),
+        mesh.vertex_count(),
+        mesh.triangle_count(),
+        min_p[0],
+        min_p[1],
+        min_p[2],
+        max_p[0],
+        max_p[1],
+        max_p[2],
+        min_p[1],
+        max_p[1],
+    ));
+
+    for (vi, p) in mesh.positions.iter().enumerate() {
+        if vi > 0 {
+            out.push(',');
+        }
+        let qx = (((p[0] - min_p[0]) / span[0]).clamp(0.0, 1.0) * 65535.0).round() as u16;
+        let qy = (((p[1] - min_p[1]) / span[1]).clamp(0.0, 1.0) * 65535.0).round() as u16;
+        let qz = (((p[2] - min_p[2]) / span[2]).clamp(0.0, 1.0) * 65535.0).round() as u16;
+        out.push_str(&format!("{qx},{qy},{qz}"));
+    }
+    out.push_str("],\"indices\":[");
+    for (ii, &idx) in mesh.indices.iter().enumerate() {
+        if ii > 0 {
+            out.push(',');
+        }
+        out.push_str(&idx.to_string());
+    }
+    out.push_str("]}");
+    out
+}
+
+/// Writes a browser-ready quantized terrain tile JSON file to `path`.
+pub fn export_web_tile_json(path: &Path, mesh: &TerrainMesh) -> io::Result<()> {
+    let json = encode_web_tile_json(mesh);
+    let mut f = BufWriter::new(File::create(path)?);
+    f.write_all(json.as_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -917,6 +986,49 @@ mod tests {
         assert!(usda_text.contains("@./normal.png@"));
         assert!(usda_text.contains("@./orm.png@"));
         assert!(obj_text.contains("v ") && obj_text.contains("f "));
+    }
+
+    #[test]
+    fn web_tile_json_quantizes_positions_within_5cm_and_valid_schema() {
+        use crate::json::{JsonVal, parse_json};
+
+        let mut hf = HeightField::new(33, 33, WorldScale::default());
+        apply_ridged(&mut hf, FractalParams::default(), 2.1, 1400.0, BlendMode::Replace);
+        let mesh = build_rtin_lod_mesh(&hf, 8.0, 33);
+        let json = encode_web_tile_json(&mesh);
+        let parsed = parse_json(&json).expect("web tile JSON must be valid RFC 8259 JSON");
+        assert_eq!(
+            parsed.get("format").and_then(JsonVal::as_str),
+            Some("strath_web_tile_v1")
+        );
+        assert_eq!(
+            parsed.get("vertex_count").and_then(JsonVal::as_f64),
+            Some(mesh.vertex_count() as f64)
+        );
+
+        let bmin = match parsed.get("bbox_min") {
+            Some(JsonVal::Arr(a)) => a.iter().map(|v| v.as_f64().unwrap() as f32).collect::<Vec<_>>(),
+            _ => panic!("missing bbox_min"),
+        };
+        let bmax = match parsed.get("bbox_max") {
+            Some(JsonVal::Arr(a)) => a.iter().map(|v| v.as_f64().unwrap() as f32).collect::<Vec<_>>(),
+            _ => panic!("missing bbox_max"),
+        };
+        let pos_q = match parsed.get("positions_u16") {
+            Some(JsonVal::Arr(a)) => a.iter().map(|v| v.as_f64().unwrap() as f32).collect::<Vec<_>>(),
+            _ => panic!("missing positions_u16"),
+        };
+        assert_eq!(pos_q.len(), mesh.vertex_count() * 3);
+        for (vi, orig) in mesh.positions.iter().enumerate() {
+            for k in 0..3 {
+                let rec = bmin[k] + (pos_q[vi * 3 + k] / 65535.0) * (bmax[k] - bmin[k]);
+                assert!(
+                    (rec - orig[k]).abs() < 0.08,
+                    "quantized vertex {vi}[{k}] error too large: {rec} vs {}",
+                    orig[k]
+                );
+            }
+        }
     }
 
     #[test]

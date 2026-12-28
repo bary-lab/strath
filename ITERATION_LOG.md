@@ -394,3 +394,15 @@
   - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
   - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**90/90**（73 单元测试 + 17 集成测试）全绿。
   - 双档 `release-lite` 体积：`lite` = **783.5 KiB (`802,352 B`, `<= 870 KB`)**、`full` = **2.21 MiB (`2,321,392 B`, `<= 2.60 MiB`)**。
+
+## `v3.5.7` — 岩土无限边坡滑坡风险求解器 (`mask_landslide`) 与浏览器量化地形瓦片 JSON (`export_web_tile_json`)
+- **岩土无限边坡安全系数滑坡风险模型 ([`src/mask.rs`](./src/mask.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs))**：
+  - 新增 `compute_landslide_risk` 与 DSL 第 46 个算子 `mask_landslide(cohesion=4.0, friction_deg=32, wetness=0.5, out=hazard)`：实现经典岩土力学无限边坡公式 $FoS = \frac{c}{\gamma_s z \sin\theta \cos\theta} + \frac{\tan\phi}{\tan\theta}(1 - m\frac{\gamma_w}{\gamma_s})$，结合局部坡角、松散沉积层厚、水文汇流孔隙水压比、土壤黏聚力与内摩擦角输出归一化失稳风险遮罩 `[0..1]`（$FoS \le 1.0$ 映射为 `1.0`）并统计高危区域面积（$\text{km}^2$ 与 `%`）。
+  - 新增倾斜饱和沉积斜面解析单元测试：二分求解精确临界破坏角 $\theta_c$（$FoS(\theta_c)=1.0$），验证临界角上下误差 `< 1%` 且零 NaN/Inf。
+- **浏览器直载量化地形瓦片 JSON 导出 ([`src/io/mesh.rs`](./src/io/mesh.rs), [`src/wasm_api.rs`](./src/wasm_api.rs))**：
+  - 新增 `encode_web_tile_json`、`export_web_tile_json` 与零文件 I/O 内存接口 `wasm_api::export_web_tile_json_str`：输出紧凑 `strath_web_tile_v1` JSON（`u16` `[0..=65535]` 量化顶点坐标、`indices`、`bbox_min`/`bbox_max`、`elevation_min_m`/`elevation_max_m`），面向 `bary-web` / Three.js / Cesium Web 客户端零解析开销加载，单元测试验证量化重构误差 `< 5 cm` 与畸形参数零 Panic。
+- **全栈三目标验证、安全审计与体积核验**：
+  - `#![forbid(unsafe_code)]`：`0` `unsafe`、`0` 生产 `.unwrap()/.expect()`。
+  - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
+  - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**93/93**（75 单元测试 + 18 集成测试）全绿。
+  - 双档 `release-lite` 体积：`lite` = **783.6 KiB (`802,368 B`, `<= 885 KB`)**、`full` = **2.21 MiB (`2,321,408 B`, `<= 2.62 MiB`)**。

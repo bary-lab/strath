@@ -1028,6 +1028,165 @@ pub fn mask_viewshed(hf: &HeightField, cfg: ViewshedConfig) -> MaskField {
     }
 }
 
+/// Configuration for the geotechnical Infinite-Slope Landslide Factor-of-Safety model (`mask_landslide`).
+#[derive(Debug, Clone, Copy)]
+pub struct LandslideConfig {
+    /// Effective soil + root cohesion $c$ in kPa (default `4.0`).
+    pub cohesion_kpa: f32,
+    /// Soil internal friction angle $\phi$ in degrees (default `32.0`).
+    pub friction_deg: f32,
+    /// Baseline pore-water saturation ratio $m \in [0, 1]$ (default `0.5`).
+    pub wetness: f32,
+    /// Saturated soil unit weight $\gamma_s$ in kN/m³ (default `19.6`).
+    pub soil_unit_weight: f32,
+    /// Minimum weathered regolith depth $z$ in meters when `hf.sediment` is thin (default `0.5`).
+    pub min_depth_m: f32,
+}
+
+impl Default for LandslideConfig {
+    fn default() -> Self {
+        Self {
+            cohesion_kpa: 4.0,
+            friction_deg: 32.0,
+            wetness: 0.5,
+            soil_unit_weight: 19.6,
+            min_depth_m: 0.5,
+        }
+    }
+}
+
+/// Infinite-Slope geotechnical slope-stability & landslide hazard analysis field.
+#[derive(Debug, Clone)]
+pub struct LandslideField {
+    pub width: usize,
+    pub height: usize,
+    /// Geotechnical Factor of Safety ($FoS < 1.0$ indicates active failure / instability).
+    pub factor_of_safety: Vec<f32>,
+    /// Normalized instability hazard mask in `[0.0, 1.0]` (`1.0` where $FoS \le 1.0$).
+    pub hazard: Vec<f32>,
+    /// Count of unstable cells with $FoS < 1.0$.
+    pub high_risk_cells: usize,
+    /// Total unstable landslide area ($FoS < 1.0$) in square kilometers.
+    pub high_risk_area_km2: f64,
+    /// Percentage of land cells with $FoS < 1.0$.
+    pub high_risk_pct: f32,
+}
+
+/// Computes Infinite-Slope geotechnical Factor of Safety and landslide hazard:
+/// `FoS = c / (gamma_s * z * sin(theta) * cos(theta)) + (tan(phi) / tan(theta)) * (1 - m * gamma_w / gamma_s)`.
+pub fn compute_landslide_risk(hf: &HeightField, cfg: LandslideConfig) -> LandslideField {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    if w < 2 || h < 2 {
+        return LandslideField {
+            width: w,
+            height: h,
+            factor_of_safety: vec![10.0; n],
+            hazard: vec![0.0; n],
+            high_risk_cells: 0,
+            high_risk_area_km2: 0.0,
+            high_risk_pct: 0.0,
+        };
+    }
+
+    const GAMMA_W: f32 = 9.81;
+    let c = cfg.cohesion_kpa.max(0.0);
+    let tan_phi = cfg.friction_deg.clamp(5.0, 65.0).to_radians().tan();
+    let gamma_s = cfg.soil_unit_weight.clamp(12.0, 28.0);
+    let base_m = cfg.wetness.clamp(0.0, 1.0);
+    let min_z = cfg.min_depth_m.max(0.1);
+    let sea = hf.scale.sea_level_m;
+    let cell_m = hf.cell_size_m().max(0.25);
+
+    // Modulate pore-pressure ratio `m` by hydrological flow accumulation when hydrology has run
+    let max_flow = hf.flow.iter().copied().fold(0.0f32, f32::max);
+    let has_hydro = max_flow > 2.0;
+    let log_max_flow = max_flow.ln_1p().max(1.0);
+
+    let mut pairs = vec![[10.0f32, 0.0f32]; n];
+    par_for_each_row_mut(&mut pairs, w, |y, row| {
+        for (x, dst) in row.iter_mut().enumerate() {
+            let i = y * w + x;
+            let elev = hf.elevation_idx(i);
+            if elev <= sea || hf.lake[i] > 0.4 {
+                *dst = [10.0, 0.0];
+                continue;
+            }
+            let theta = hf.slope_rad(x, y);
+            if theta < 0.0087 {
+                // < 0.5 deg flat ground is unconditionally stable
+                *dst = [10.0, 0.0];
+                continue;
+            }
+            let (sin_t, cos_t) = theta.sin_cos();
+            let tan_t = (sin_t / cos_t.max(1e-5)).max(1e-5);
+            let z = hf.sediment[i].max(min_z);
+            let m = if has_hydro {
+                let flow_boost = (hf.flow[i].ln_1p() / log_max_flow).clamp(0.0, 1.0);
+                (base_m * (0.75 + 0.50 * flow_boost)).clamp(0.0, 1.0)
+            } else {
+                base_m
+            };
+
+            let cohesion_term = c / (gamma_s * z * sin_t * cos_t).max(1e-5);
+            let friction_term = (tan_phi / tan_t) * (1.0 - m * (GAMMA_W / gamma_s)).max(0.0);
+            let fos = (cohesion_term + friction_term).clamp(0.0, 10.0);
+            let haz = if fos <= 1.0 {
+                1.0
+            } else if fos >= 2.5 {
+                0.0
+            } else {
+                ((2.5 - fos) / 1.5).powf(1.5).clamp(0.0, 1.0)
+            };
+            *dst = [fos, haz];
+        }
+    });
+
+    let mut factor_of_safety = Vec::with_capacity(n);
+    let mut hazard = Vec::with_capacity(n);
+    let mut high_risk_cells = 0usize;
+    let mut land_cells = 0usize;
+    for (i, [fos, haz]) in pairs.into_iter().enumerate() {
+        factor_of_safety.push(fos);
+        hazard.push(haz);
+        if hf.elevation_idx(i) > sea && hf.lake[i] <= 0.4 {
+            land_cells += 1;
+            if fos < 1.0 {
+                high_risk_cells += 1;
+            }
+        }
+    }
+    let cell_area_km2 = ((cell_m as f64) * (cell_m as f64)) / 1_000_000.0;
+    let high_risk_area_km2 = high_risk_cells as f64 * cell_area_km2;
+    let high_risk_pct = if land_cells > 0 {
+        (high_risk_cells as f32 * 100.0) / land_cells as f32
+    } else {
+        0.0
+    };
+
+    LandslideField {
+        width: w,
+        height: h,
+        factor_of_safety,
+        hazard,
+        high_risk_cells,
+        high_risk_area_km2,
+        high_risk_pct,
+    }
+}
+
+/// Procedural selector computing a normalized `[0.0, 1.0]` Infinite-Slope landslide hazard mask
+/// (`1.0` where geotechnical Factor of Safety $FoS \le 1.0$).
+pub fn mask_landslide(hf: &HeightField, cfg: LandslideConfig) -> MaskField {
+    let field = compute_landslide_risk(hf, cfg);
+    MaskField {
+        width: field.width,
+        height: field.height,
+        values: field.hazard,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1275,5 +1434,89 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn landslide_infinite_slope_matches_analytical_critical_failure_angle() {
+        let cfg = LandslideConfig {
+            cohesion_kpa: 4.0,
+            friction_deg: 32.0,
+            wetness: 0.5,
+            soil_unit_weight: 19.6,
+            min_depth_m: 0.5,
+        };
+        let z_sed = 2.0f32;
+        let analytical_fos = |theta_deg: f32| -> f32 {
+            let th = theta_deg.to_radians();
+            let (s, c) = th.sin_cos();
+            let tan_phi = cfg.friction_deg.to_radians().tan();
+            cfg.cohesion_kpa / (cfg.soil_unit_weight * z_sed * s * c)
+                + (tan_phi / (s / c)) * (1.0 - cfg.wetness * (9.81 / cfg.soil_unit_weight))
+        };
+
+        // Bisect exact analytical critical failure angle theta_c where FoS(theta_c) == 1.0
+        let mut lo = 5.0f32;
+        let mut hi = 65.0f32;
+        for _ in 0..40 {
+            let mid = 0.5 * (lo + hi);
+            if analytical_fos(mid) > 1.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let theta_c = 0.5 * (lo + hi);
+
+        let build_tilted_plane = |slope_deg: f32| -> HeightField {
+            let mut hf = HeightField::new(
+                32,
+                32,
+                WorldScale {
+                    world_size_m: 310.0, // cell_m = 10.0m
+                    max_elevation_m: 1000.0,
+                    sea_level_m: 0.0,
+                    tileable: false,
+                },
+            );
+            let tan_s = slope_deg.to_radians().tan();
+            for y in 0..32 {
+                let elev = 100.0 + (y as f32) * 10.0 * tan_s;
+                for x in 0..32 {
+                    let i = hf.idx(x, y);
+                    hf.bedrock[i] = elev - z_sed;
+                    hf.sediment[i] = z_sed;
+                }
+            }
+            hf
+        };
+
+        // Just below critical failure angle -> stable (FoS > 1.0, hazard < 1.0)
+        let stable_deg = theta_c - 0.6;
+        let hf_stable = build_tilted_plane(stable_deg);
+        let r_stable = compute_landslide_risk(&hf_stable, cfg);
+        let center_fos_s = r_stable.factor_of_safety[16 * 32 + 16];
+        let exp_s = analytical_fos(stable_deg);
+        assert!(
+            ((center_fos_s - exp_s) / exp_s).abs() < 0.01,
+            "stable FoS mismatch: got {center_fos_s:.4} vs analytical {exp_s:.4}"
+        );
+        assert!(center_fos_s > 1.0 && r_stable.hazard[16 * 32 + 16] < 1.0);
+
+        // Just above critical failure angle -> unstable (FoS < 1.0, hazard == 1.0)
+        let fail_deg = theta_c + 0.6;
+        let hf_fail = build_tilted_plane(fail_deg);
+        let r_fail = compute_landslide_risk(&hf_fail, cfg);
+        let center_fos_f = r_fail.factor_of_safety[16 * 32 + 16];
+        let exp_f = analytical_fos(fail_deg);
+        assert!(
+            ((center_fos_f - exp_f) / exp_f).abs() < 0.01,
+            "failure FoS mismatch: got {center_fos_f:.4} vs analytical {exp_f:.4}"
+        );
+        assert!(center_fos_f < 1.0 && (r_fail.hazard[16 * 32 + 16] - 1.0).abs() < 1e-6);
+        assert!(r_fail.high_risk_pct > 95.0 && r_fail.high_risk_area_km2 > 0.05);
+
+        let m = mask_landslide(&hf_fail, cfg);
+        assert_eq!(m.len(), 32 * 32);
+        assert!(m.values.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
     }
 }
