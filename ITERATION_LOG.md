@@ -447,3 +447,16 @@
   - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
   - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**106/106**（85 单元测试 + 21 集成测试）全绿，正式达成 **50 DSL 算子里程碑**！
   - 双档 `release-lite` 体积：`lite` = **816.1 KiB (`835,696 B`, `<= 900 KB`)**、`full` = **2.25 MiB (`2,354,720 B`, `<= 2.64 MiB`)**。
+
+## `v3.5.11` — 晴空地平线自阴影日辐射量积分 (`mask_insolation`, kWh/m²/day) & 16-bit `.r16`/PNG 导入闭环（52 算子）
+- **晴空地平线自阴影太阳辐射积分器 ([`src/mask.rs`](./src/mask.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/wasm_api.rs`](./src/wasm_api.rs))**：
+  - 升级 `compute_insolation_with_config` / `mask_insolation_with_config` 与 `InsolationConfig` / `SolarSeason`：支持地理纬度 `latitude`、季节 `season=summer|equinox|winter` 或显式赤纬 `declination` 与日出至日落 `samples=13` 太阳轨迹采样，基于 Kasten-Young 大气质量与 Meinel 晴空透射率叠加精确近密远疏地平线自阴影光线步进（Direct + Diffuse SVF），输出物理日辐射量（$\text{kWh/m}^2/\text{day}$）与统计（`mean_kwh`、`max_kwh`、`shadowed_pct`）并透传至 `wasm_api::generate_and_eval_json`。
+  - 解析几何单元测试验证 45°N 夏至 > 春秋分 > 冬至、同坡度南坡 > 北坡、以及东西向深峡谷谷底较同高程平地被地平线显著自阴影遮挡（`< 45%`）。
+- **游戏引擎 16-bit `.r16` 与 PNG 高程图原生导入闭环 ([`src/io/dem.rs`](./src/io/dem.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs))**：
+  - 新增第 51、52 个 DSL 算子 `import_r16`（支持 `endian=le|be`、自动平方尺寸或显式 `width`/`height`、`min_h`/`max_h` 物理映射）与 `import_png`（支持 8/16-bit 灰度 PNG），及无文件 I/O 内存函数 `import_r16_bytes` / `import_png_bytes`。
+  - 往返单元测试与 CLI 集成测试验证 1000 m 起伏下 `.r16` 与 `PNG16` 往返误差严格 `< 0.05 m`，截断/奇数长度/非 PNG 畸形输入零 Panic 清晰报错，MCP `strath_list` 精确暴露 52 个算子。
+- **全栈三目标验证、安全审计与体积核验**：
+  - `#![forbid(unsafe_code)]`：`0` `unsafe`、`0` 生产 `.unwrap()/.expect()`。
+  - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
+  - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**110/110**（88 单元测试 + 22 集成测试）全绿！
+  - 双档 `release-lite` 体积：`lite` = **816.2 KiB (`835,760 B`, `<= 900 KB`, 仅增 `+64 B`)**、`full` = **2.26 MiB (`2,371,232 B`, `<= 2.64 MiB`)**。

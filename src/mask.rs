@@ -443,48 +443,153 @@ pub fn apply_hardness_mask(hf: &mut HeightField, mask: &MaskField, min_h: f32, m
     }
 }
 
-/// Physical multi-azimuth solar insolation & hemispherical sky-view factor fields.
-/// Coordinate convention: `+X` = East, `-Z` (`y-`) = North, `+Z` (`y+`) = South, `+Y` = Up.
+/// Solar season preset determining Earth's axial declination angle $\delta$ for clear-sky insolation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SolarSeason {
+    /// Summer solstice ($\delta = +23.44^\circ$).
+    Summer,
+    /// Spring/Autumn equinox ($\delta = 0.0^\circ$).
+    Equinox,
+    /// Winter solstice ($\delta = -23.44^\circ$).
+    Winter,
+}
+
+impl SolarSeason {
+    pub fn from_str_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "summer" | "june" | "solstice_summer" => Some(Self::Summer),
+            "equinox" | "spring" | "autumn" | "fall" => Some(Self::Equinox),
+            "winter" | "december" | "solstice_winter" => Some(Self::Winter),
+            _ => None,
+        }
+    }
+
+    pub fn declination_deg(self) -> f32 {
+        match self {
+            Self::Summer => 23.44,
+            Self::Equinox => 0.0,
+            Self::Winter => -23.44,
+        }
+    }
+}
+
+/// Configuration for the clear-sky horizon-occluded daily solar irradiance integrator (`mask_insolation`).
+#[derive(Debug, Clone, Copy)]
+pub struct InsolationConfig {
+    /// Geographic latitude in degrees (`+45` = Northern Hemisphere, `-45` = Southern Hemisphere).
+    pub latitude_deg: f32,
+    /// Solar declination in degrees in `[-23.44, +23.44]` (default `0.0` equinox).
+    pub declination_deg: f32,
+    /// Number of sunrise-to-sunset solar trajectory samples (default `13`, clamped `3..=49`).
+    pub samples: usize,
+}
+
+impl Default for InsolationConfig {
+    fn default() -> Self {
+        Self {
+            latitude_deg: 45.0,
+            declination_deg: 0.0,
+            samples: 13,
+        }
+    }
+}
+
+impl InsolationConfig {
+    pub fn from_latitude(latitude_deg: f32) -> Self {
+        Self {
+            latitude_deg,
+            ..Self::default()
+        }
+    }
+}
+
+/// Multi-azimuth clear-sky daily solar irradiance ($\text{kWh/m}^2/\text{day}$) & Sky-View Factor field.
 #[derive(Debug, Clone)]
 pub struct InsolationField {
     pub width: usize,
     pub height: usize,
     /// Normalized `[0.0, 1.0]` daily integrated solar insolation (direct self-shadowed + diffuse sky).
     pub insolation: Vec<f32>,
+    /// Physical clear-sky daily solar irradiance in $\text{kWh/m}^2/\text{day}$ per cell.
+    pub daily_kwh: Vec<f32>,
     /// Normalized `[0.0, 1.0]` hemispherical sky-view factor (`1.0` = open ridge, `0.0` = deep cleft).
     pub sky_view: Vec<f32>,
+    /// Spatial mean daily solar irradiance ($\text{kWh/m}^2/\text{day}$).
+    pub mean_kwh: f32,
+    /// Spatial maximum daily solar irradiance ($\text{kWh/m}^2/\text{day}$).
+    pub max_kwh: f32,
+    /// Percentage of cells experiencing terrain horizon self-shadowing (`> 10%` of sunlit hours occluded).
+    pub shadowed_pct: f32,
 }
 
-/// Computes multi-azimuth physical solar insolation (modeling latitude, equinox/summer-average solar arc,
-/// and 3D terrain self-shadowing) alongside an 8-azimuth hemispherical Sky-View Factor (SVF).
-pub fn compute_insolation(hf: &HeightField, latitude_deg: f32) -> InsolationField {
+/// Computes clear-sky daily solar irradiance ($\text{kWh/m}^2/\text{day}$) with sunrise-to-sunset
+/// ray-marched terrain horizon self-shadowing plus an 8-azimuth hemispherical Sky-View Factor (SVF).
+pub fn compute_insolation_with_config(hf: &HeightField, cfg: InsolationConfig) -> InsolationField {
     let w = hf.width;
     let h = hf.height;
     let n = w * h;
+    if w < 2 || h < 2 {
+        return InsolationField {
+            width: w,
+            height: h,
+            insolation: vec![0.0; n],
+            daily_kwh: vec![0.0; n],
+            sky_view: vec![1.0; n],
+            mean_kwh: 0.0,
+            max_kwh: 0.0,
+            shadowed_pct: 0.0,
+        };
+    }
+
     let cell_m = hf.cell_size_m().max(0.25);
     let heights = hf.combined_heights();
     let tileable = hf.scale.tileable;
 
-    let lat = latitude_deg.clamp(-85.0, 85.0).to_radians();
+    let lat = cfg.latitude_deg.clamp(-85.0, 85.0).to_radians();
+    let dec = cfg.declination_deg.clamp(-23.44, 23.44).to_radians();
     let (sin_lat, cos_lat) = lat.sin_cos();
+    let (sin_dec, cos_dec) = dec.sin_cos();
 
-    // 6 solar hour angles across morning -> noon -> afternoon (-75°, -45°, -15°, +15°, +45°, +75°)
-    // at equinox declination (delta = 0) so northern latitudes (+lat) place the sun arc due South (+Z).
-    let hour_angles_deg: [f32; 6] = [-75.0, -45.0, -15.0, 15.0, 45.0, 75.0];
-    let mut solar_dirs: Vec<([f32; 3], f32)> = Vec::with_capacity(6);
-    for &ha_deg in &hour_angles_deg {
-        let ha = ha_deg.to_radians();
-        let (sin_h, cos_h) = ha.sin_cos();
-        let sx = -sin_h;
-        let sy = cos_lat * cos_h;
-        let sz = sin_lat * cos_h;
-        if sy > 0.04 {
-            // Simple atmospheric Kasten air-mass transmission weight
-            let trans = (-0.14 / sy.max(0.12)).exp();
-            solar_dirs.push(([sx, sy, sz], trans));
+    // Sunrise/sunset hour angle H0: cos(H0) = -tan(lat)*tan(dec)
+    let cos_h0 = -(lat.tan() * dec.tan());
+    let (h0, day_hours) = if cos_h0 >= 1.0 {
+        (0.0f32, 0.0f32)
+    } else if cos_h0 <= -1.0 {
+        (std::f32::consts::PI, 24.0f32)
+    } else {
+        let a = cos_h0.acos();
+        (a, 24.0 * a / std::f32::consts::PI)
+    };
+
+    let sample_count = cfg.samples.clamp(3, 49);
+    const SOLAR_CONST_KW: f32 = 1.361; // 1361 W/m^2 extraterrestrial solar constant
+    let mut solar_samples: Vec<([f32; 3], f32, f32)> = Vec::with_capacity(sample_count);
+    let mut max_possible_kwh = 0.0f32;
+
+    if day_hours > 1e-3 {
+        let dt_h = day_hours / sample_count as f32;
+        for s in 0..sample_count {
+            let frac = (s as f32 + 0.5) / sample_count as f32;
+            let ha = -h0 + 2.0 * h0 * frac;
+            let (sin_h, cos_h) = ha.sin_cos();
+            // Coordinate convention: +X = East, +Y = Up, +Z = South (-Z = North)
+            let sx = -cos_dec * sin_h;
+            let sy = sin_lat * sin_dec + cos_lat * cos_dec * cos_h;
+            let sz = sin_lat * cos_dec * cos_h - cos_lat * sin_dec;
+            if sy <= 0.025 {
+                continue;
+            }
+            let alt_deg = sy.clamp(-1.0, 1.0).asin().to_degrees();
+            // Kasten-Young (1989) air mass + Meinel clear-sky transmittance
+            let air_mass = 1.0 / (sy + 0.15 * (alt_deg + 3.885).max(0.5).powf(-1.253));
+            let trans = 0.7f32.powf(air_mass.clamp(1.0, 38.0).powf(0.678));
+            let dir_kwh = SOLAR_CONST_KW * trans * dt_h;
+            let diff_kwh = 0.12 * SOLAR_CONST_KW * sy * trans * dt_h;
+            max_possible_kwh += dir_kwh + diff_kwh;
+            solar_samples.push(([sx, sy, sz], dir_kwh, diff_kwh));
         }
     }
-    let total_sun_w: f32 = solar_dirs.iter().map(|(_, tw)| *tw).sum::<f32>().max(1e-4);
+    let norm_scale = max_possible_kwh.max(1e-4);
 
     // 8 compass azimuths for hemispherical Sky-View Factor
     const COMPASS: [[f32; 2]; 8] = [
@@ -498,10 +603,22 @@ pub fn compute_insolation(hf: &HeightField, latitude_deg: f32) -> InsolationFiel
         [0.707_106_77, -0.707_106_77],
     ];
 
-    let max_march = ((w.max(h) as f32) * 0.25).clamp(8.0, 160.0);
-    // Exponential step distances (cells) for fast O(1)-per-pixel horizon & self-shadow marches
-    let svf_steps: [f32; 7] = [1.0, 2.5, 5.0, 10.0, 20.0, 38.0, 68.0];
-    let shd_steps: [f32; 8] = [1.2, 2.8, 5.5, 10.5, 19.0, 34.0, 62.0, 110.0];
+    let max_march = ((w.max(h) as f32) * 0.45).clamp(12.0, 180.0);
+    let svf_steps: [f32; 8] = [1.0, 2.5, 5.0, 10.0, 20.0, 38.0, 68.0, 120.0];
+
+    // Dense near-field + progressive far-field horizon ray-march steps (catches narrow canyons accurately)
+    let mut shd_steps = Vec::with_capacity(48);
+    let mut sc = 1.0f32;
+    while sc <= max_march {
+        shd_steps.push(sc);
+        sc += if sc < 16.0 {
+            1.0
+        } else if sc < 48.0 {
+            2.0
+        } else {
+            4.0
+        };
+    }
 
     let sample_h = |fx: f32, fy: f32| -> Option<f32> {
         let (x0, x1, tx) = if tileable {
@@ -540,10 +657,12 @@ pub fn compute_insolation(hf: &HeightField, latitude_deg: f32) -> InsolationFiel
         )
     };
 
-    let mut pairs = vec![[0.0f32; 2]; n];
-    let solar_ref = &solar_dirs;
+    // Pack [norm_insolation, daily_kwh, svf, horizon_shadow_frac] per cell
+    let mut quads = vec![[0.0f32; 4]; n];
+    let solar_ref = &solar_samples;
+    let steps_ref = &shd_steps;
 
-    par_for_each_row_mut(&mut pairs, w, |y, row| {
+    par_for_each_row_mut(&mut quads, w, |y, row| {
         for (x, dst) in row.iter_mut().enumerate() {
             let h0 = heights[y * w + x];
             let nrm = hf.normal_at(x, y);
@@ -552,88 +671,130 @@ pub fn compute_insolation(hf: &HeightField, latitude_deg: f32) -> InsolationFiel
             let mut svf_sum = 0.0f32;
             for &[dx, dz] in &COMPASS {
                 let mut max_tan = 0.0f32;
-                for &sc in &svf_steps {
-                    if sc > max_march {
+                for &dist_c in &svf_steps {
+                    if dist_c > max_march {
                         break;
                     }
-                    let Some(hs) = sample_h(x as f32 + dx * sc, y as f32 + dz * sc) else {
+                    let Some(hs) = sample_h(x as f32 + dx * dist_c, y as f32 + dz * dist_c) else {
                         break;
                     };
-                    let tan_el = (hs - h0) / (sc * cell_m);
+                    let tan_el = (hs - h0) / (dist_c * cell_m);
                     if tan_el > max_tan {
                         max_tan = tan_el;
                     }
                 }
-                // cos^2(atan(max_tan)) = 1 / (1 + max_tan^2) — exact Dozier/Yokoyama SVF integrand!
                 svf_sum += 1.0 / (1.0 + max_tan * max_tan);
             }
             let svf = (svf_sum * 0.125).clamp(0.0, 1.0);
 
-            // 2. Multi-azimuth solar insolation with terrain self-shadowing
-            let mut direct_sum = 0.0f32;
-            for &(sdir, tw) in solar_ref {
+            // 2. Sunrise-to-sunset clear-sky irradiance integration with horizon self-shadowing
+            let mut kwh = 0.0f32;
+            let mut lit_samples = 0u32;
+            let mut occluded_samples = 0u32;
+
+            for &(sdir, dir_kwh, diff_kwh) in solar_ref {
+                kwh += diff_kwh * svf;
                 let ndotl = (nrm[0] * sdir[0] + nrm[1] * sdir[1] + nrm[2] * sdir[2]).max(0.0);
                 if ndotl <= 1e-4 {
                     continue;
                 }
-                let horiz = (sdir[0] * sdir[0] + sdir[2] * sdir[2]).sqrt().max(1e-4);
-                let step_dx = sdir[0] / horiz;
-                let step_dz = sdir[2] / horiz;
-                let ray_slope = sdir[1] / horiz;
+                lit_samples += 1;
+                let horiz = (sdir[0] * sdir[0] + sdir[2] * sdir[2]).sqrt();
                 let mut vis = 1.0f32;
-                for &sc in &shd_steps {
-                    if sc > max_march {
-                        break;
-                    }
-                    let Some(hs) = sample_h(x as f32 + step_dx * sc, y as f32 + step_dz * sc)
-                    else {
-                        break;
-                    };
-                    let dist_m = sc * cell_m;
-                    let ray_y = h0 + ray_slope * dist_m;
-                    let excess = hs - ray_y;
-                    if excess > 0.0 {
-                        // Soft penumbra attenuation based on angular occlusion
-                        let occ = (excess / (dist_m * 0.12).max(1.5)).clamp(0.0, 1.0);
-                        vis = vis.min(1.0 - occ);
-                        if vis <= 0.01 {
+                if horiz > 1e-4 {
+                    let step_dx = sdir[0] / horiz;
+                    let step_dz = sdir[2] / horiz;
+                    let ray_slope = sdir[1] / horiz;
+                    for &dist_c in steps_ref {
+                        let Some(hs) =
+                            sample_h(x as f32 + step_dx * dist_c, y as f32 + step_dz * dist_c)
+                        else {
+                            break;
+                        };
+                        let dist_m = dist_c * cell_m;
+                        let ray_y = h0 + ray_slope * dist_m;
+                        if hs > ray_y + 1e-3 {
                             vis = 0.0;
                             break;
                         }
                     }
                 }
-                direct_sum += ndotl * vis * tw;
+                if vis < 0.5 {
+                    occluded_samples += 1;
+                }
+                kwh += dir_kwh * ndotl * vis;
             }
-            let direct = (direct_sum / total_sun_w).clamp(0.0, 1.0);
-            // Combine direct solar flux (84%) + diffuse sky dome irradiance (16% * SVF)
-            let insol = (direct * 0.84 + svf * 0.16).clamp(0.0, 1.0);
-            *dst = [insol, svf];
+
+            let shadow_frac = if lit_samples > 0 {
+                occluded_samples as f32 / lit_samples as f32
+            } else {
+                0.0
+            };
+            let norm = (kwh / norm_scale).clamp(0.0, 1.0);
+            *dst = [norm, kwh, svf, shadow_frac];
         }
     });
 
     let mut insolation = Vec::with_capacity(n);
+    let mut daily_kwh = Vec::with_capacity(n);
     let mut sky_view = Vec::with_capacity(n);
-    for [ins, svf] in pairs {
+    let mut kwh_sum = 0.0f64;
+    let mut max_kwh = 0.0f32;
+    let mut shadowed_cells = 0usize;
+
+    for [ins, kwh, svf, sh_frac] in quads {
         insolation.push(ins);
+        daily_kwh.push(kwh);
         sky_view.push(svf);
+        kwh_sum += kwh as f64;
+        if kwh > max_kwh {
+            max_kwh = kwh;
+        }
+        if sh_frac > 0.10 {
+            shadowed_cells += 1;
+        }
     }
+
+    let mean_kwh = (kwh_sum / n.max(1) as f64) as f32;
+    let shadowed_pct = (shadowed_cells as f32 * 100.0) / n.max(1) as f32;
+
     InsolationField {
         width: w,
         height: h,
         insolation,
+        daily_kwh,
         sky_view,
+        mean_kwh,
+        max_kwh,
+        shadowed_pct,
     }
+}
+
+/// Computes multi-azimuth physical solar insolation at equinox for `latitude_deg`
+/// alongside an 8-azimuth hemispherical Sky-View Factor (SVF).
+pub fn compute_insolation(hf: &HeightField, latitude_deg: f32) -> InsolationField {
+    compute_insolation_with_config(hf, InsolationConfig::from_latitude(latitude_deg))
+}
+
+/// Procedural selector generating a normalized `[0.0, 1.0]` physical solar insolation mask
+/// plus full clear-sky $\text{kWh/m}^2/\text{day}$ irradiance statistics.
+pub fn mask_insolation_with_config(
+    hf: &HeightField,
+    cfg: InsolationConfig,
+) -> (MaskField, InsolationField) {
+    let field = compute_insolation_with_config(hf, cfg);
+    let mask = MaskField {
+        width: field.width,
+        height: field.height,
+        values: field.insolation.clone(),
+    };
+    (mask, field)
 }
 
 /// Procedural selector generating a normalized `[0.0, 1.0]` physical solar insolation mask
 /// at `latitude_deg` (`+45` = Northern Hemisphere where south-facing slopes are sun-baked).
 pub fn mask_insolation(hf: &HeightField, latitude_deg: f32) -> MaskField {
-    let field = compute_insolation(hf, latitude_deg);
-    MaskField {
-        width: field.width,
-        height: field.height,
-        values: field.insolation,
-    }
+    mask_insolation_with_config(hf, InsolationConfig::from_latitude(latitude_deg)).0
 }
 
 /// Procedural selector encoding the top `top_k` hydrological drainage basins (watersheds)
@@ -2541,5 +2702,85 @@ mod tests {
         assert_eq!(m.len(), 65 * 65);
         assert!(m.values.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
         assert!(m.values[48 * 65 + 32] > m.values[48 * 65 + 4] + 0.4);
+    }
+
+    #[test]
+    fn insolation_kwh_seasons_and_east_west_canyon_horizon_self_shadowing() {
+        let scale = WorldScale {
+            world_size_m: 1280.0, // 65x65 => cell_m = 20m
+            max_elevation_m: 1500.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        // 1. Flat plane at z=200m: summer solstice > equinox > winter solstice at 45°N
+        let mut flat = HeightField::new(65, 65, scale);
+        flat.bedrock.fill(200.0);
+
+        let eq = compute_insolation_with_config(
+            &flat,
+            InsolationConfig {
+                latitude_deg: 45.0,
+                declination_deg: SolarSeason::Equinox.declination_deg(),
+                samples: 13,
+            },
+        );
+        let sum = compute_insolation_with_config(
+            &flat,
+            InsolationConfig {
+                latitude_deg: 45.0,
+                declination_deg: SolarSeason::Summer.declination_deg(),
+                samples: 13,
+            },
+        );
+        let win = compute_insolation_with_config(
+            &flat,
+            InsolationConfig {
+                latitude_deg: 45.0,
+                declination_deg: SolarSeason::Winter.declination_deg(),
+                samples: 13,
+            },
+        );
+        assert!(
+            sum.mean_kwh > eq.mean_kwh && eq.mean_kwh > win.mean_kwh && win.mean_kwh > 1.0,
+            "expected summer ({:.2}) > equinox ({:.2}) > winter ({:.2}) kWh/m^2/day",
+            sum.mean_kwh,
+            eq.mean_kwh,
+            win.mean_kwh
+        );
+        assert!(eq.shadowed_pct < 0.01, "unobstructed flat plane must have 0% self-shadowing");
+
+        // 2. Deep East-West canyon at y=32 (floor at 200m, towering 950m ridges on North & South rims):
+        //    canyon floor has identical flat normal and elevation (200m) to `flat`, yet receives far less
+        //    daily kWh/m^2/day strictly due to horizon self-shadowing!
+        let mut canyon = HeightField::new(65, 65, scale);
+        for y in 0..65 {
+            let dy = (y as isize - 32).unsigned_abs();
+            let elev = if dy <= 2 {
+                200.0 // Flat canyon floor at exact same 200m elevation
+            } else if dy <= 10 {
+                200.0 + ((dy - 2) as f32 / 8.0) * 750.0
+            } else {
+                950.0
+            };
+            for x in 0..65 {
+                let i = canyon.idx(x, y);
+                canyon.bedrock[i] = elev;
+            }
+        }
+        let can_eq = compute_insolation_with_config(
+            &canyon,
+            InsolationConfig {
+                latitude_deg: 45.0,
+                declination_deg: 0.0,
+                samples: 13,
+            },
+        );
+        let floor_kwh = can_eq.daily_kwh[32 * 65 + 32];
+        let flat_kwh = eq.daily_kwh[32 * 65 + 32];
+        assert!(
+            floor_kwh < flat_kwh * 0.45,
+            "deep E-W canyon floor ({floor_kwh:.2} kWh) must be heavily horizon-shadowed vs flat plane ({flat_kwh:.2} kWh)"
+        );
+        assert!(can_eq.shadowed_pct > 5.0);
     }
 }

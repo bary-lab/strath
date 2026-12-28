@@ -19,7 +19,8 @@ use crate::hydrology::{
     HydrologyConfig, HydrologyResult, apply_plunge_pools_standalone, solve_hydrology,
 };
 use crate::io::dem::{
-    DemFormat, DemImportConfig, import_dem_file, import_esri_asc_file,
+    DemFormat, DemImportConfig, import_dem_file, import_esri_asc_file, import_png_file,
+    import_r16_file,
 };
 use crate::io::geojson::{
     GeoCoordSpace, GeoJsonImportConfig, GeoJsonMode, import_geojson_file,
@@ -29,11 +30,11 @@ use crate::level::{
     apply_stamp_plateau, route_road,
 };
 use crate::mask::{
-    CurvatureMode, FloodConfig, FloodField, FloodMode, GeomorphonConfig, LandslideConfig,
-    MaskCombineOp, MaskRegister, SnowDriftConfig, TwiConfig, TwiField, ViewshedConfig,
-    apply_hardness_mask, mask_blur, mask_cavity, mask_combine, mask_curvature, mask_flood,
-    mask_flow, mask_height, mask_insolation, mask_landform, mask_landslide, mask_slope,
-    mask_snow_drift, mask_twi, mask_viewshed, mask_watershed,
+    CurvatureMode, FloodConfig, FloodField, FloodMode, GeomorphonConfig, InsolationConfig,
+    InsolationField, LandslideConfig, MaskCombineOp, MaskRegister, SnowDriftConfig, SolarSeason,
+    TwiConfig, TwiField, ViewshedConfig, apply_hardness_mask, mask_blur, mask_cavity, mask_combine,
+    mask_curvature, mask_flood, mask_flow, mask_height, mask_insolation_with_config, mask_landform,
+    mask_landslide, mask_slope, mask_snow_drift, mask_twi, mask_viewshed, mask_watershed,
 };
 use crate::noise::FractalParams;
 use crate::tectonics::{
@@ -104,6 +105,8 @@ pub struct TerrainPackage {
     pub flood: Option<FloodField>,
     /// Optional Beven & Kirkby Topographic Wetness Index (`mask_twi`) statistics.
     pub twi: Option<TwiField>,
+    /// Optional clear-sky horizon-occluded solar irradiance (`mask_insolation`) statistics.
+    pub insolation: Option<InsolationField>,
     pub theme: BiomeTheme,
     pub backend_name: String,
     pub used_gpu: bool,
@@ -420,6 +423,7 @@ pub fn execute_pipeline(
     let mut roads: Vec<RoutedRoad> = Vec::new();
     let mut flood: Option<FloodField> = None;
     let mut twi: Option<TwiField> = None;
+    let mut insolation: Option<InsolationField> = None;
     let mut used_gpu = false;
     let mut stage_timings_ms = Vec::new();
 
@@ -658,7 +662,28 @@ pub fn execute_pipeline(
                 let lat = get_opt_f32(&st.args, "lat")
                     .or_else(|| get_opt_f32(&st.args, "latitude"))
                     .unwrap_or(45.0);
-                masks.insert(out_name, mask_insolation(&hf, lat));
+                let decl = if let Some(d) = get_opt_f32(&st.args, "declination") {
+                    d
+                } else if let Some(season_s) = st.args.get("season") {
+                    SolarSeason::from_str_name(season_s)
+                        .ok_or_else(|| {
+                            format!(
+                                "unknown mask_insolation season `{season_s}` (expected summer|equinox|winter)"
+                            )
+                        })?
+                        .declination_deg()
+                } else {
+                    0.0
+                };
+                let samples = get_usize(&st.args, "samples", 13).clamp(3, 49);
+                let cfg = InsolationConfig {
+                    latitude_deg: lat,
+                    declination_deg: decl,
+                    samples,
+                };
+                let (m, ifield) = mask_insolation_with_config(&hf, cfg);
+                masks.insert(out_name, m);
+                insolation = Some(ifield);
             }
             "mask_watershed" => {
                 let out_name = st
@@ -892,6 +917,62 @@ pub fn execute_pipeline(
                     &cfg,
                     sync_scale,
                 )?;
+            }
+            "import_r16" => {
+                let path_str = st
+                    .args
+                    .get("path")
+                    .ok_or_else(|| "import_r16 requires `path=<file.r16>`".to_string())?;
+                let big_endian = match st
+                    .args
+                    .get("endian")
+                    .map(|s| s.to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("be") | Some("big") => true,
+                    Some("le") | Some("little") | None => get_bool(&st.args, "be", false),
+                    Some(other) => {
+                        return Err(format!(
+                            "unknown import_r16 endian `{other}` (expected le|be)"
+                        ));
+                    }
+                };
+                let cfg = DemImportConfig {
+                    format: DemFormat::Raw16,
+                    min_elevation_m: get_opt_f32(&st.args, "min_h")
+                        .or_else(|| get_opt_f32(&st.args, "min")),
+                    max_elevation_m: get_opt_f32(&st.args, "max_h")
+                        .or_else(|| get_opt_f32(&st.args, "max")),
+                    z_scale: get_f32(&st.args, "scale", 1.0),
+                    z_offset_m: get_f32(&st.args, "offset", 0.0),
+                    src_width: get_opt_usize(&st.args, "width")
+                        .or_else(|| get_opt_usize(&st.args, "src_w")),
+                    src_height: get_opt_usize(&st.args, "height")
+                        .or_else(|| get_opt_usize(&st.args, "src_h")),
+                    big_endian,
+                    blend: get_blend(&st.args, BlendMode::Replace),
+                };
+                let _ = import_r16_file(&mut hf, std::path::Path::new(path_str), &cfg)?;
+            }
+            "import_png" => {
+                let path_str = st
+                    .args
+                    .get("path")
+                    .ok_or_else(|| "import_png requires `path=<file.png>`".to_string())?;
+                let cfg = DemImportConfig {
+                    format: DemFormat::Png,
+                    min_elevation_m: get_opt_f32(&st.args, "min_h")
+                        .or_else(|| get_opt_f32(&st.args, "min")),
+                    max_elevation_m: get_opt_f32(&st.args, "max_h")
+                        .or_else(|| get_opt_f32(&st.args, "max")),
+                    z_scale: get_f32(&st.args, "scale", 1.0),
+                    z_offset_m: get_f32(&st.args, "offset", 0.0),
+                    src_width: None,
+                    src_height: None,
+                    big_endian: false,
+                    blend: get_blend(&st.args, BlendMode::Replace),
+                };
+                let _ = import_png_file(&mut hf, std::path::Path::new(path_str), &cfg)?;
             }
             "import_geojson" => {
                 let path_str = st
@@ -1316,6 +1397,7 @@ pub fn execute_pipeline(
         roads,
         flood,
         twi,
+        insolation,
         theme,
         backend_name: format!("{} ({})", dev.name, dev.backend),
         used_gpu,

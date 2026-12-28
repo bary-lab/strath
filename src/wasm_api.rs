@@ -54,6 +54,13 @@ pub fn generate_and_eval_json(
         ),
         None => "null".to_string(),
     };
+    let insol_json = match &pkg.insolation {
+        Some(ins) => format!(
+            "{{\"mean_kwh\":{:.3},\"max_kwh\":{:.3},\"shadowed_pct\":{:.2}}}",
+            ins.mean_kwh, ins.max_kwh, ins.shadowed_pct
+        ),
+        None => "null".to_string(),
+    };
     Ok(format!(
         concat!(
             "{{\n",
@@ -70,6 +77,7 @@ pub fn generate_and_eval_json(
             "  \"volumetric_features\": {},\n",
             "  \"flood\": {},\n",
             "  \"twi\": {},\n",
+            "  \"insolation\": {},\n",
             "  \"eval\": {}\n",
             "}}"
         ),
@@ -87,6 +95,7 @@ pub fn generate_and_eval_json(
         pkg.volumetric_features.len(),
         flood_json,
         twi_json,
+        insol_json,
         eval.to_json()
     ))
 }
@@ -281,5 +290,25 @@ world res=64 size=2048 max_h=1200 sea=0 seed=60
         let mean = twi.get("mean_twi").and_then(JsonVal::as_f64).unwrap_or(0.0);
         let p95 = twi.get("p95_twi").and_then(JsonVal::as_f64).unwrap_or(0.0);
         assert!(mean > 1.0 && p95 > mean, "unexpected TWI stats: mean={mean} p95={p95}");
+    }
+
+    #[test]
+    fn wasm_api_supports_clear_sky_insolation_kwh_and_seasons() {
+        let dsl = "\
+world res=64 size=2048 max_h=1400 sea=0 seed=61
+| ridged freq=1.5 oct=5 sharp=2.1 amp=1200 mode=replace
+| mask_insolation latitude=45 season=summer samples=13 out=insolation_mask
+| hydro fill_lakes=false
+| biome theme=alpine
+";
+        let out = generate_and_eval_json(dsl, 64, None).unwrap();
+        let parsed = parse_json(&out).unwrap();
+        let ins = parsed.get("insolation").expect("insolation telemetry must be present");
+        let mean_kwh = ins.get("mean_kwh").and_then(JsonVal::as_f64).unwrap_or(0.0);
+        let max_kwh = ins.get("max_kwh").and_then(JsonVal::as_f64).unwrap_or(0.0);
+        assert!(
+            mean_kwh > 2.0 && max_kwh >= mean_kwh,
+            "expected physical kWh/m^2/day stats, got mean={mean_kwh} max={max_kwh}"
+        );
     }
 }

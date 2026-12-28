@@ -1239,7 +1239,7 @@ fn v3510_twi_50th_op_and_strict_unit_partition_splatmap_cli() {
         .get("dsl_ops")
         .and_then(|v| v.as_array())
         .expect("dsl_ops must be a JSON array");
-    assert_eq!(ops.len(), 50, "strath v3.5.10 must expose exact 50 DSL operators");
+    assert!(ops.len() >= 50, "strath must expose >= 50 DSL operators");
     assert!(ops.iter().any(|o| o.as_str() == Some("mask_twi")));
 
     // 2. Build a terrain defining 4 semantic masks (cliff, meadow, twi_wet, snow) and export strict RGBA splatmap.png
@@ -1314,6 +1314,124 @@ world res=64 size=2048 max_h=1600 sea=0 seed=60
     assert!(!bad.status.success());
     let stderr = String::from_utf8_lossy(&bad.stderr);
     assert!(!stderr.contains("panicked") && stderr.contains("error:"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v3511_52_ops_clear_sky_insolation_and_r16_png_import_closed_loop() {
+    use strath::field::{HeightField, WorldScale};
+    use strath::io::raster::{write_heightmap_png_with_range, write_r16_with_range};
+
+    let bin = env!("CARGO_BIN_EXE_strath");
+    let dir = std::env::temp_dir().join("strath_integration_v3511_insol_r16");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Verify MCP `strath_list` advertises exact 52 DSL operators (including import_r16, import_png, mask_insolation)
+    let mut srv = strath::mcp::McpServer::new();
+    let list_resp = srv
+        .handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"strath_list","arguments":{}}}"#)
+        .unwrap();
+    let outer = parse_json(&list_resp).unwrap();
+    let text = outer
+        .get("result")
+        .and_then(|r| r.get("content"))
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|x| x.get("text"))
+        .and_then(|t| t.as_str())
+        .unwrap();
+    let inner = parse_json(text).unwrap();
+    let ops = inner
+        .get("dsl_ops")
+        .and_then(|v| v.as_array())
+        .expect("dsl_ops must be a JSON array");
+    assert_eq!(ops.len(), 52, "strath v3.5.11 must expose exact 52 DSL operators");
+    assert!(ops.iter().any(|o| o.as_str() == Some("import_r16")));
+    assert!(ops.iter().any(|o| o.as_str() == Some("import_png")));
+    assert!(ops.iter().any(|o| o.as_str() == Some("mask_insolation")));
+
+    // 2. Write a 64x64 1000m-relief ridge to `.r16` and `.png`, import via DSL `import_r16` + `import_png`,
+    //    and run `mask_insolation latitude=45 season=equinox samples=13`
+    let mut src = HeightField::new(
+        64,
+        64,
+        WorldScale {
+            world_size_m: 2048.0,
+            max_elevation_m: 1000.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        },
+    );
+    for y in 0..64 {
+        let dist = (y as f32 - 32.0).abs();
+        let elev = (1000.0 - dist * 30.0).max(40.0);
+        for x in 0..64 {
+            let i = src.idx(x, y);
+            src.bedrock[i] = elev;
+        }
+    }
+    let p_r16 = dir.join("ridge.r16");
+    let p_png = dir.join("ridge16.png");
+    write_r16_with_range(&p_r16, &src, 0.0, 1000.0).unwrap();
+    write_heightmap_png_with_range(&p_png, &src, 0.0, 1000.0).unwrap();
+
+    let r16_s = p_r16.to_string_lossy().replace('\\', "/");
+    let png_s = p_png.to_string_lossy().replace('\\', "/");
+    let dsl_r16 = format!(
+        "\
+world res=64 size=2048 max_h=1000 sea=0 seed=61
+| import_r16 path=\"{r16_s}\" endian=le min_h=0 max_h=1000
+| mask_insolation latitude=45 season=equinox samples=13 out=insolation_mask
+| hydro fill_lakes=false
+| biome theme=alpine
+"
+    );
+    let dsl_path = dir.join("r16_insol.strath");
+    std::fs::write(&dsl_path, &dsl_r16).unwrap();
+
+    let out_dir = dir.join("out_r16");
+    let res = Command::new(bin)
+        .args([
+            "build",
+            "--dsl",
+            dsl_path.to_str().unwrap(),
+            "--res",
+            "64",
+            "--cpu",
+            "--export-masks",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "v3.5.11 import_r16 + mask_insolation CLI build failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert!(out_dir.join("masks/insolation_mask.png").exists());
+
+    // Also verify `import_png` via in-memory pipeline execution
+    let dsl_png = format!(
+        "\
+world res=64 size=2048 max_h=1000 sea=0 seed=61
+| import_png path=\"{png_s}\" min_h=0 max_h=1000
+| mask_insolation latitude=45 season=winter samples=13 out=winter_sun
+| hydro fill_lakes=false min_flow=99999999 wf_flow=99999999 carve=0
+"
+    );
+    let pipe = strath::dsl::parse_dsl(&dsl_png).unwrap();
+    let pkg = strath::dsl::execute_pipeline(&pipe, strath::gpu::ComputeBackend::Cpu, None).unwrap();
+    let ins = pkg.insolation.expect("insolation field must be populated");
+    assert!(ins.mean_kwh > 0.5 && ins.max_kwh > ins.mean_kwh);
+    for i in 0..src.len() {
+        assert!(
+            (pkg.field.elevation_idx(i) - src.bedrock[i]).abs() < 0.05,
+            "import_png DSL roundtrip exceeded 0.05m"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

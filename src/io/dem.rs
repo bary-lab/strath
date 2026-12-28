@@ -766,6 +766,62 @@ pub fn import_esri_asc_file(
     import_esri_asc_str(hf, &text, cfg, sync_world_scale)
 }
 
+/// Decodes an in-memory 16-bit raw unsigned integer heightmap (`.r16` / `.raw`, Unreal / Unity /
+/// Gaea / World Machine standard) and resamples it directly into `hf`. Zero file I/O (WASM-safe).
+pub fn import_r16_bytes(
+    hf: &mut HeightField,
+    bytes: &[u8],
+    cfg: &DemImportConfig,
+) -> Result<DemGrid, String> {
+    let grid = parse_r16_bytes(bytes, cfg.src_width, cfg.src_height, cfg.big_endian)?;
+    apply_dem_to_heightfield(hf, &grid, cfg);
+    Ok(grid)
+}
+
+/// Loads a 16-bit raw `.r16` / `.raw` heightmap file from disk and resamples it into `hf`.
+pub fn import_r16_file(
+    hf: &mut HeightField,
+    path: &Path,
+    cfg: &DemImportConfig,
+) -> Result<DemGrid, String> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("failed to read `.r16` `{}`: {e}", path.display()))?;
+    import_r16_bytes(hf, &bytes, cfg)
+}
+
+/// Decodes an in-memory 8-bit or 16-bit grayscale PNG heightmap and resamples it into `hf`.
+/// Zero file I/O (WASM-safe).
+pub fn import_png_bytes(
+    hf: &mut HeightField,
+    bytes: &[u8],
+    cfg: &DemImportConfig,
+) -> Result<DemGrid, String> {
+    let img = decode_png_heightmap(bytes)?;
+    let grid = DemGrid {
+        width: img.width,
+        height: img.height,
+        samples: img.values,
+        is_metric: false,
+        cell_size_m: None,
+        xll: None,
+        yll: None,
+        nodata_repaired: 0,
+    };
+    apply_dem_to_heightfield(hf, &grid, cfg);
+    Ok(grid)
+}
+
+/// Loads an 8-bit or 16-bit grayscale PNG heightmap file from disk and resamples it into `hf`.
+pub fn import_png_file(
+    hf: &mut HeightField,
+    path: &Path,
+    cfg: &DemImportConfig,
+) -> Result<DemGrid, String> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("failed to read PNG `{}`: {e}", path.display()))?;
+    import_png_bytes(hf, &bytes, cfg)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -947,6 +1003,87 @@ NODATA_value -9999
 
         assert!(parse_esri_ascii_grid("ncols 4\nnrows 4\ncellsize -5\n").is_err());
         assert!(parse_esri_ascii_grid("ncols 4\nnrows 4\n1 2 3").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r16_and_png16_dedicated_importers_roundtrip_within_5cm_and_reject_corrupt_inputs() {
+        let mut src_hf = HeightField::new(
+            64,
+            64,
+            WorldScale {
+                world_size_m: 2048.0,
+                max_elevation_m: 1000.0,
+                sea_level_m: 0.0,
+                tileable: false,
+            },
+        );
+        for y in 0..64 {
+            for x in 0..64 {
+                let u = x as f32 / 63.0;
+                let v = y as f32 / 63.0;
+                let i = src_hf.idx(x, y);
+                src_hf.bedrock[i] = 1000.0 * (0.5 * u + 0.35 * v + 0.15 * (u * 6.0).sin().abs());
+            }
+        }
+        let dir = std::env::temp_dir().join("strath_r16_png16_v3511");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p_r16 = dir.join("world.r16");
+        let p_png = dir.join("world16.png");
+        write_r16_with_range(&p_r16, &src_hf, 0.0, 1000.0).unwrap();
+        write_heightmap_png_with_range(&p_png, &src_hf, 0.0, 1000.0).unwrap();
+
+        let cfg = DemImportConfig {
+            min_elevation_m: Some(0.0),
+            max_elevation_m: Some(1000.0),
+            ..DemImportConfig::default()
+        };
+        let mut dst_r16 = HeightField::new(64, 64, src_hf.scale);
+        let gr = import_r16_file(&mut dst_r16, &p_r16, &cfg).unwrap();
+        assert_eq!((gr.width, gr.height), (64, 64));
+
+        let mut dst_png = HeightField::new(64, 64, src_hf.scale);
+        let gp = import_png_file(&mut dst_png, &p_png, &cfg).unwrap();
+        assert_eq!((gp.width, gp.height), (64, 64));
+
+        let mut max_err_r16 = 0.0f32;
+        let mut max_err_png = 0.0f32;
+        for i in 0..src_hf.len() {
+            max_err_r16 = max_err_r16.max((src_hf.bedrock[i] - dst_r16.bedrock[i]).abs());
+            max_err_png = max_err_png.max((src_hf.bedrock[i] - dst_png.bedrock[i]).abs());
+        }
+        assert!(
+            max_err_r16 < 0.05,
+            "1000m .r16 roundtrip max error {max_err_r16:.5}m exceeds 0.05m"
+        );
+        assert!(
+            max_err_png < 0.05,
+            "1000m PNG16 roundtrip max error {max_err_png:.5}m exceeds 0.05m"
+        );
+
+        // Big-endian explicit non-square buffer test
+        let be_bytes: Vec<u8> = [0u16, 32768u16, 65535u16, 16384u16, 49152u16, 65535u16]
+            .iter()
+            .flat_map(|v| v.to_be_bytes())
+            .collect();
+        let be_cfg = DemImportConfig {
+            src_width: Some(3),
+            src_height: Some(2),
+            big_endian: true,
+            min_elevation_m: Some(0.0),
+            max_elevation_m: Some(1000.0),
+            ..DemImportConfig::default()
+        };
+        let mut dst_be = HeightField::new(16, 16, src_hf.scale);
+        let gbe = import_r16_bytes(&mut dst_be, &be_bytes, &be_cfg).unwrap();
+        assert_eq!((gbe.width, gbe.height), (3, 2));
+
+        // Corrupt / truncated / odd-length files return clean Err without panicking
+        assert!(import_r16_bytes(&mut dst_be, &[1, 2, 3], &cfg).is_err());
+        assert!(import_r16_bytes(&mut dst_be, &[0u8; 20], &cfg).is_err()); // 10 samples not square
+        assert!(import_png_bytes(&mut dst_be, b"NOT_A_PNG_FILE", &cfg).is_err());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
