@@ -2364,7 +2364,7 @@ fn v3521_68_ops_yokoyama_openness_and_mesa_strata_cli() {
         .get("dsl_ops")
         .and_then(|v| v.as_array())
         .expect("dsl_ops must be a JSON array");
-    assert_eq!(ops.len(), 68, "strath v3.5.21 must expose exact 68 DSL operators");
+    assert!(ops.len() >= 68, "strath must expose >= 68 DSL operators");
     assert!(ops.iter().any(|o| o.as_str() == Some("mask_openness")));
     assert!(ops.iter().any(|o| o.as_str() == Some("mesa_strata")));
 
@@ -2410,6 +2410,84 @@ world res=64 size=1600 max_h=1000 sea=0 seed=71
         String::from_utf8_lossy(&build.stderr)
     );
     assert!(out_dir.join("masks/gully_open.png").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v3522_70_ops_milestone_zt_curvature_and_impact_crater_cli() {
+    let bin = env!("CARGO_BIN_EXE_strath");
+    let dir = std::env::temp_dir().join("strath_integration_v3522_curv_crater");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Verify MCP `strath_list` hits the exact 70-DSL-operator milestone!
+    let mut srv = strath::mcp::McpServer::new();
+    let list_resp = srv
+        .handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"strath_list","arguments":{}}}"#)
+        .unwrap();
+    let outer = parse_json(&list_resp).unwrap();
+    let text = outer
+        .get("result")
+        .and_then(|r| r.get("content"))
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|x| x.get("text"))
+        .and_then(|t| t.as_str())
+        .unwrap();
+    let inner = parse_json(text).unwrap();
+    let ops = inner
+        .get("dsl_ops")
+        .and_then(|v| v.as_array())
+        .expect("dsl_ops must be a JSON array");
+    assert_eq!(ops.len(), 70, "strath v3.5.22 must expose exact 70 DSL operators");
+    assert!(ops.iter().any(|o| o.as_str() == Some("mask_curvature_zt")));
+    assert!(ops.iter().any(|o| o.as_str() == Some("impact_crater")));
+
+    // 2. End-to-end CLI inspect + build with `impact_crater` + `mask_curvature kind=gaussian`
+    let dsl_path = dir.join("tycho_crater.strath");
+    let dsl = "\
+world res=64 size=2560 max_h=1200 sea=0 seed=72
+| fbm freq=0.9 oct=3 amp=40 mode=replace
+| normalize min=280 max=320
+| impact_crater x=0.5 y=0.5 radius=600 depth=180 rim_height=65 central_peak=0.35 ejecta=0.4 seed=72
+| mask_curvature kind=gaussian gain=1.2 out=gauss_curv
+| mask_curvature_zt kind=profile gain=1.0 out=prof_curv
+| hydro fill_lakes=false
+| biome theme=volcanic
+";
+    std::fs::write(&dsl_path, dsl).unwrap();
+
+    let insp = Command::new(bin)
+        .args(["inspect", dsl_path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(insp.status.success());
+    let insp_txt = String::from_utf8_lossy(&insp.stdout);
+    assert!(insp_txt.contains("\"gauss_curv\"") && insp_txt.contains("\"prof_curv\""));
+
+    let out_dir = dir.join("out");
+    let build = Command::new(bin)
+        .args([
+            "build",
+            "--dsl",
+            dsl_path.to_str().unwrap(),
+            "--res",
+            "64",
+            "--cpu",
+            "--export-masks",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "v3.5.22 build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    assert!(out_dir.join("masks/gauss_curv.png").exists());
+    assert!(out_dir.join("masks/prof_curv.png").exists());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

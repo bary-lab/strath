@@ -595,3 +595,16 @@
   - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
   - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**155/155**（123 单元测试 + 32 集成测试）全绿！
   - 双档 `release-lite` 体积：`lite` = **865.0 KiB (`885,712 B`, `<= 900 KiB`)**、`full` = **2.29 MiB (`2,404,576 B`, 仅增 `+32 B`, `<= 2.64 MiB`)**。
+
+## `v3.5.22` — 70 算子 + 160+ 测试双里程碑：Zevenbergen-Thorne 微分曲率 (`mask_curvature_zt`) & 复杂行星撞击坑 (`impact_crater`)
+- **Zevenbergen & Thorne (1987) 解析二阶微分地貌曲率 ([`src/mask.rs`](./src/mask.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs), [`src/wasm_api.rs`](./src/wasm_api.rs))**：
+  - 新增第 69 个 DSL 算子 `mask_curvature_zt`（同时向下兼容升级 `mask_curvature kind=profile|plan|mean|gaussian`）：基于 3×3 局地二次多项式微分（`p, q, r, s, t`）精确求解 `profile`（沿坡加速度/侵蚀曲率）、`plan`（等高线汇流/发散曲率）、`mean`（平均曲率 $H$）与 `gaussian`（高斯曲率 $K = \kappa_1 \kappa_2$），计算物理统计 `mean_curv`、`std_curv`、`convex_pct`、`concave_pct` 并透传至 `wasm_api::generate_and_eval_json`。
+  - 解析单元测试验证：抛物面 $z = a(x^2 + y^2)$ 内部平均曲率与高斯曲率分别精确匹配解析解 $2a$ 与 $4a^2$（误差 `< 1%`）；圆柱槽谷 $z = a x^2$ 高斯曲率精确为 `0`（`< 1e-4`）；水平平面 4 种曲率均严格等于 `0.0`。
+- **复杂行星撞击坑与中央反弹峰算子 ([`src/tectonics.rs`](./src/tectonics.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs))**：
+  - 新增第 70 个 DSL 算子 `impact_crater`（`ImpactCraterConfig`、`apply_impact_crater`）：刻画抛物线挖掘坑底、可选复杂撞击坑中央反弹隆起峰（`central_peak > 0`）与内壁阶地、陡峭隆起坑缘环壁以及 $u^{-3}$ 幂律放射状溅射毯，支持 `mask=<name>` 局部调制；MCP `strath_list` 精确暴露 **70 个 DSL 算子**（正式达成 **70 算子里程碑**）。
+  - 解析单元测试验证：复杂撞击坑中央峰显著高于周边环形槽谷且坑缘高于外围基准面；`central_peak == 0` 退化为单调凹碗且 Priority-Flood 封闭蓄水体积与水深均显著为正；确定性可复现且外围零扰动。
+- **全栈三目标验证、安全审计与体积核验**：
+  - `#![forbid(unsafe_code)]`：`0` `unsafe`、`0` 生产 `.unwrap()/.expect()`。
+  - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
+  - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**161/161**（128 单元测试 + 33 集成测试）全绿，正式达成 **70 DSL 算子 + 160+ 双模式测试双里程碑**！
+  - 双档 `release-lite` 体积：`lite` = **865.0 KiB (`885,744 B`, 仅增 `+32 B`, `<= 900 KiB`)**、`full` = **2.29 MiB (`2,404,608 B`, 仅增 `+32 B`, `<= 2.64 MiB`)**。

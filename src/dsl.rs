@@ -34,24 +34,25 @@ use crate::level::{
     route_road,
 };
 use crate::mask::{
-    CurvatureMode, FloodConfig, FloodField, FloodMode, GeomorphonConfig, InsolationConfig,
-    InsolationField, LandslideConfig, MaskCombineOp, MaskRegister, OpennessConfig, OpennessField,
-    OpennessMode, RusleConfig, RusleField, SnowDriftConfig, SolarSeason, SvfConfig, SvfField,
-    TpiConfig, TpiField, TpiMode, TwiConfig, TwiField, ViewshedConfig, WildfireConfig,
-    WildfireField, WindExposureConfig, WindExposureField, apply_hardness_mask, mask_blur,
-    mask_cavity, mask_combine, mask_curvature, mask_flood, mask_flow, mask_height,
-    mask_insolation_with_config, mask_landform, mask_landslide, mask_openness, mask_slope,
-    mask_snow_drift, mask_soil_erosion, mask_svf, mask_tpi, mask_twi, mask_viewshed,
-    mask_watershed, mask_wildfire, mask_wind_exposure,
+    CurvatureKind, CurvatureMode, CurvatureZtConfig, CurvatureZtField, FloodConfig, FloodField,
+    FloodMode, GeomorphonConfig, InsolationConfig, InsolationField, LandslideConfig, MaskCombineOp,
+    MaskRegister, OpennessConfig, OpennessField, OpennessMode, RusleConfig, RusleField,
+    SnowDriftConfig, SolarSeason, SvfConfig, SvfField, TpiConfig, TpiField, TpiMode, TwiConfig,
+    TwiField, ViewshedConfig, WildfireConfig, WildfireField, WindExposureConfig, WindExposureField,
+    apply_hardness_mask, mask_blur, mask_cavity, mask_combine, mask_curvature, mask_curvature_zt,
+    mask_flood, mask_flow, mask_height, mask_insolation_with_config, mask_landform, mask_landslide,
+    mask_openness, mask_slope, mask_snow_drift, mask_soil_erosion, mask_svf, mask_tpi, mask_twi,
+    mask_viewshed, mask_watershed, mask_wildfire, mask_wind_exposure,
 };
 use crate::noise::FractalParams;
 use crate::tectonics::{
-    BlendMode, CanyonMeanderConfig, KarstConfig, LochConfig, MesaStrataConfig, SandDunesConfig,
-    StrataConfig, StratovolcanoConfig, TectonicConfig, VolcanoConfig, apply_canyon_meander,
-    apply_canyon_river_ribbon, apply_domain_warp, apply_fbm, apply_glacial_valley,
-    apply_highland_escarpment, apply_island_archipelago, apply_karst_dissolve, apply_mesa_strata,
-    apply_ridged, apply_river_or_loch_basin, apply_sand_dunes, apply_strata_terrace,
-    apply_stratovolcano, apply_swiss, apply_tectonic_voronoi, apply_volcano_caldera,
+    BlendMode, CanyonMeanderConfig, ImpactCraterConfig, KarstConfig, LochConfig, MesaStrataConfig,
+    SandDunesConfig, StrataConfig, StratovolcanoConfig, TectonicConfig, VolcanoConfig,
+    apply_canyon_meander, apply_canyon_river_ribbon, apply_domain_warp, apply_fbm,
+    apply_glacial_valley, apply_highland_escarpment, apply_impact_crater, apply_island_archipelago,
+    apply_karst_dissolve, apply_mesa_strata, apply_ridged, apply_river_or_loch_basin,
+    apply_sand_dunes, apply_strata_terrace, apply_stratovolcano, apply_swiss,
+    apply_tectonic_voronoi, apply_volcano_caldera,
 };
 use crate::volumetric::{ArchConfig, CaveConfig, OverhangCliffConfig, VolumetricFeature};
 use std::collections::HashMap;
@@ -134,6 +135,8 @@ pub struct TerrainPackage {
     pub svf: Option<SvfField>,
     /// Optional Yokoyama (2002) Positive/Negative Topographic Openness (`mask_openness`) metrics.
     pub openness: Option<OpennessField>,
+    /// Optional Zevenbergen & Thorne (1987) 2nd-order differential curvature (`mask_curvature` / `mask_curvature_zt`) metrics.
+    pub curvature_zt: Option<CurvatureZtField>,
     pub theme: BiomeTheme,
     pub backend_name: String,
     pub used_gpu: bool,
@@ -507,6 +510,7 @@ pub fn execute_pipeline(
     let mut rusle: Option<RusleField> = None;
     let mut svf: Option<SvfField> = None;
     let mut openness: Option<OpennessField> = None;
+    let mut curvature_zt: Option<CurvatureZtField> = None;
     let mut used_gpu = false;
     let mut stage_timings_ms = Vec::new();
 
@@ -654,6 +658,7 @@ pub fn execute_pipeline(
                 | "mesa_strata"
                 | "volcano"
                 | "stratovolcano"
+                | "impact_crater"
                 | "canyon"
                 | "canyon_river"
                 | "glacial_valley"
@@ -703,13 +708,43 @@ pub fn execute_pipeline(
             }
             "mask_curvature" => {
                 let out_name = arg_out(&st.args, "curvature");
-                let mode = st
-                    .args
-                    .get("mode")
-                    .and_then(|s| CurvatureMode::from_str_name(s))
-                    .unwrap_or(CurvatureMode::Convex);
-                let strength = get_f32(&st.args, "strength", 1.5);
-                masks.insert(out_name, mask_curvature(&hf, mode, strength));
+                if let Some(ks) = st.args.get("kind") {
+                    let kind = CurvatureKind::from_str_name(ks).ok_or_else(|| {
+                        format!("unknown mask_curvature kind `{ks}` (expected profile|plan|mean|gaussian)")
+                    })?;
+                    let cfg = CurvatureZtConfig {
+                        kind,
+                        gain: get_f32(&st.args, "gain", 1.0),
+                    };
+                    let (m, cfield) = mask_curvature_zt(&hf, cfg);
+                    masks.insert(out_name, m);
+                    curvature_zt = Some(cfield);
+                } else {
+                    let mode = st
+                        .args
+                        .get("mode")
+                        .and_then(|s| CurvatureMode::from_str_name(s))
+                        .unwrap_or(CurvatureMode::Convex);
+                    let strength = get_f32(&st.args, "strength", 1.5);
+                    masks.insert(out_name, mask_curvature(&hf, mode, strength));
+                }
+            }
+            "mask_curvature_zt" => {
+                let out_name = arg_out(&st.args, "curv_mask");
+                let d = CurvatureZtConfig::default();
+                let kind = match st.args.get("kind") {
+                    None => d.kind,
+                    Some(ks) => CurvatureKind::from_str_name(ks).ok_or_else(|| {
+                        format!("unknown mask_curvature_zt kind `{ks}` (expected profile|plan|mean|gaussian)")
+                    })?,
+                };
+                let cfg = CurvatureZtConfig {
+                    kind,
+                    gain: get_f32(&st.args, "gain", d.gain),
+                };
+                let (m, cfield) = mask_curvature_zt(&hf, cfg);
+                masks.insert(out_name, m);
+                curvature_zt = Some(cfield);
             }
             "mask_flow" => {
                 let out_name = arg_out(&st.args, "flow");
@@ -1726,6 +1761,20 @@ pub fn execute_pipeline(
                 };
                 apply_mesa_strata(&mut hf, cfg);
             }
+            "impact_crater" => {
+                let d = ImpactCraterConfig::default();
+                let cfg = ImpactCraterConfig {
+                    x: get_f32(&st.args, "x", d.x),
+                    y: get_f32(&st.args, "y", d.y),
+                    radius_m: get_f32(&st.args, "radius", d.radius_m),
+                    depth_m: get_f32(&st.args, "depth", d.depth_m),
+                    rim_height_m: get_f32(&st.args, "rim_height", d.rim_height_m),
+                    central_peak: get_f32(&st.args, "central_peak", d.central_peak),
+                    ejecta: get_f32(&st.args, "ejecta", d.ejecta),
+                    seed: stage_seed,
+                };
+                apply_impact_crater(&mut hf, cfg);
+            }
             other => {
                 return Err(format!("unknown DSL stage `{other}`"));
             }
@@ -1780,6 +1829,7 @@ pub fn execute_pipeline(
         rusle,
         svf,
         openness,
+        curvature_zt,
         theme,
         backend_name: format!("{} ({})", dev.name, dev.backend),
         used_gpu,
@@ -1944,6 +1994,7 @@ pub fn inspect_pipeline(pipeline: &Pipeline, res_override: Option<usize>) -> Pip
             "mask_height" => Some("height"),
             "mask_slope" => Some("slope"),
             "mask_curvature" => Some("curvature"),
+            "mask_curvature_zt" => Some("curv_mask"),
             "mask_flow" => Some("flow"),
             "mask_cavity" => Some("cavity"),
             "mask_insolation" => Some("insolation"),

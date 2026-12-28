@@ -1512,6 +1512,134 @@ pub fn apply_mesa_strata(hf: &mut HeightField, cfg: MesaStrataConfig) {
     hf.hardness.copy_from_slice(&new_hard);
 }
 
+/// Configuration for Complex Planetary Impact Crater & Central Rebound Peak (`impact_crater`).
+#[derive(Debug, Clone, Copy)]
+pub struct ImpactCraterConfig {
+    /// Crater center X (`0.0..=1.0` normalized UV, or `> 1.0` physical meters; default `0.5`).
+    pub x: f32,
+    /// Crater center Y (`0.0..=1.0` normalized UV, or `> 1.0` physical meters; default `0.5`).
+    pub y: f32,
+    /// Crater rim radius $R$ in meters (default `600.0`).
+    pub radius_m: f32,
+    /// Excavation depth below ambient datum in meters (default `180.0`).
+    pub depth_m: f32,
+    /// Structural rim uplift height above ambient datum in meters (default `65.0`).
+    pub rim_height_m: f32,
+    /// Central rebound peak height as a fraction of `depth_m` (`0.0` = simple bowl, `0.35` = complex crater).
+    pub central_peak: f32,
+    /// Radial ejecta blanket & ray amplitude in `[0.0, 1.5]` (default `0.4`).
+    pub ejecta: f32,
+    /// Deterministic rim & ejecta ray seed (default `42`).
+    pub seed: u32,
+}
+
+impl Default for ImpactCraterConfig {
+    fn default() -> Self {
+        Self {
+            x: 0.5,
+            y: 0.5,
+            radius_m: 600.0,
+            depth_m: 180.0,
+            rim_height_m: 65.0,
+            central_peak: 0.35,
+            ejecta: 0.4,
+            seed: 42,
+        }
+    }
+}
+
+/// Sculpts a planetary impact crater: excavated parabolic cavity, optional complex-crater central
+/// rebound peak (`central_peak > 0`) & terraced inner rim wall, uplifted circular rim crest, and
+/// power-law radial ejecta blanket (`u^-3`) with ejecta ray modulation.
+#[inline(never)]
+pub fn apply_impact_crater(hf: &mut HeightField, cfg: ImpactCraterConfig) {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    if w < 3 || h < 3 || cfg.radius_m <= 1.0 {
+        return;
+    }
+
+    let world = hf.scale.world_size_m.max(1.0);
+    let cell_m = hf.cell_size_m().max(0.25);
+    let cx = if (0.0..=1.0).contains(&cfg.x) {
+        cfg.x * world
+    } else {
+        cfg.x.clamp(0.0, world)
+    };
+    let cy = if (0.0..=1.0).contains(&cfg.y) {
+        cfg.y * world
+    } else {
+        cfg.y.clamp(0.0, world)
+    };
+    let rad = cfg.radius_m.clamp(cell_m * 2.0, world * 0.9);
+    let depth = cfg.depth_m.clamp(1.0, 4000.0);
+    let rim_h = cfg.rim_height_m.clamp(0.0, 2000.0);
+    let cpeak = cfg.central_peak.clamp(0.0, 0.90);
+    let ejecta = cfg.ejecta.clamp(0.0, 1.5);
+    let outer_u = 2.6f32;
+    let phase = ((cfg.seed.wrapping_mul(2654435761) & 0xFFFF) as f32 / 65536.0) * std::f32::consts::TAU;
+
+    let mut deltas = vec![0.0f32; n];
+    par_for_each_row_mut(&mut deltas, w, |y, row| {
+        let wy = y as f32 * cell_m;
+        let dy = wy - cy;
+        for (x, dst) in row.iter_mut().enumerate() {
+            let wx = x as f32 * cell_m;
+            let dx = wx - cx;
+            let r = dx.hypot(dy);
+            let u = r / rad;
+            if u >= outer_u {
+                *dst = 0.0;
+                continue;
+            }
+            let ang = dy.atan2(dx) + phase;
+            // Subtle deterministic rim irregularity & radial ejecta rays
+            let rim_var = 1.0 + 0.04 * (3.0 * ang).sin() + 0.03 * (7.0 * ang + 1.1).cos();
+            let u_eff = u / rim_var;
+
+            let dz = if u_eff < 1.0 {
+                // Excavated parabolic cavity rising cleanly to uplifted rim crest at u = 1.0
+                let bowl = -depth + (depth + rim_h) * u_eff.powf(2.15);
+                // Complex crater central rebound uplift peak (strictly zero when cpeak == 0)
+                let uplift = if cpeak > 0.0 {
+                    let peak_h = cpeak * depth * (-(u_eff / 0.17).powi(2)).exp();
+                    // Subtle inner-wall slump terrace ring near u ~ 0.80
+                    let terrace = 0.035 * depth * cpeak * (-(u_eff - 0.80).powi(2) / 0.008).exp();
+                    peak_h + terrace
+                } else {
+                    0.0
+                };
+                bowl + uplift
+            } else {
+                // Classic planetary power-law rim & ejecta blanket decay (u^-3) with smooth taper
+                let decay = u_eff.powf(-3.0);
+                let taper = 1.0 - smoothstep(1.95, outer_u, u_eff);
+                let ray = if ejecta > 0.0 {
+                    let rpat = 0.5 + 0.30 * (9.0 * ang).sin() + 0.20 * (15.0 * ang + 0.7).cos();
+                    1.0 + ejecta * 0.55 * rpat * (-(u_eff - 1.0) * 1.1).exp()
+                } else {
+                    1.0
+                };
+                rim_h * decay * ray * taper
+            };
+            *dst = dz;
+        }
+    });
+
+    for (i, &dz) in deltas.iter().enumerate() {
+        if dz < 0.0 {
+            let rem = -dz;
+            let take_sed = hf.sediment[i].min(rem);
+            hf.sediment[i] -= take_sed;
+            hf.bedrock[i] -= rem - take_sed;
+            hf.wear[i] += rem;
+        } else if dz > 0.0 {
+            hf.deposit_cell(i, dz);
+        }
+    }
+}
+
 #[inline]
 pub fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
@@ -1825,5 +1953,106 @@ mod tests {
             mid_band < flat_bench && mid_band < steep_cliff,
             "expected bimodal slope distribution with trough in mid band: flat={flat_bench}, mid={mid_band}, cliff={steep_cliff}"
         );
+    }
+
+    #[test]
+    fn impact_crater_forms_complex_central_peak_rim_and_simple_bowl_lake() {
+        use crate::mask::{FloodConfig, FloodMode, simulate_flood};
+
+        let scale = WorldScale {
+            world_size_m: 2560.0, // 81x81 => cell_m = 32m
+            max_elevation_m: 1200.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let datum = 300.0f32;
+
+        // 1. Complex crater with central rebound peak
+        let mut complex = HeightField::new(81, 81, scale);
+        complex.bedrock.fill(datum);
+        apply_impact_crater(
+            &mut complex,
+            ImpactCraterConfig {
+                x: 0.5,
+                y: 0.5,
+                radius_m: 560.0,
+                depth_m: 180.0,
+                rim_height_m: 65.0,
+                central_peak: 0.40,
+                ejecta: 0.45,
+                seed: 42,
+            },
+        );
+        assert_eq!(complex.count_non_finite(), 0);
+        let h_center = complex.elevation(40, 40);
+        // Annular moat sits ~7 cells (~224m = 0.40 R) from center
+        let h_moat = complex.elevation(47, 40);
+        // Rim crest sits ~17-18 cells (~560m = 1.0 R) from center
+        let h_rim = (55..=60)
+            .map(|x| complex.elevation(x, 40))
+            .fold(0.0f32, f32::max);
+        assert!(
+            h_center > h_moat + 20.0,
+            "complex crater central peak ({h_center:.1}m) must rise >20m above annular moat ({h_moat:.1}m)"
+        );
+        assert!(
+            h_rim > datum + 45.0,
+            "crater rim ({h_rim:.1}m) must rise well above ambient datum ({datum:.1}m)"
+        );
+
+        // 2. Simple crater (central_peak == 0) degenerates into monotonic concave bowl holding positive lake volume
+        let mut simple = HeightField::new(81, 81, scale);
+        simple.bedrock.fill(datum);
+        apply_impact_crater(
+            &mut simple,
+            ImpactCraterConfig {
+                x: 0.5,
+                y: 0.5,
+                radius_m: 560.0,
+                depth_m: 180.0,
+                rim_height_m: 65.0,
+                central_peak: 0.0,
+                ejecta: 0.3,
+                seed: 42,
+            },
+        );
+        assert_eq!(simple.count_non_finite(), 0);
+        assert!(simple.elevation(40, 40) < simple.elevation(47, 40));
+        assert!(simple.elevation(47, 40) < simple.elevation(57, 40));
+        let fl = simulate_flood(
+            &simple,
+            FloodConfig {
+                mode: FloodMode::Lake,
+                level_m: 0.0,
+                max_depth_m: None,
+            },
+        );
+        assert!(
+            fl.total_volume_m3 > 50_000_000.0 && fl.max_depth_m > 180.0,
+            "simple crater bowl must hold deep Priority-Flood lake: vol={:.1} max_d={:.1}",
+            fl.total_volume_m3,
+            fl.max_depth_m
+        );
+    }
+
+    #[test]
+    fn impact_crater_ejecta_is_deterministic_and_bounded_finite() {
+        let scale = WorldScale {
+            world_size_m: 3600.0,
+            max_elevation_m: 1000.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let cfg = ImpactCraterConfig::default();
+        let mut a = HeightField::new(65, 65, scale);
+        a.bedrock.fill(250.0);
+        let mut b = a.clone();
+        apply_impact_crater(&mut a, cfg);
+        apply_impact_crater(&mut b, cfg);
+        assert_eq!(a.count_non_finite(), 0);
+        assert_eq!(a.bedrock, b.bedrock);
+        assert_eq!(a.sediment, b.sediment);
+        // Far corner (~2545m = 4.24*R > 2.6*R) stays completely undisturbed
+        assert!((a.elevation(0, 0) - 250.0).abs() < 1e-4);
     }
 }

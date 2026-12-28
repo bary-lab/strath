@@ -3277,6 +3277,214 @@ pub fn mask_openness(hf: &HeightField, cfg: OpennessConfig) -> (MaskField, Openn
     (mask, field)
 }
 
+/// Differential-geometry curvature family for Zevenbergen & Thorne (1987) (`mask_curvature` / `mask_curvature_zt`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CurvatureKind {
+    /// Profile curvature along steepest slope (flow acceleration/deceleration & erosion vs deposition).
+    Profile,
+    /// Plan (contour) curvature perpendicular to slope (overland flow convergence vs divergence).
+    Plan,
+    /// Exact mean surface curvature $H = \frac{1}{2}(\kappa_1 + \kappa_2)$ ($\text{m}^{-1}$).
+    Mean,
+    /// Exact Gaussian surface curvature $K = \kappa_1 \kappa_2$ ($\text{m}^{-2}$).
+    Gaussian,
+}
+
+impl CurvatureKind {
+    pub fn from_str_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "profile" | "prof" => Some(Self::Profile),
+            "plan" | "planform" | "contour" => Some(Self::Plan),
+            "mean" | "h" => Some(Self::Mean),
+            "gaussian" | "gauss" | "k" => Some(Self::Gaussian),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Profile => "profile",
+            Self::Plan => "plan",
+            Self::Mean => "mean",
+            Self::Gaussian => "gaussian",
+        }
+    }
+}
+
+/// Configuration for Zevenbergen & Thorne (1987) exact 2nd-order differential terrain curvature.
+#[derive(Debug, Clone, Copy)]
+pub struct CurvatureZtConfig {
+    /// Curvature metric (`Profile`, `Plan`, `Mean`, or `Gaussian`).
+    pub kind: CurvatureKind,
+    /// Contrast gain for `[0.0, 1.0]` mask normalization (default `1.0`).
+    pub gain: f32,
+}
+
+impl Default for CurvatureZtConfig {
+    fn default() -> Self {
+        Self {
+            kind: CurvatureKind::Mean,
+            gain: 1.0,
+        }
+    }
+}
+
+/// Physical Zevenbergen & Thorne (1987) differential curvature field & summary metrics.
+#[derive(Debug, Clone)]
+pub struct CurvatureZtField {
+    pub width: usize,
+    pub height: usize,
+    pub kind: CurvatureKind,
+    /// Raw physical curvature per cell (`m^-1` for profile/plan/mean, `m^-2` for gaussian).
+    pub curv: Vec<f32>,
+    /// Spatial mean curvature across interior cells.
+    pub mean_curv: f32,
+    /// Spatial standard deviation of curvature across interior cells.
+    pub std_curv: f32,
+    /// Percentage of interior cells with positive curvature (`curv > 1e-7`).
+    pub convex_pct: f32,
+    /// Percentage of interior cells with negative curvature (`curv < -1e-7`).
+    pub concave_pct: f32,
+}
+
+/// Computes exact 2nd-order differential terrain curvature (Zevenbergen & Thorne 1987 / Shary 1995)
+/// from 3×3 local quadratic surface fitting (`Profile`, `Plan`, `Mean`, or `Gaussian`).
+#[inline(never)]
+pub fn compute_curvature_zt(hf: &HeightField, cfg: CurvatureZtConfig) -> CurvatureZtField {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    if w < 3 || h < 3 {
+        return CurvatureZtField {
+            width: w,
+            height: h,
+            kind: cfg.kind,
+            curv: vec![0.0; n],
+            mean_curv: 0.0,
+            std_curv: 0.0,
+            convex_pct: 0.0,
+            concave_pct: 0.0,
+        };
+    }
+
+    let l = hf.cell_size_m().max(0.25) as f64;
+    let inv_2l = 1.0 / (2.0 * l);
+    let inv_l2 = 1.0 / (l * l);
+    let inv_4l2 = 1.0 / (4.0 * l * l);
+    let heights = hf.combined_heights();
+    let mut curv = vec![0.0f32; n];
+
+    let mut sum = 0.0f64;
+    let mut sum_sq = 0.0f64;
+    let mut count = 0usize;
+    let mut pos_cells = 0usize;
+    let mut neg_cells = 0usize;
+
+    for y in 1..h - 1 {
+        let rm = (y - 1) * w;
+        let r0 = y * w;
+        let rp = (y + 1) * w;
+        for x in 1..w - 1 {
+            let z1 = heights[rm + x - 1] as f64;
+            let z2 = heights[rm + x] as f64;
+            let z3 = heights[rm + x + 1] as f64;
+            let z4 = heights[r0 + x - 1] as f64;
+            let z5 = heights[r0 + x] as f64;
+            let z6 = heights[r0 + x + 1] as f64;
+            let z7 = heights[rp + x - 1] as f64;
+            let z8 = heights[rp + x] as f64;
+            let z9 = heights[rp + x + 1] as f64;
+            if !(z1.is_finite()
+                && z2.is_finite()
+                && z3.is_finite()
+                && z4.is_finite()
+                && z5.is_finite()
+                && z6.is_finite()
+                && z7.is_finite()
+                && z8.is_finite()
+                && z9.is_finite())
+            {
+                continue;
+            }
+            let p = (z6 - z4) * inv_2l;
+            let q = (z8 - z2) * inv_2l;
+            let r = (z4 - 2.0 * z5 + z6) * inv_l2;
+            let t = (z2 - 2.0 * z5 + z8) * inv_l2;
+            let s = (z9 - z7 - z3 + z1) * inv_4l2;
+            let p2 = p * p;
+            let q2 = q * q;
+            let g2 = p2 + q2;
+            let w1 = 1.0 + g2;
+            let w_sqrt = w1.sqrt();
+
+            let val = match cfg.kind {
+                CurvatureKind::Profile => {
+                    if g2 > 1e-12 {
+                        (r * p2 + 2.0 * s * p * q + t * q2) / (g2 * w1 * w_sqrt)
+                    } else {
+                        0.0
+                    }
+                }
+                CurvatureKind::Plan => {
+                    if g2 > 1e-12 {
+                        (r * q2 - 2.0 * s * p * q + t * p2) / (g2 * w_sqrt)
+                    } else {
+                        0.0
+                    }
+                }
+                CurvatureKind::Mean => {
+                    ((1.0 + q2) * r - 2.0 * p * q * s + (1.0 + p2) * t) / (2.0 * w1 * w_sqrt)
+                }
+                CurvatureKind::Gaussian => (r * t - s * s) / (w1 * w1),
+            };
+            let vf = if val.is_finite() { val } else { 0.0 };
+            curv[r0 + x] = vf as f32;
+            sum += vf;
+            sum_sq += vf * vf;
+            count += 1;
+            if vf > 1e-9 {
+                pos_cells += 1;
+            } else if vf < -1e-9 {
+                neg_cells += 1;
+            }
+        }
+    }
+
+    let nf = count.max(1) as f64;
+    let mean = sum / nf;
+    let var = (sum_sq / nf - mean * mean).max(0.0);
+
+    CurvatureZtField {
+        width: w,
+        height: h,
+        kind: cfg.kind,
+        curv,
+        mean_curv: mean as f32,
+        std_curv: var.sqrt() as f32,
+        convex_pct: (pos_cells as f32 * 100.0) / count.max(1) as f32,
+        concave_pct: (neg_cells as f32 * 100.0) / count.max(1) as f32,
+    }
+}
+
+/// Procedural selector computing a `[0.0, 1.0]` normalized Zevenbergen & Thorne (1987) curvature
+/// mask (`0.5` = zero curvature) plus full physical `CurvatureZtField` statistics.
+pub fn mask_curvature_zt(hf: &HeightField, cfg: CurvatureZtConfig) -> (MaskField, CurvatureZtField) {
+    let field = compute_curvature_zt(hf, cfg);
+    let gain = cfg.gain.clamp(0.05, 50.0);
+    let scale = (field.std_curv * 2.0).max(1e-6);
+    let values = field
+        .curv
+        .iter()
+        .map(|&c| (0.5 + 0.5 * ((c / scale) * gain).tanh()).clamp(0.0, 1.0))
+        .collect();
+    let mask = MaskField {
+        width: field.width,
+        height: field.height,
+        values,
+    };
+    (mask, field)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4380,5 +4588,114 @@ mod tests {
             "concave valley must satisfy Psi ({val_psi:.2}°) > 90° > Phi ({val_phi:.2}°)"
         );
         assert!(m_diff.values[32 * 65 + 20] > 0.65 && m_diff.values[32 * 65 + 44] < 0.35);
+    }
+
+    #[test]
+    fn zt_curvature_matches_analytical_paraboloid_cylinder_and_flat_plane() {
+        let scale = WorldScale {
+            world_size_m: 1280.0, // 65x65 => cell_m = 20m
+            max_elevation_m: 800.0,
+            sea_level_m: -100.0,
+            tileable: false,
+        };
+        // 1. Paraboloid z = a * (x^2 + y^2) with a = 5e-4 m^-1 => analytical H = 2a, K = 4a^2
+        let a = 5.0e-4f32;
+        let mut para = HeightField::new(65, 65, scale);
+        let mut cyl = HeightField::new(65, 65, scale);
+        let mut flat = HeightField::new(65, 65, scale);
+        flat.bedrock.fill(100.0);
+        for y in 0..65 {
+            let ym = (y as f32 - 32.0) * 20.0;
+            for x in 0..65 {
+                let xm = (x as f32 - 32.0) * 20.0;
+                let i = para.idx(x, y);
+                para.bedrock[i] = 100.0 + a * (xm * xm + ym * ym);
+                cyl.bedrock[i] = 100.0 + a * (xm * xm);
+            }
+        }
+
+        let hm = compute_curvature_zt(&para, CurvatureZtConfig { kind: CurvatureKind::Mean, gain: 1.0 });
+        let hk = compute_curvature_zt(&para, CurvatureZtConfig { kind: CurvatureKind::Gaussian, gain: 1.0 });
+        let center = 32 * 65 + 32;
+        let off = 34 * 65 + 34; // 56.6m off-center interior cell (small slope, <1% exact formula match)
+        let exp_h = 2.0 * a;
+        let exp_k = 4.0 * a * a;
+        assert!(
+            (hm.curv[center] - exp_h).abs() / exp_h < 1e-3,
+            "center mean curvature {:.6e} vs expected {:.6e}",
+            hm.curv[center],
+            exp_h
+        );
+        assert!(
+            (hk.curv[center] - exp_k).abs() / exp_k < 1e-3,
+            "center gaussian curvature {:.6e} vs expected {:.6e}",
+            hk.curv[center],
+            exp_k
+        );
+        assert!(
+            (hm.curv[off] - exp_h).abs() / exp_h < 0.01,
+            "off-center mean curvature {:.6e} vs expected {:.6e}",
+            hm.curv[off],
+            exp_h
+        );
+        assert!(
+            (hk.curv[off] - exp_k).abs() / exp_k < 0.01,
+            "off-center gaussian curvature {:.6e} vs expected {:.6e}",
+            hk.curv[off],
+            exp_k
+        );
+
+        // 2. Cylindrical trough z = a * x^2 => exact Gaussian curvature K == 0 everywhere
+        let ck = compute_curvature_zt(&cyl, CurvatureZtConfig { kind: CurvatureKind::Gaussian, gain: 1.0 });
+        assert!(ck.curv[center].abs() < 1e-4 && ck.curv[off].abs() < 1e-4);
+
+        // 3. Horizontal flat plane => ALL 4 curvatures strictly 0
+        for kind in [
+            CurvatureKind::Profile,
+            CurvatureKind::Plan,
+            CurvatureKind::Mean,
+            CurvatureKind::Gaussian,
+        ] {
+            let fz = compute_curvature_zt(&flat, CurvatureZtConfig { kind, gain: 1.0 });
+            assert_eq!(fz.curv[center], 0.0);
+            assert_eq!(fz.mean_curv, 0.0);
+        }
+    }
+
+    #[test]
+    fn zt_profile_and_plan_curvatures_capture_slope_acceleration_and_flow_convergence() {
+        let scale = WorldScale {
+            world_size_m: 1280.0,
+            max_elevation_m: 800.0,
+            sea_level_m: -100.0,
+            tileable: false,
+        };
+        let mut para = HeightField::new(65, 65, scale);
+        for y in 0..65 {
+            let ym = (y as f32 - 32.0) * 20.0;
+            for x in 0..65 {
+                let xm = (x as f32 - 32.0) * 20.0;
+                let i = para.idx(x, y);
+                para.bedrock[i] = 100.0 + 1.0e-4 * (xm * xm + ym * ym);
+            }
+        }
+        let (m_prof, f_prof) = mask_curvature_zt(
+            &para,
+            CurvatureZtConfig {
+                kind: CurvatureKind::Profile,
+                gain: 1.5,
+            },
+        );
+        let (m_plan, f_plan) = mask_curvature_zt(
+            &para,
+            CurvatureZtConfig {
+                kind: CurvatureKind::Plan,
+                gain: 1.5,
+            },
+        );
+        // Upward-opening bowl has strictly positive profile & plan curvatures on its flanks
+        assert!(f_prof.curv[32 * 65 + 42] > 1e-4 && f_plan.curv[32 * 65 + 42] > 1e-4);
+        assert!(m_prof.values.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+        assert!(m_plan.values.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
     }
 }

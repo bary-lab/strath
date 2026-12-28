@@ -108,6 +108,17 @@ pub fn generate_and_eval_json(
         ),
         None => "null".to_string(),
     };
+    let curv_zt_json = match &pkg.curvature_zt {
+        Some(c) => format!(
+            "{{\"kind\":\"{}\",\"mean_curv\":{:.6},\"std_curv\":{:.6},\"convex_pct\":{:.2},\"concave_pct\":{:.2}}}",
+            c.kind.name(),
+            c.mean_curv,
+            c.std_curv,
+            c.convex_pct,
+            c.concave_pct
+        ),
+        None => "null".to_string(),
+    };
     let pads_json: Vec<String> = pkg
         .graded_pads
         .iter()
@@ -174,6 +185,7 @@ pub fn generate_and_eval_json(
             "  \"rusle\": {},\n",
             "  \"svf\": {},\n",
             "  \"openness\": {},\n",
+            "  \"curvature_zt\": {},\n",
             "  \"eval\": {}\n",
             "}}"
         ),
@@ -201,6 +213,7 @@ pub fn generate_and_eval_json(
         rusle_json,
         svf_json,
         openness_json,
+        curv_zt_json,
         eval.to_json()
     ))
 }
@@ -762,5 +775,27 @@ world res=64 size=1280 max_h=800 sea=0 seed=71
         let mp = op.get("mean_pos_deg").and_then(JsonVal::as_f64).unwrap_or(0.0);
         let mn = op.get("mean_neg_deg").and_then(JsonVal::as_f64).unwrap_or(0.0);
         assert!(mp > 45.0 && mp < 135.0 && mn > 45.0 && mn < 135.0);
+    }
+
+    #[test]
+    fn wasm_api_supports_zt_curvature_and_impact_crater() {
+        let dsl = "\
+world res=64 size=2560 max_h=1000 sea=0 seed=72
+| fbm freq=0.8 oct=2 amp=20 mode=replace
+| normalize min=280 max=300
+| impact_crater x=0.5 y=0.5 radius=600 depth=180 rim_height=65 central_peak=0.35 ejecta=0.4 seed=72
+| mask_curvature kind=mean gain=1.2 out=curv_mask
+| hydro fill_lakes=false
+| biome theme=volcanic
+";
+        let out = generate_and_eval_json(dsl, 64, None).unwrap();
+        let parsed = parse_json(&out).unwrap();
+        let c = parsed
+            .get("curvature_zt")
+            .expect("curvature_zt telemetry must exist");
+        assert_eq!(c.get("kind").and_then(JsonVal::as_str), Some("mean"));
+        assert!(c.get("std_curv").and_then(JsonVal::as_f64).unwrap_or(0.0) > 1e-5);
+        assert!(c.get("convex_pct").and_then(JsonVal::as_f64).unwrap_or(0.0) > 5.0);
+        assert!(c.get("concave_pct").and_then(JsonVal::as_f64).unwrap_or(0.0) > 5.0);
     }
 }
