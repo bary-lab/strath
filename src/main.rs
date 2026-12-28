@@ -10,6 +10,7 @@ use strath::gpu::{
     ComputeBackend, GpuErosionOp, active_device_info, erode_droplets, erode_fused_sequence,
     erode_shallow_water, erode_thermal,
 };
+use strath::io::geojson::export_contours_geojson;
 use strath::io::html::write_html_inspector;
 use strath::io::mesh::{
     build_rtin_lod_mesh, build_rtin_lod_pyramid, write_glb, write_glb_textured, write_obj,
@@ -44,7 +45,7 @@ fn print_usage() {
             "               [--autofix] [--out <dir>] [--render] [--render-size <WxH>] [--aa <1|2>]\n",
             "               [--lighting <golden_hour|noon|alpenglow|overcast>] [--sun-az <deg>] [--sun-el <deg>]\n",
             "               [--fog <0..2>] [--clouds <0..1>] [--export-all] [--export-masks] [--textured-glb]\n",
-            "               [--volumetric-mesh] [--volumetric-render] [--html] [--lod-error <m>]\n",
+            "               [--volumetric-mesh] [--volumetric-render] [--contours <m>] [--html] [--lod-error <m>]\n",
             "  strath tile  [--preset <name> | --dsl <file>] [--res <N>] [--seed <S>] [--cpu]\n",
             "               [--grid <GxG>] [--lods <1..4>] [--out <dir>] [--lod-error <m>] [--no-glb]\n",
             "  strath eval  [--preset <name> | --dsl <file>] [--res <N>] [--seed <S>] [--cpu] [--autofix]\n",
@@ -296,6 +297,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
             "--sun-el",
             "--fog",
             "--clouds",
+            "--contours",
         ],
         &[
             "--cpu",
@@ -340,6 +342,12 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     let sun_el_override = parsed.parse_f32_opt("--sun-el")?;
     let fog_override = parsed.parse_f32_opt("--fog")?;
     let clouds_override = parsed.parse_f32_opt("--clouds")?;
+    let contour_interval_opt = parsed.parse_f32_opt("--contours")?;
+    if let Some(ci) = contour_interval_opt
+        && ci <= 0.0
+    {
+        return Err("`--contours` interval must be > 0".into());
+    }
 
     let dsl_src = load_dsl(&parsed, res)?;
     let pipe = parse_dsl(&dsl_src).map_err(|e| format!("DSL parse error: {e}"))?;
@@ -437,6 +445,11 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         write_obj(&p_obj, &mesh0).map_err(|e| io_err("write", &p_obj, e))?;
         let p_usd = dir.join("terrain_lod0.usda");
         write_usda(&p_usd, &mesh0).map_err(|e| io_err("write", &p_usd, e))?;
+        let (lo_e, hi_e) = pkg.field.elevation_range();
+        let default_ci = if (hi_e - lo_e) > 1600.0 { 100.0 } else { 50.0 };
+        let ci = contour_interval_opt.unwrap_or(default_ci);
+        let p_cnt = dir.join("contours.geojson");
+        export_contours_geojson(&p_cnt, &pkg.field, ci).map_err(|e| io_err("write", &p_cnt, e))?;
 
         mesh_summary = format!(
             " | export={:.1}ms LOD0={}tris LOD1={}tris LOD2={}tris LOD3={}tris (watertight+PBR)",
@@ -460,6 +473,15 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
             t_exp.elapsed().as_secs_f64() * 1000.0,
             mesh0.triangle_count()
         );
+    }
+
+    if !do_export_all
+        && let Some(ci) = contour_interval_opt
+    {
+        let p_cnt = dir.join("contours.geojson");
+        let n_cnt = export_contours_geojson(&p_cnt, &pkg.field, ci)
+            .map_err(|e| io_err("write", &p_cnt, e))?;
+        mesh_summary.push_str(&format!(" | contours={n_cnt}lines(@{ci:.0}m)"));
     }
 
     if do_volumetric || (do_export_all && !pkg.volumetric_features.is_empty()) {

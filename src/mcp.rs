@@ -9,6 +9,7 @@
 use crate::dsl::{TerrainPackage, execute_pipeline, parse_dsl, preset_dsl, preset_names};
 use crate::eval::{evaluate_and_autofix, evaluate_terrain};
 use crate::gpu::{ComputeBackend, active_device_info};
+use crate::io::geojson::export_contours_geojson;
 use crate::io::html::write_html_inspector;
 use crate::io::mesh::{
     build_rtin_lod_pyramid, write_glb, write_glb_textured, write_obj, write_usda,
@@ -120,7 +121,7 @@ impl McpServer {
                         "\"volcano\",\"canyon\",\"canyon_river\",\"glacial_valley\",\"island\",\"highland\",\"loch\",\"normalize\",",
                         "\"flatten_spline\",\"stamp_plateau\",\"overhang_cliff\",\"carve_arch\",\"carve_cave\",",
                         "\"mask_height\",\"mask_slope\",\"mask_curvature\",\"mask_flow\",\"mask_cavity\",\"mask_insolation\",\"mask_combine\",\"mask_blur\",\"apply_hardness\",",
-                        "\"erode_sw\",\"erode_drop\",\"thermal\",\"erode_glacial\",\"erode_coastal\",\"erode_wind\",\"hydro\",\"biome\",\"scatter\"]}}"
+                        "\"erode_sw\",\"erode_drop\",\"thermal\",\"erode_glacial\",\"erode_coastal\",\"erode_wind\",\"hydro\",\"plunge_pools\",\"biome\",\"scatter\"]}}"
                     ),
                     env!("CARGO_PKG_VERSION"),
                     escape_json_str(&dev.name),
@@ -314,6 +315,7 @@ impl McpServer {
                 let p_sp1 = dir.join("splat1.png");
                 let p_scat = dir.join("scatter.csv");
                 let p_riv = dir.join("rivers.geojson");
+                let p_cnt = dir.join("contours.geojson");
                 let p_obj = dir.join("terrain_lod0.obj");
                 let p_usd = dir.join("terrain_lod0.usda");
 
@@ -330,6 +332,15 @@ impl McpServer {
                 write_splatmaps(&p_sp0, &p_sp1, &pkg.biomes).map_err(|e| e.to_string())?;
                 write_scatter_csv(&p_scat, &pkg.scatter).map_err(|e| e.to_string())?;
                 write_rivers_geojson(&p_riv, &pkg.hydrology.rivers, &pkg.field)
+                    .map_err(|e| e.to_string())?;
+                let (lo_e, hi_e) = pkg.field.elevation_range();
+                let default_ci = if (hi_e - lo_e) > 1600.0 { 100.0 } else { 50.0 };
+                let contour_ci = args
+                    .and_then(|a| a.get("contour_interval_m"))
+                    .and_then(JsonVal::as_f64)
+                    .map(|v| (v as f32).max(1.0))
+                    .unwrap_or(default_ci);
+                export_contours_geojson(&p_cnt, &pkg.field, contour_ci)
                     .map_err(|e| e.to_string())?;
 
                 let [mesh0, mesh1, mesh2, mesh3] =
@@ -397,7 +408,7 @@ impl McpServer {
                         "\"lod_pyramid_triangles\":[{},{},{},{}],\"named_masks\":{},\"volumetric_triangles\":{},",
                         "\"files\":[\"height16.png\",\"height16.r16\",\"height16_unity.raw\",\"height32.exr\",\"height32.tif\",\"normal.png\",",
                         "\"albedo.png\",\"orm.png\",\"erosion_masks.png\",",
-                        "\"splat0.png\",\"splat1.png\",\"scatter.csv\",\"rivers.geojson\",",
+                        "\"splat0.png\",\"splat1.png\",\"scatter.csv\",\"rivers.geojson\",\"contours.geojson\",",
                         "\"terrain_lod0.glb\",\"terrain_lod1.glb\",\"terrain_lod2.glb\",\"terrain_lod3.glb\",\"terrain_pbr_lod0.glb\",\"terrain_lod0.obj\",\"terrain_lod0.usda\"]}}"
                     ),
                     escape_json_str(out_dir),
@@ -447,8 +458,8 @@ const TOOLS_SCHEMA_JSON: &str = concat!(
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"autofix\":{\"type\":\"boolean\",\"default\":false}}}},",
     "{\"name\":\"strath_render\",\"description\":\"Render cinematic 3D aerial view (automatic 3D SDF sphere-tracing when volumetric features exist, time-of-day lighting, sun angles, fog, 2-layer volumetric clouds & optional 4x RGSS SSAA), satellite orthographic map, and 4-quadrant diagnostic PNGs.\",",
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out_dir\":{\"type\":\"string\",\"default\":\"out\"},\"width\":{\"type\":\"integer\",\"default\":960},\"height\":{\"type\":\"integer\",\"default\":540},\"aa\":{\"type\":\"integer\",\"default\":1},\"lighting\":{\"type\":\"string\",\"enum\":[\"golden_hour\",\"noon\",\"alpenglow\",\"overcast\"]},\"sun_az\":{\"type\":\"number\"},\"sun_el\":{\"type\":\"number\"},\"fog\":{\"type\":\"number\"},\"clouds\":{\"type\":\"number\"},\"volumetric\":{\"type\":\"boolean\",\"default\":false}}}},",
-    "{\"name\":\"strath_export\",\"description\":\"Export 16-bit PNG, RAW .r16, Unity .raw, Float32 EXR & GeoTIFF .tif, normals, PBR albedo/ORM/masks, 8-channel biome splatmaps, named masks, scatter CSV, river GeoJSON, watertight LOD0-LOD3 .glb + embedded-PBR terrain_pbr_lod0.glb/.obj/.usda, optional 3D volumetric overhang/arch/cave .glb/.obj, and optional zero-CDN HTML5 inspector.\",",
-    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out_dir\":{\"type\":\"string\",\"default\":\"out\"},\"lod_error_m\":{\"type\":\"number\",\"default\":5.0},\"volumetric_mesh\":{\"type\":\"boolean\",\"default\":false},\"html\":{\"type\":\"boolean\",\"default\":false}}}}",
+    "{\"name\":\"strath_export\",\"description\":\"Export 16-bit PNG, RAW .r16, Unity .raw, Float32 EXR & GeoTIFF .tif, normals, PBR albedo/ORM/masks, 8-channel biome splatmaps, named masks, scatter CSV, river & contour GeoJSON, watertight LOD0-LOD3 .glb + embedded-PBR terrain_pbr_lod0.glb/.obj/.usda, optional 3D volumetric overhang/arch/cave .glb/.obj, and optional zero-CDN HTML5 inspector.\",",
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out_dir\":{\"type\":\"string\",\"default\":\"out\"},\"lod_error_m\":{\"type\":\"number\",\"default\":5.0},\"contour_interval_m\":{\"type\":\"number\",\"default\":50.0},\"volumetric_mesh\":{\"type\":\"boolean\",\"default\":false},\"html\":{\"type\":\"boolean\",\"default\":false}}}}",
     "]"
 );
 
@@ -513,6 +524,7 @@ mod tests {
         assert!(tmp.join("albedo.png").exists());
         assert!(tmp.join("orm.png").exists());
         assert!(tmp.join("erosion_masks.png").exists());
+        assert!(tmp.join("contours.geojson").exists());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

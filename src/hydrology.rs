@@ -515,6 +515,9 @@ pub fn solve_hydrology(hf: &mut HeightField, cfg: HydrologyConfig) -> HydrologyR
 
     hf.flow = smooth_flow;
 
+    // 7. Carve waterfall plunge pools & deposit valley-exit alluvial sediment fans
+    apply_plunge_pools_and_alluvial_fans(hf, &filtered_wf, &d8_down, eff_river_thresh);
+
     HydrologyResult {
         rivers,
         waterfalls: filtered_wf,
@@ -522,6 +525,263 @@ pub fn solve_hydrology(hf: &mut HeightField, cfg: HydrologyConfig) -> HydrologyR
         river_cell_count,
         max_flow,
     }
+}
+
+/// Carves realistic circular plunge pools at detected waterfall bases (`bedrock` depression +
+/// deepened `river_depth`) and deposits smooth alluvial sediment fans where high-flow streams
+/// exit steep canyons (`> 18°`) onto flat valley floors (`< 5°`).
+pub fn apply_plunge_pools_and_alluvial_fans(
+    hf: &mut HeightField,
+    waterfalls: &[WaterfallSite],
+    d8_down: &[usize],
+    eff_river_thresh: f32,
+) {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    if w < 5 || h < 5 || d8_down.len() != n {
+        return;
+    }
+    let cell_m = hf.cell_size_m().max(0.25);
+    let sea = hf.scale.sea_level_m;
+
+    // A. Waterfall plunge pools at the foot of each detected escarpment drop
+    for wf in waterfalls {
+        let mut base_idx = wf.y * w + wf.x;
+        // Trace 1..=3 cells downstream to locate the plunge base beneath the waterfall lip
+        for _ in 0..3 {
+            let nxt = d8_down[base_idx];
+            if nxt == usize::MAX || nxt >= n {
+                break;
+            }
+            let drop_step = hf.elevation_idx(base_idx) - hf.elevation_idx(nxt);
+            base_idx = nxt;
+            if drop_step < cell_m * 0.25 {
+                break;
+            }
+        }
+        let bx = (base_idx % w) as isize;
+        let by = (base_idx / w) as isize;
+        let base_elev = hf.elevation_idx(base_idx);
+        if base_elev <= sea + 0.5 {
+            continue;
+        }
+        let radius_cells = ((wf.drop_m / cell_m).sqrt() * 1.15).clamp(1.6, 5.5);
+        let r_i = radius_cells.ceil() as isize;
+        let pool_depth = (wf.drop_m * 0.24).clamp(2.5, 18.0);
+        let rim_surface = base_elev + 0.4;
+
+        for oy in -r_i..=r_i {
+            let ny = by + oy;
+            if ny < 1 || ny >= (h - 1) as isize {
+                continue;
+            }
+            for ox in -r_i..=r_i {
+                let nx = bx + ox;
+                if nx < 1 || nx >= (w - 1) as isize {
+                    continue;
+                }
+                let r_norm = ((ox * ox + oy * oy) as f32).sqrt() / radius_cells;
+                if r_norm >= 1.0 {
+                    continue;
+                }
+                let ni = (ny as usize) * w + (nx as usize);
+                let prof = (1.0 - r_norm * r_norm).powf(1.5);
+                let carve = pool_depth * prof;
+                let from_sed = carve.min(hf.sediment[ni]);
+                hf.sediment[ni] -= from_sed;
+                hf.bedrock[ni] -= carve - from_sed;
+                hf.wear[ni] += carve * 0.65;
+                let new_bed = hf.elevation_idx(ni);
+                let water_d = (rim_surface - new_bed).clamp(0.0, pool_depth * 1.15);
+                if water_d > hf.river_depth[ni] {
+                    hf.river_depth[ni] = water_d;
+                }
+            }
+        }
+    }
+
+    // B. Alluvial sediment fans where high-flow steep canyon streams (>18°) emerge onto flat valleys (<5°)
+    let flow_snap = hf.flow.clone();
+    let mut slopes_deg = vec![0.0f32; n];
+    for (idx, dst) in slopes_deg.iter_mut().enumerate() {
+        *dst = hf.slope_rad(idx % w, idx / w).to_degrees();
+    }
+
+    // Find canyon-mouth apexes: flat (<5°) high-flow cells receiving drainage from a steep (>18°) neighbor
+    let mut fan_apexes: Vec<(usize, f32, f32, f32)> = Vec::new();
+    let min_fan_flow = (eff_river_thresh * 0.75).max(12.0);
+    for y in 2..h - 2 {
+        for x in 2..w - 2 {
+            let i = y * w + x;
+            if slopes_deg[i] >= 5.0
+                || flow_snap[i] < min_fan_flow
+                || hf.lake[i] > 0.25
+                || hf.elevation_idx(i) <= sea + 1.0
+            {
+                continue;
+            }
+            let mut best_steep = 0.0f32;
+            let mut best_dir = (0.0f32, 0.0f32);
+            for &(ox, oy, _) in &NB8 {
+                let ux = (x as isize + ox) as usize;
+                let uy = (y as isize + oy) as usize;
+                let ui = uy * w + ux;
+                // Check direct or 1-cell-upstream steep canyon mouth feeding into (x, y)
+                let steep_here = slopes_deg[ui];
+                let steep_2 = {
+                    let u2x = (x as isize + ox * 2).clamp(0, (w - 1) as isize) as usize;
+                    let u2y = (y as isize + oy * 2).clamp(0, (h - 1) as isize) as usize;
+                    slopes_deg[u2y * w + u2x]
+                };
+                let eff_steep = steep_here.max(steep_2);
+                if d8_down[ui] == i && eff_steep > 18.0 && eff_steep > best_steep {
+                    best_steep = eff_steep;
+                    // Downstream direction points away from steep canyon wall into flat valley
+                    let dlen = ((ox * ox + oy * oy) as f32).sqrt().max(1.0);
+                    best_dir = (-ox as f32 / dlen, -oy as f32 / dlen);
+                }
+            }
+            if best_steep > 18.0 {
+                fan_apexes.push((i, flow_snap[i], best_dir.0, best_dir.1));
+            }
+        }
+    }
+
+    // Keep up to 16 strongest well-spaced alluvial fans
+    fan_apexes.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let mut selected_fans: Vec<(usize, f32, f32, f32)> = Vec::new();
+    for cand in fan_apexes {
+        let cx = (cand.0 % w) as isize;
+        let cy = (cand.0 / w) as isize;
+        let too_close = selected_fans.iter().any(|&(oi, _, _, _)| {
+            let dx = (oi % w) as isize - cx;
+            let dy = (oi / w) as isize - cy;
+            dx * dx + dy * dy < 36
+        });
+        if !too_close {
+            selected_fans.push(cand);
+            if selected_fans.len() >= 16 {
+                break;
+            }
+        }
+    }
+
+    let mut fan_dep = vec![0.0f32; n];
+    for (apex, q, dir_x, dir_y) in selected_fans {
+        let ax = (apex % w) as isize;
+        let ay = (apex / w) as isize;
+        let q_ratio = (q / min_fan_flow).clamp(1.0, 40.0);
+        let radius_cells = (q_ratio.powf(0.28) * 2.8).clamp(2.5, 9.0);
+        let r_i = radius_cells.ceil() as isize;
+        let peak_thick = (1.8 + q_ratio.ln_1p() * 2.2).clamp(2.0, 11.0);
+
+        for oy in -r_i..=r_i {
+            let ny = ay + oy;
+            if ny < 1 || ny >= (h - 1) as isize {
+                continue;
+            }
+            for ox in -r_i..=r_i {
+                let nx = ax + ox;
+                if nx < 1 || nx >= (w - 1) as isize {
+                    continue;
+                }
+                let dist = ((ox * ox + oy * oy) as f32).sqrt();
+                if dist >= radius_cells {
+                    continue;
+                }
+                let cos_ang = if dist > 1e-4 {
+                    (ox as f32 * dir_x + oy as f32 * dir_y) / dist
+                } else {
+                    1.0
+                };
+                // Conical 105° alluvial fan lobe (`cos_ang > 0.55` -> ~±56° half-angle)
+                if cos_ang <= 0.45 {
+                    continue;
+                }
+                let ni = (ny as usize) * w + (nx as usize);
+                if hf.lake[ni] > 0.25 || hf.elevation_idx(ni) <= sea + 0.5 {
+                    continue;
+                }
+                let ang_w = ((cos_ang - 0.45) / 0.55).clamp(0.0, 1.0);
+                let rad_w = (1.0 - dist / radius_cells).powf(1.35);
+                let thick = peak_thick * rad_w * ang_w * ang_w;
+                if thick > fan_dep[ni] {
+                    fan_dep[ni] = thick;
+                }
+            }
+        }
+    }
+
+    for (i, &dep) in fan_dep.iter().enumerate() {
+        if dep > 0.02 {
+            hf.sediment[i] += dep;
+            hf.deposition[i] += dep;
+        }
+    }
+}
+
+/// Standalone helper carving plunge pools & valley alluvial fans on an existing `HeightField`
+/// (reuses `hf.flow` or runs a lightweight D8 pass if hydrology hasn't run yet).
+pub fn apply_plunge_pools_standalone(hf: &mut HeightField, min_slope_deg: f32) {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    if w < 5 || h < 5 {
+        return;
+    }
+    let heights = hf.combined_heights();
+    let cell_m = hf.cell_size_m().max(0.25);
+    let mut d8_down = vec![usize::MAX; n];
+    for y in 1..h - 1 {
+        for x in 1..w - 1 {
+            let i = y * w + x;
+            let hc = heights[i];
+            let mut best_slope = 0.0f32;
+            let mut best_nb = usize::MAX;
+            for &(ox, oy, dist) in &NB8 {
+                let nx = (x as isize + ox) as usize;
+                let ny = (y as isize + oy) as usize;
+                let ni = ny * w + nx;
+                let s = (hc - heights[ni]) / dist;
+                if s > best_slope {
+                    best_slope = s;
+                    best_nb = ni;
+                }
+            }
+            d8_down[i] = best_nb;
+        }
+    }
+
+    let area_scale = (n as f32 / (512.0 * 512.0)).max(0.06);
+    let eff_river_thresh = (300.0 * area_scale).max(16.0);
+    let min_wf_tan = min_slope_deg.clamp(15.0, 80.0).to_radians().tan();
+    let mut waterfalls = Vec::new();
+    for y in 2..h - 2 {
+        for x in 2..w - 2 {
+            let i = y * w + x;
+            let down = d8_down[i];
+            if down == usize::MAX || hf.flow[i] < eff_river_thresh {
+                continue;
+            }
+            let dx = (down % w) as isize - x as isize;
+            let dy = (down / w) as isize - y as isize;
+            let dist = ((dx * dx + dy * dy) as f32).sqrt() * cell_m;
+            let drop_m = (heights[i] - heights[down]).max(0.0);
+            if drop_m / dist.max(1e-3) >= min_wf_tan && drop_m >= cell_m * 0.4 {
+                waterfalls.push(WaterfallSite {
+                    x,
+                    y,
+                    elevation_m: heights[i],
+                    drop_m,
+                    flow: hf.flow[i],
+                });
+            }
+        }
+    }
+    waterfalls.sort_by(|a, b| (b.drop_m * b.flow).total_cmp(&(a.drop_m * a.flow)));
+    waterfalls.truncate(16);
+    apply_plunge_pools_and_alluvial_fans(hf, &waterfalls, &d8_down, eff_river_thresh);
 }
 
 fn extract_river_polylines(
@@ -702,5 +962,80 @@ mod tests {
         assert!(res.max_flow > 200.0, "max_flow={}", res.max_flow);
         assert!(!res.rivers.is_empty(), "should extract main river");
         assert!(!res.waterfalls.is_empty(), "should detect escarpment waterfall");
+    }
+
+    #[test]
+    fn waterfall_carves_plunge_pool_and_steep_exit_deposits_alluvial_fan() {
+        // Stepped plateau -> >30° cliff -> flat (<2°) valley floor with converging channel
+        let mut hf = HeightField::new(
+            96,
+            96,
+            WorldScale {
+                world_size_m: 1920.0,
+                max_elevation_m: 1000.0,
+                sea_level_m: 0.0,
+                tileable: false,
+            },
+        );
+        for y in 0..96 {
+            for x in 0..96 {
+                let u = (x as f32 - 48.0).abs() / 48.0;
+                let base = if y < 40 {
+                    600.0 - y as f32 * 2.0 + u * 220.0
+                } else if y < 48 {
+                    // Steep ~38° escarpment drop (240m over 8 cells = 160m)
+                    let t = (y - 40) as f32 / 8.0;
+                    520.0 - t * 260.0 + u * 220.0 * (1.0 - t * 0.85)
+                } else {
+                    // Flat < 2° alluvial valley floor
+                    260.0 - (y - 48) as f32 * 0.4 + u * 22.0
+                };
+                let i = hf.idx(x, y);
+                hf.bedrock[i] = base;
+            }
+        }
+        let before_base_elev = hf.elevation(48, 49);
+        let res = solve_hydrology(
+            &mut hf,
+            HydrologyConfig {
+                fill_lakes: false,
+                min_river_flow: 140.0,
+                min_waterfall_flow: 220.0,
+                waterfall_slope_deg: 22.0,
+                carve_depth_m: 4.0,
+                ..HydrologyConfig::default()
+            },
+        );
+        assert_eq!(hf.count_non_finite(), 0);
+        assert!(!res.waterfalls.is_empty(), "expected waterfall over steep cliff");
+
+        // Plunge pool must deepen bedrock & water depth at the foot of the waterfall
+        let mut min_pool_delta = 0.0f32;
+        let mut max_pool_depth = 0.0f32;
+        for y in 46..54 {
+            for x in 44..53 {
+                let i = hf.idx(x, y);
+                max_pool_depth = max_pool_depth.max(hf.river_depth[i]);
+                if x == 48 && y == 49 {
+                    min_pool_delta = before_base_elev - hf.elevation(x, y);
+                }
+            }
+        }
+        assert!(
+            max_pool_depth > 2.5 && min_pool_delta > 2.0,
+            "expected carved plunge pool at waterfall base (depth={max_pool_depth:.2}m, carve={min_pool_delta:.2}m)"
+        );
+
+        // Alluvial fan must deposit sediment on the flat valley floor downstream of the steep-to-flat break
+        let mut fan_sed = 0.0f32;
+        for y in 48..62 {
+            for x in 40..56 {
+                fan_sed += hf.deposition[hf.idx(x, y)];
+            }
+        }
+        assert!(
+            fan_sed > 5.0,
+            "expected alluvial fan sediment deposition on valley floor, got {fan_sed:.2}"
+        );
     }
 }

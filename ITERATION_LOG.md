@@ -313,3 +313,19 @@
   - `RUSTFLAGS="-D warnings" cargo clippy --all-targets -- -D warnings`（`full` & `lite` 双模式）：**0 警告**。
   - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**73/73**（62 单元测试 + 11 集成测试）全绿。
   - 双档 `release-lite` 体积：`lite` = **718.7 KiB (`735,920 B`, `<= 780 KB`)**、`full` = **2.15 MiB (`2,254,960 B`, `<= 2.48 MiB`)**。
+
+## `v3.5.1` — Marching Squares 地形等高线导出、瀑布深潭/冲积扇地貌与 CI 队列优化
+- **GitHub Actions CI 队列优化 ([`.github/workflows/ci.yml`](./.github/workflows/ci.yml))**：
+  - 移除 `ci.yml` 中与 `release.yml` 重叠的 `tags: ["v*"]` 触发条件（保留 `branches: [main]` 与 `pull_request`），避免发版标签重复排队。
+- **纯 Rust Marching Squares 等高线 GeoJSON 导出器 ([`src/io/geojson.rs`](./src/io/geojson.rs), [`src/main.rs`](./src/main.rs), [`src/mcp.rs`](./src/mcp.rs))**：
+  - 零新依赖实现带渐近鞍点消歧与端点哈希缝合的 Marching Squares 等高线提取器 (`extract_contours` / `export_contours_geojson`)，支持自定义等高距（如 `50 m` / `100 m`），每 5 档自动标注计曲线 (`is_index: true`)，导出标准 `contours.geojson`（`FeatureCollection` / `LineString`，含 `elevation_m` / `is_index` / `interval_m` 属性）。
+  - 接入 CLI `--contours <interval_m>`、`--export-all` 及 MCP `strath_export`（可选 `contour_interval_m`）。
+  - 新增解析圆锥测试严格校验等高线顶点半径与理论半径误差 `< 4.5 m`、计曲线标记与标准 GeoJSON Schema。
+- **瀑布跌水深潭与山谷冲积扇地貌 ([`src/hydrology.rs`](./src/hydrology.rs), [`src/dsl.rs`](./src/dsl.rs))**：
+  - 新增 `apply_plunge_pools_and_alluvial_fans`（自动集成进 `solve_hydrology`）及显式 DSL 算子 `plunge_pools`（第 41 个算子）：在陡崖瀑布底部自动冲蚀圆形深潭（`bedrock` 下切 + 加深 `river_depth`），并在高汇流陡坡谷口（`>18°`）过渡至平坦谷底（`<5°`）处沉积扇形冲积砂砾扇（`sediment` + `deposition`）。
+  - 新增阶梯断崖单元测试验证瀑布底部深潭下切深度、`river_depth` 抬升、平谷冲积扇沉积与零 NaN/Inf。
+- **全栈双模式验证、安全审计与体积核验**：
+  - `#![forbid(unsafe_code)]`：`0` `unsafe`、`0` 生产 `.unwrap()/.expect()`。
+  - `RUSTFLAGS="-D warnings" cargo clippy --all-targets -- -D warnings`（`full` & `lite` 双模式）：**0 警告**。
+  - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**76/76**（64 单元测试 + 12 集成测试）全绿。
+  - 双档 `release-lite` 体积：`lite` = **734.9 KiB (`752,544 B`, `<= 795 KB`)**、`full` = **2.17 MiB (`2,271,600 B`, `<= 2.50 MiB`)**。

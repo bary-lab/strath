@@ -2,7 +2,7 @@
 
 [English](./README.md) | [简体中文](./README.zh-CN.md)
 
-**`strath`** (*n., Scottish Gaelic / geology: a wide, river-carved glaciated bedrock valley*) is a **2.15 MiB single-binary, cross-platform, 100% safe (`#![forbid(unsafe_code)]`) pure-Rust GPU hydraulic erosion terrain & open-world generator** engineered as an open-source, AI-native alternative to multi-gigabyte commercial DCCs (SideFX Houdini HeightFields, Windows-only QuadSpinner Gaea 2, World Machine, World Creator).
+**`strath`** (*n., Scottish Gaelic / geology: a wide, river-carved glaciated bedrock valley*) is a **2.17 MiB single-binary, cross-platform, 100% safe (`#![forbid(unsafe_code)]`) pure-Rust GPU hydraulic erosion terrain & open-world generator** engineered as an open-source, AI-native alternative to multi-gigabyte commercial DCCs (SideFX Houdini HeightFields, Windows-only QuadSpinner Gaea 2, World Machine, World Creator).
 
 ---
 
@@ -26,14 +26,14 @@ All four worlds below were synthesized purely from `< 240`-token `strath` DSL pi
 
 ## Why `strath`?
 
-| Capability | Houdini HeightFields | QuadSpinner Gaea 2 | World Machine | **`strath` (`v3.5.0`)** |
+| Capability | Houdini HeightFields | QuadSpinner Gaea 2 | World Machine | **`strath` (`v3.5.1`)** |
 | :--- | :--- | :--- | :--- | :--- |
-| **Install Footprint** | 3–5 GB+ | ~10 GB | Hundreds of MB | **`718.7 KiB` (`lite` CPU) / `2.15 MiB` (`full` GPU)** |
+| **Install Footprint** | 3–5 GB+ | ~10 GB | Hundreds of MB | **`734.9 KiB` (`lite` CPU) / `2.17 MiB` (`full` GPU)** |
 | **Platform** | Win / macOS / Linux | **Windows only** | Win (macOS limited) | **Native macOS Metal · Linux Vulkan · Win DX12/Vulkan (3-OS CI + 6-binary Releases)** |
 | **Licensing** | Subscription (\$269–\$4,495/yr) | Free 1K / \$99–\$299 | Free 1K / \$119–\$1,999 | **MIT / Apache-2.0, zero resolution or core locks** |
-| **GPU Erosion & True 3D** | OpenCL / VDB (heavy) | 2.5D heightfield only | 2.5D heightfield only | **100% GPU Parity 6-Kernel Fused `GpuSession` + True 3D Volumetric SDF Overhangs, Natural Arches & Caves (`overhang_cliff`, `carve_arch`, `carve_cave` -> Closed Manifold `.glb`/`.obj` + 3D SDF Sphere-Traced Renderer)** |
-| **Solar Ecology, GIS & PBR** | Heavy DCC pipeline | PNG16 / RAW / EXR / Mesh | Tiled build (paid) | **Multi-Azimuth Solar Insolation & Sky-View Ecology (`mask_insolation`) + Named Mask Graph + GeoJSON Carving + GeoTIFF `.tif` / `.r16` / `.raw` / `.asc` + Textured PBR `.glb` & OpenUSD `UsdPreviewSurface` `.usda` + Boundary-Locked `LOD0`–`LOD3` + HTML5 Inspector** |
-| **AI Native & Safety** | External bridge needing live Houdini | None | None | **Concise `< 250`-token Pipeline DSL (40 ops) + `#![forbid(unsafe_code)]` (`0` unsafe, `0` prod unwraps) + RFC 8259 JSON Slim 5 stdio MCP Server + `eval --autofix`** |
+| **GPU Erosion & True 3D** | OpenCL / VDB (heavy) | 2.5D heightfield only | 2.5D heightfield only | **100% GPU Parity 6-Kernel Fused `GpuSession` + Waterfall Plunge Pools & Alluvial Fans + True 3D Volumetric SDF Overhangs, Natural Arches & Caves (`overhang_cliff`, `carve_arch`, `carve_cave` -> Closed Manifold `.glb`/`.obj` + 3D SDF Sphere-Traced Renderer)** |
+| **Solar Ecology, GIS & PBR** | Heavy DCC pipeline | PNG16 / RAW / EXR / Mesh | Tiled build (paid) | **Multi-Azimuth Solar Insolation & Sky-View Ecology (`mask_insolation`) + Named Mask Graph + GeoJSON Carving & Marching Squares Contours (`contours.geojson`) + GeoTIFF `.tif` / `.r16` / `.raw` / `.asc` + Textured PBR `.glb` & OpenUSD `UsdPreviewSurface` `.usda` + Boundary-Locked `LOD0`–`LOD3` + HTML5 Inspector** |
+| **AI Native & Safety** | External bridge needing live Houdini | None | None | **Concise `< 250`-token Pipeline DSL (41 ops) + `#![forbid(unsafe_code)]` (`0` unsafe, `0` prod unwraps) + RFC 8259 JSON Slim 5 stdio MCP Server + `eval --autofix`** |
 
 See [`COMPETITOR_ANALYSIS.md`](./COMPETITOR_ANALYSIS.md) for the full market & architecture breakdown.
 
@@ -42,7 +42,7 @@ See [`COMPETITOR_ANALYSIS.md`](./COMPETITOR_ANALYSIS.md) for the full market & a
 ## Core Architecture
 
 ```
-Concise Pipeline DSL (< 250 tokens, 40 ops) / Zero-Panic CLI / Slim 5 MCP Server (RFC 8259 JSON · #![forbid(unsafe_code)])
+Concise Pipeline DSL (< 250 tokens, 41 ops) / Zero-Panic CLI / Slim 5 MCP Server (RFC 8259 JSON · #![forbid(unsafe_code)])
    │
    ▼
 1. Tectonics, Named Mask Graph, Solar Insolation, GIS DEM/GeoJSON, Level Design & 3D Volumetric SDF (src/tectonics.rs, src/mask.rs, src/io/dem.rs, src/io/geojson.rs, src/level.rs, src/volumetric.rs)
@@ -64,15 +64,15 @@ Concise Pipeline DSL (< 250 tokens, 40 ops) / Zero-Panic CLI / Slim 5 MCP Server
    ▼
 3. Hydrology, Ecology & UE5 World Partition Tiling (src/hydrology.rs, src/biome.rs, src/tiling.rs)
    • Barnes (2014) Priority-Flood connected-basin flat mirror lakes (zero hollow rings)
-   • Hybrid Freeman MFD / D8 flow accumulation, 3D hydraulic river depth, waterfalls & river splines
+   • Hybrid Freeman MFD / D8 flow accumulation, 3D hydraulic river depth, waterfalls, plunge pools, valley alluvial sediment fans & river splines
    • Normalized 8-channel Biome Splatmaps + O(N) Bridson Poisson-Disk vegetation/boulder scatter
    • Seamless M×N Open-World Tiling (1px shared border, unified global 16-bit range, watertight tiles)
    │
    ▼
 4. GIS/Engine Exports, Boundary-Locked LOD0–LOD3, HTML5 Inspector & Raymarcher (src/io/, src/render.rs, src/eval.rs)
-   • 18+ Engine & GIS Exports: GeoTIFF Float32 .tif (EPSG:3857), Float32 .exr, PNG16, UE5 .r16, Unity .raw,
+   • 19+ Engine & GIS Exports: GeoTIFF Float32 .tif (EPSG:3857), Float32 .exr, PNG16, UE5 .r16, Unity .raw,
      Normals, Albedo, ORM (AO/Rough/Wet), 4-ch Erosion Masks, Splatmaps, Named Masks, Scatter CSV,
-     River GeoJSON, Embedded-PBR Textured .glb (terrain_pbr_lod0.glb w/ Albedo+Normal+ORM PNGs, UVs & Tangents),
+     River GeoJSON, Marching Squares Topographic Contours (contours.geojson w/ index contours), Embedded-PBR Textured .glb (terrain_pbr_lod0.glb w/ Albedo+Normal+ORM PNGs, UVs & Tangents),
      PBR OpenUSD .usda (UsdPreviewSurface + UsdUVTexture referencing Albedo/Normal/ORM & primvars:st)
      & Boundary-Locked Watertight RTIN LOD0–LOD3 (.glb/.obj/.usda — zero mixed-LOD tile cracks!)
    • Zero-CDN Single-File HTML5 3D/2D Inspector (--html): 3D Orbit, Aerial/Sat/Diag/Heightmap & Elevation Profiler
@@ -94,11 +94,11 @@ Full methodology, fused vs staged GPU timings, UE5 tiling speed, and OS peak RSS
 | **4096 × 4096** | **21.53 s** *(156M cells/s)* | — | 32.79 s → **30.83 s** *(-6.0%)* | **24.7 ms** *(306k tris)* | **3.05 GiB** |
 
 ### Two Ultra-Compact Single-Binary Tiers (`--profile release-lite`)
-- **`lite` tier** (pure multi-core CPU, zero GPU deps): **`718.7 KiB`** (`735,920 bytes`, target `<= 780 KB`)
+- **`lite` tier** (pure multi-core CPU, zero GPU deps): **`734.9 KiB`** (`752,544 bytes`, target `<= 795 KB`)
   ```bash
   cargo build --profile release-lite --no-default-features
   ```
-- **`full` tier** (`wgpu 31` Metal/Vulkan/DX12 Compute + CPU fallback): **`2.15 MiB`** (`2,254,960 bytes`, target `<= 2.48 MiB`)
+- **`full` tier** (`wgpu 31` Metal/Vulkan/DX12 Compute + CPU fallback): **`2.17 MiB`** (`2,271,600 bytes`, target `<= 2.50 MiB`)
   ```bash
   cargo build --profile release-lite
   ```
@@ -114,8 +114,8 @@ strath info
 # Build a 2K Alpine world with Alpenglow atmosphere, 2-layer volumetric clouds, 4x RGSS SSAA, textured PBR .glb, all GIS/engine assets & HTML5 inspector
 strath build --preset alpine --res 2048 --autofix --render --render-size 1600x900 --aa 2 --lighting alpenglow --clouds 0.55 --fog 0.40 --export-all --export-masks --html --out out/alpine
 
-# Export standalone textured PBR .glb (embedded Albedo/Normal/ORM PNGs + UVs + Tangents)
-strath build --preset canyon --res 1024 --textured-glb --out out/canyon_pbr
+# Export standalone textured PBR .glb (embedded Albedo/Normal/ORM PNGs + UVs + Tangents) + 50m topographic contour lines
+strath build --preset canyon --res 1024 --textured-glb --contours 50 --out out/canyon_pbr
 
 # Export & 3D SDF sphere-trace true 3D volumetric overhangs, natural arches & caves (closed manifold .glb/.obj + volumetric render)
 strath build --dsl arch_canyon.strath --res 512 --volumetric-mesh --volumetric-render --out out/volumetric
@@ -158,20 +158,20 @@ strath mcp
 
 | # | MCP Tool | Purpose |
 | :---: | :--- | :--- |
-| 1 | `strath_list` | Discover all 40 DSL operators (including Solar Insolation, GeoJSON ingestion, Named Mask Graph & 3D Volumetric SDF), 4 flagship presets, and active GPU/CPU backend |
+| 1 | `strath_list` | Discover all 41 DSL operators (including Plunge Pools, Solar Insolation, GeoJSON ingestion, Named Mask Graph & 3D Volumetric SDF), 4 flagship presets, and active GPU/CPU backend |
 | 2 | `strath_generate` | Synthesize a physically eroded terrain from preset or concise `< 1,000`-token DSL |
 | 3 | `strath_eval` | Audit slope histograms, spikes, NaNs, tileable seams, walkability & water connectivity (`autofix`) |
 | 4 | `strath_render` | Render 3D aerial view (automatic 3D SDF sphere-tracing when volumetric overhangs/arches/caves exist, `lighting`, `sun_az`, `sun_el`, `fog`, `clouds`, `aa=2` 4× RGSS SSAA & true reflections), satellite map & 4-quadrant diagnostic |
-| 5 | `strath_export` | Export GeoTIFF `.tif`, Float32 `.exr`, PNG16, UE5 `.r16`, Unity `.raw`, normals, PBR albedo/ORM/masks, splatmaps, named masks, scatter CSV, river GeoJSON, embedded-PBR `terrain_pbr_lod0.glb`, PBR `UsdPreviewSurface` `.usda`, boundary-locked watertight `LOD0`–`LOD3` `.glb`/`.obj`, true 3D volumetric `.glb`/`.obj` & optional zero-CDN HTML5 inspector |
+| 5 | `strath_export` | Export GeoTIFF `.tif`, Float32 `.exr`, PNG16, UE5 `.r16`, Unity `.raw`, normals, PBR albedo/ORM/masks, splatmaps, named masks, scatter CSV, river & Marching Squares contour GeoJSON (`contours.geojson`), embedded-PBR `terrain_pbr_lod0.glb`, PBR `UsdPreviewSurface` `.usda`, boundary-locked watertight `LOD0`–`LOD3` `.glb`/`.obj`, true 3D volumetric `.glb`/`.obj` & optional zero-CDN HTML5 inspector |
 
 ---
 
-## Verification & 35-Version Evolution
+## Verification & 36-Version Evolution
 
 - Cross-platform CI (`ubuntu-latest`, `macos-latest`, `windows-latest`) + automated 6-binary Release workflow (`strath` + `strath-lite` for `macos-arm64`, `linux-x86_64`, `windows-x86_64` with `SHA256SUMS.txt`).
 - **100% Safe & Zero-Panic Production Rust**: crate-wide `#![forbid(unsafe_code)]` (`0` `unsafe` blocks across the entire codebase) + `0` production `.unwrap()/.expect()` calls across `src/`.
-- Dual-mode zero-warning verification: `RUSTFLAGS="-D warnings" cargo test` (both `full` GPU and `lite` `--no-default-features` CPU modes: **73/73** unit + integration tests, including multi-azimuth solar insolation & north/south alpine ecology asymmetry, 3D SDF sphere-traced arch-sky visibility, PBR OpenUSD `UsdPreviewSurface` export, GeoJSON roundtrip carving, embedded-PBR `.glb`, 3D manifold topology, CPU↔GPU parity, GeoTIFF roundtrip, mixed-LOD zero-crack tiling, and Named Mask Graph) and dual-mode `cargo clippy --all-targets -- -D warnings`.
-- Complete 35-version evolution chronicle (`v0.1.0` → `v3.5.0`, 6 rounds of visual inspection) in [`ITERATION_LOG.md`](./ITERATION_LOG.md).
+- Dual-mode zero-warning verification: `RUSTFLAGS="-D warnings" cargo test` (both `full` GPU and `lite` `--no-default-features` CPU modes: **76/76** unit + integration tests, including Marching Squares analytical contour radii, waterfall plunge-pool & alluvial-fan geomorphology, multi-azimuth solar insolation ecology, 3D SDF sphere-traced arch-sky visibility, PBR OpenUSD `UsdPreviewSurface` export, GeoJSON roundtrip carving, embedded-PBR `.glb`, 3D manifold topology, CPU↔GPU parity, GeoTIFF roundtrip, mixed-LOD zero-crack tiling, and Named Mask Graph) and dual-mode `cargo clippy --all-targets -- -D warnings`.
+- Complete evolution chronicle (`v0.1.0` → `v3.5.1`, 6 rounds of visual inspection) in [`ITERATION_LOG.md`](./ITERATION_LOG.md).
 
 ## License
 

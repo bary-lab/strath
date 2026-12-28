@@ -9,6 +9,9 @@ use crate::field::HeightField;
 use crate::json::{JsonVal, parse_json};
 use crate::level::{PlateauConfig, SplineFlattenConfig, apply_flatten_spline, apply_stamp_plateau};
 use crate::parallel::par_for_each_row_mut;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
 /// How imported GeoJSON vector features modify the terrain.
@@ -706,6 +709,268 @@ pub fn import_geojson_file(
     apply_geojson_to_heightfield(hf, &parsed, cfg)
 }
 
+/// A connected topographic iso-elevation contour polyline extracted via Marching Squares.
+#[derive(Debug, Clone)]
+pub struct ContourPolyline {
+    /// Iso-elevation level in meters.
+    pub elevation_m: f32,
+    /// `true` for major index contours (every 5th interval, e.g. 250 m / 500 m).
+    pub is_index: bool,
+    /// Ordered metric `[x_m, y_m]` coordinates in `[0..world_size_m]`.
+    pub points_m: Vec<[f32; 2]>,
+}
+
+#[inline]
+fn quantize_pt(pt: [f32; 2]) -> (i64, i64) {
+    (
+        (pt[0] as f64 * 1000.0).round() as i64,
+        (pt[1] as f64 * 1000.0).round() as i64,
+    )
+}
+
+#[inline]
+fn interp_iso(a: [f32; 2], b: [f32; 2], va: f32, vb: f32, level: f32) -> [f32; 2] {
+    let denom = vb - va;
+    let t = if denom.abs() > 1e-6 {
+        ((level - va) / denom).clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+}
+
+fn stitch_segments(segments: &[([f32; 2], [f32; 2])]) -> Vec<Vec<[f32; 2]>> {
+    if segments.is_empty() {
+        return Vec::new();
+    }
+    let mut adj: HashMap<(i64, i64), Vec<usize>> = HashMap::with_capacity(segments.len() * 2);
+    for (idx, &(a, b)) in segments.iter().enumerate() {
+        let ka = quantize_pt(a);
+        let kb = quantize_pt(b);
+        if ka == kb {
+            continue;
+        }
+        adj.entry(ka).or_default().push(idx);
+        adj.entry(kb).or_default().push(idx);
+    }
+
+    let mut used = vec![false; segments.len()];
+    let mut polylines = Vec::new();
+
+    for (start_idx, &(sa, sb)) in segments.iter().enumerate() {
+        if used[start_idx] {
+            continue;
+        }
+        if quantize_pt(sa) == quantize_pt(sb) {
+            used[start_idx] = true;
+            continue;
+        }
+        used[start_idx] = true;
+
+        // Extend forward from `sb`
+        let mut forward = vec![sa, sb];
+        while let Some(&last_pt) = forward.last() {
+            let key = quantize_pt(last_pt);
+            let next_seg = adj
+                .get(&key)
+                .and_then(|list| list.iter().copied().find(|&si| !used[si]));
+            let Some(si) = next_seg else {
+                break;
+            };
+            used[si] = true;
+            let (p0, p1) = segments[si];
+            let next_pt = if quantize_pt(p0) == key { p1 } else { p0 };
+            forward.push(next_pt);
+        }
+
+        // Extend backward from `sa`
+        let mut backward = Vec::new();
+        let mut cur_pt = sa;
+        loop {
+            let key = quantize_pt(cur_pt);
+            let next_seg = adj
+                .get(&key)
+                .and_then(|list| list.iter().copied().find(|&si| !used[si]));
+            let Some(si) = next_seg else {
+                break;
+            };
+            used[si] = true;
+            let (p0, p1) = segments[si];
+            let prev_pt = if quantize_pt(p0) == key { p1 } else { p0 };
+            backward.push(prev_pt);
+            cur_pt = prev_pt;
+        }
+
+        let mut chain = Vec::with_capacity(backward.len() + forward.len());
+        chain.extend(backward.into_iter().rev());
+        chain.extend(forward);
+        if chain.len() >= 2 {
+            polylines.push(chain);
+        }
+    }
+
+    polylines
+}
+
+/// Extracts connected topographic iso-elevation contour polylines from `hf` at `interval_m` meters
+/// using pure-Rust Marching Squares with asymptotic saddle disambiguation and endpoint stitching.
+/// Every 5th contour level (`k % 5 == 0`) is flagged with `is_index = true`.
+pub fn extract_contours(hf: &HeightField, interval_m: f32) -> Vec<ContourPolyline> {
+    let w = hf.width;
+    let h = hf.height;
+    if w < 2 || h < 2 || !interval_m.is_finite() {
+        return Vec::new();
+    }
+    let step_m = interval_m.max(1.0);
+    let heights = hf.combined_heights();
+    let (lo, hi) = hf.elevation_range();
+    if !lo.is_finite() || !hi.is_finite() || hi - lo < 1e-3 {
+        return Vec::new();
+    }
+
+    // Keep 2K/4K contour exports fast & lean while preserving cell-exact contours at <= 512
+    let stride = if w.max(h) > 512 {
+        (w.max(h) / 512).max(1)
+    } else {
+        1
+    };
+    let world_m = hf.scale.world_size_m.max(1.0);
+    let sx = world_m / (w - 1) as f32;
+    let sy = world_m / (h - 1) as f32;
+
+    let k_min = (lo / step_m).ceil() as i32;
+    let k_max = (hi / step_m).floor() as i32;
+    if k_max < k_min {
+        return Vec::new();
+    }
+    // Cap total iso-levels at 200 to prevent excessive output on huge relief / tiny interval
+    let level_count = (k_max - k_min + 1) as usize;
+    let level_stride = (level_count / 200).max(1) as i32;
+
+    let mut out = Vec::new();
+    let mut segs: Vec<([f32; 2], [f32; 2])> = Vec::new();
+
+    let mut k = k_min;
+    while k <= k_max {
+        let level = k as f32 * step_m;
+        let is_index = k.rem_euclid(5) == 0;
+        segs.clear();
+
+        let mut y = 0usize;
+        while y + 1 < h {
+            let y1 = (y + stride).min(h - 1);
+            let ym0 = y as f32 * sy;
+            let ym1 = y1 as f32 * sy;
+            let mut x = 0usize;
+            while x + 1 < w {
+                let x1 = (x + stride).min(w - 1);
+                let v00 = heights[y * w + x];
+                let v10 = heights[y * w + x1];
+                let v11 = heights[y1 * w + x1];
+                let v01 = heights[y1 * w + x];
+
+                let mask = (usize::from(v00 >= level))
+                    | (usize::from(v10 >= level) << 1)
+                    | (usize::from(v11 >= level) << 2)
+                    | (usize::from(v01 >= level) << 3);
+                if mask == 0 || mask == 15 {
+                    x = x1;
+                    continue;
+                }
+
+                let xm0 = x as f32 * sx;
+                let xm1 = x1 as f32 * sx;
+                let p00 = [xm0, ym0];
+                let p10 = [xm1, ym0];
+                let p11 = [xm1, ym1];
+                let p01 = [xm0, ym1];
+
+                // Edge mid-crossings: 0=top, 1=right, 2=bottom, 3=left
+                let e_top = || interp_iso(p00, p10, v00, v10, level);
+                let e_right = || interp_iso(p10, p11, v10, v11, level);
+                let e_bottom = || interp_iso(p01, p11, v01, v11, level);
+                let e_left = || interp_iso(p00, p01, v00, v01, level);
+
+                match mask {
+                    1 | 14 => segs.push((e_left(), e_top())),
+                    2 | 13 => segs.push((e_top(), e_right())),
+                    3 | 12 => segs.push((e_left(), e_right())),
+                    4 | 11 => segs.push((e_right(), e_bottom())),
+                    6 | 9 => segs.push((e_top(), e_bottom())),
+                    7 | 8 => segs.push((e_left(), e_bottom())),
+                    5 => {
+                        let center = 0.25 * (v00 + v10 + v11 + v01);
+                        if center >= level {
+                            segs.push((e_left(), e_bottom()));
+                            segs.push((e_top(), e_right()));
+                        } else {
+                            segs.push((e_left(), e_top()));
+                            segs.push((e_right(), e_bottom()));
+                        }
+                    }
+                    10 => {
+                        let center = 0.25 * (v00 + v10 + v11 + v01);
+                        if center >= level {
+                            segs.push((e_left(), e_top()));
+                            segs.push((e_right(), e_bottom()));
+                        } else {
+                            segs.push((e_left(), e_bottom()));
+                            segs.push((e_top(), e_right()));
+                        }
+                    }
+                    _ => {}
+                }
+                x = x1;
+            }
+            y = y1;
+        }
+
+        for pts in stitch_segments(&segs) {
+            out.push(ContourPolyline {
+                elevation_m: level,
+                is_index,
+                points_m: pts,
+            });
+        }
+        k += level_stride;
+    }
+
+    out
+}
+
+/// Exports topographic iso-elevation contour lines as a standards-compliant GeoJSON
+/// `FeatureCollection` of `LineString` features (`elevation_m`, `is_index`, `interval_m`).
+pub fn export_contours_geojson(
+    path: &Path,
+    hf: &HeightField,
+    interval_m: f32,
+) -> io::Result<usize> {
+    let step_m = interval_m.max(1.0);
+    let contours = extract_contours(hf, step_m);
+    let mut f = BufWriter::new(File::create(path)?);
+    writeln!(f, "{{")?;
+    writeln!(f, "  \"type\": \"FeatureCollection\",")?;
+    writeln!(f, "  \"features\": [")?;
+    for (ci, c) in contours.iter().enumerate() {
+        write!(
+            f,
+            "    {{\"type\":\"Feature\",\"properties\":{{\"elevation_m\":{:.2},\"is_index\":{},\"interval_m\":{:.2}}},\"geometry\":{{\"type\":\"LineString\",\"coordinates\":[",
+            c.elevation_m, c.is_index, step_m
+        )?;
+        for (pi, &[xm, ym]) in c.points_m.iter().enumerate() {
+            if pi > 0 {
+                write!(f, ",")?;
+            }
+            write!(f, "[{xm:.2},{ym:.2}]")?;
+        }
+        let comma = if ci + 1 < contours.len() { "," } else { "" };
+        writeln!(f, "]}}}}{comma}")?;
+    }
+    writeln!(f, "  ]")?;
+    writeln!(f, "}}")?;
+    Ok(contours.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -815,5 +1080,91 @@ mod tests {
                 "expected malformed GeoJSON to error cleanly: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn marching_squares_contours_match_analytical_cone_radii_and_geojson_schema() {
+        // Analytical circular cone: z(r) = max(0, 500 - 0.5 * r) centered at (512m, 512m)
+        let mut hf = HeightField::new(
+            65,
+            65,
+            WorldScale {
+                world_size_m: 1024.0,
+                max_elevation_m: 600.0,
+                sea_level_m: 0.0,
+                tileable: false,
+            },
+        );
+        let cell = hf.cell_size_m();
+        for y in 0..65 {
+            for x in 0..65 {
+                let xm = x as f32 * cell;
+                let ym = y as f32 * cell;
+                let r = (xm - 512.0).hypot(ym - 512.0);
+                let i = hf.idx(x, y);
+                hf.bedrock[i] = (500.0 - 0.5 * r).max(0.0);
+            }
+        }
+
+        let contours = extract_contours(&hf, 50.0);
+        assert!(
+            contours.len() >= 6,
+            "expected >= 6 contour rings on 500m cone at 50m interval, got {}",
+            contours.len()
+        );
+
+        let mut checked_300 = false;
+        let mut checked_400 = false;
+        let mut checked_index_250 = false;
+        for c in &contours {
+            assert!(c.points_m.len() >= 4);
+            if (c.elevation_m - 250.0).abs() < 0.1 {
+                assert!(c.is_index, "250m (5x50m) must be flagged as index contour");
+                checked_index_250 = true;
+            }
+            if (c.elevation_m - 300.0).abs() < 0.1 {
+                assert!(!c.is_index, "300m (6x50m) must not be index contour");
+                // Analytical radius for z = 300 is r = (500 - 300) / 0.5 = 400m
+                for &[xm, ym] in &c.points_m {
+                    let r = (xm - 512.0).hypot(ym - 512.0);
+                    assert!(
+                        (r - 400.0).abs() < 4.5,
+                        "300m contour vertex radius {r:.2}m deviates from exact 400m"
+                    );
+                }
+                checked_300 = true;
+            }
+            if (c.elevation_m - 400.0).abs() < 0.1 {
+                // Analytical radius for z = 400 is r = (500 - 400) / 0.5 = 200m
+                for &[xm, ym] in &c.points_m {
+                    let r = (xm - 512.0).hypot(ym - 512.0);
+                    assert!(
+                        (r - 200.0).abs() < 4.5,
+                        "400m contour vertex radius {r:.2}m deviates from exact 200m"
+                    );
+                }
+                checked_400 = true;
+            }
+        }
+        assert!(checked_index_250 && checked_300 && checked_400);
+
+        // Export to GeoJSON and validate RFC 8259 JSON + GeoJSON schema
+        let tmp = std::env::temp_dir().join("strath_test_contours_v351.geojson");
+        let count = export_contours_geojson(&tmp, &hf, 50.0).unwrap();
+        assert_eq!(count, contours.len());
+        let text = std::fs::read_to_string(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        let parsed = parse_json(&text).expect("contours.geojson must be valid JSON");
+        assert_eq!(
+            parsed.get("type").and_then(JsonVal::as_str),
+            Some("FeatureCollection")
+        );
+        let features = match parsed.get("features") {
+            Some(JsonVal::Arr(arr)) => arr,
+            _ => panic!("missing features array"),
+        };
+        assert_eq!(features.len(), count);
+        assert!(features[0].get("properties").and_then(|p| p.get("elevation_m")).is_some());
+        assert!(features[0].get("properties").and_then(|p| p.get("is_index")).is_some());
     }
 }

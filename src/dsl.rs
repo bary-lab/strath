@@ -15,7 +15,9 @@ use crate::field::{HeightField, WorldScale};
 use crate::gpu::{
     ComputeBackend, GpuErosionOp, active_device_info, erode_fused_sequence,
 };
-use crate::hydrology::{HydrologyConfig, HydrologyResult, solve_hydrology};
+use crate::hydrology::{
+    HydrologyConfig, HydrologyResult, apply_plunge_pools_standalone, solve_hydrology,
+};
 use crate::io::dem::{DemFormat, DemImportConfig, import_dem_file};
 use crate::io::geojson::{
     GeoCoordSpace, GeoJsonImportConfig, GeoJsonMode, import_geojson_file,
@@ -1023,6 +1025,10 @@ pub fn execute_pipeline(
                     },
                 );
                 hydro_res = Some(hr);
+            }
+            "plunge_pools" => {
+                let slope_deg = get_f32(&st.args, "slope", 24.0);
+                apply_plunge_pools_standalone(&mut hf, slope_deg);
             }
             "biome" => {
                 if let Some(tname) = st.args.get("theme").or_else(|| st.args.get("preset"))

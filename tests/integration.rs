@@ -659,3 +659,62 @@ world res=64 size=1024 max_h=700 sea=0 seed=35
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v351_contours_geojson_and_plunge_pool_cli() {
+    let bin = env!("CARGO_BIN_EXE_strath");
+    let dir = std::env::temp_dir().join("strath_integration_v351_contours");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Standalone `--contours 50` CLI export
+    let out_cnt = dir.join("cnt_only");
+    let res = Command::new(bin)
+        .args([
+            "build",
+            "--preset",
+            "highland",
+            "--res",
+            "64",
+            "--seed",
+            "51",
+            "--contours",
+            "50",
+            "--out",
+            out_cnt.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "v3.5.1 build --contours failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let cnt_text = std::fs::read_to_string(out_cnt.join("contours.geojson")).unwrap();
+    let parsed = parse_json(&cnt_text).expect("contours.geojson must be valid JSON");
+    assert_eq!(
+        parsed.get("type").and_then(|v| v.as_str()),
+        Some("FeatureCollection")
+    );
+    assert!(cnt_text.contains("\"elevation_m\""));
+    assert!(cnt_text.contains("\"is_index\":true"));
+
+    // 2. Invalid `--contours 0` rejected cleanly without panic
+    let bad = Command::new(bin)
+        .args(["build", "--preset", "alpine", "--res", "64", "--contours", "0"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(!stderr.contains("panicked") && stderr.contains("error:"));
+
+    // 3. Explicit `plunge_pools` DSL stage executes cleanly with zero NaNs
+    let dsl = "world res=64 size=2048 max_h=1200 sea=0 seed=15 \
+        | highland relief=1100 \
+        | hydro fill_lakes=true min_flow=120 wf_slope=20 wf_flow=200 \
+        | plunge_pools slope=20";
+    let pkg = execute_pipeline(&parse_dsl(dsl).unwrap(), ComputeBackend::Cpu, Some(64)).unwrap();
+    assert_eq!(pkg.field.count_non_finite(), 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

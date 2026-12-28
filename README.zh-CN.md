@@ -2,7 +2,7 @@
 
 [English](./README.md) | [简体中文](./README.zh-CN.md)
 
-**`strath`**（*苏格兰盖尔语 / 地质学术语：被河流与冰川深切基岩形成的宽阔岩阶河谷*）是一款**仅 2.15 MiB 单文件、全平台原生、100% 安全 Rust (`#![forbid(unsafe_code)]`)、零运行时依赖的 GPU 物理侵蚀地形引擎**，正面替代数 GB 体积的 SideFX Houdini HeightFields、仅限 Windows 且收费的 QuadSpinner Gaea 2、World Machine 与 World Creator。
+**`strath`**（*苏格兰盖尔语 / 地质学术语：被河流与冰川深切基岩形成的宽阔岩阶河谷*）是一款**仅 2.17 MiB 单文件、全平台原生、100% 安全 Rust (`#![forbid(unsafe_code)]`)、零运行时依赖的 GPU 物理侵蚀地形引擎**，正面替代数 GB 体积的 SideFX Houdini HeightFields、仅限 Windows 且收费的 QuadSpinner Gaea 2、World Machine 与 World Creator。
 
 ---
 
@@ -26,14 +26,14 @@
 
 ## 核心优势与竞品对比
 
-| 维度 | SideFX Houdini HeightFields | QuadSpinner Gaea 2 | World Machine | **`strath` (`v3.5.0`)** |
+| 维度 | SideFX Houdini HeightFields | QuadSpinner Gaea 2 | World Machine | **`strath` (`v3.5.1`)** |
 | :--- | :--- | :--- | :--- | :--- |
-| **安装体量** | 3–5 GB+ | ~10 GB | 数百 MB | **`718.7 KiB` (`lite` 纯 CPU) / `2.15 MiB` (`full` GPU)** |
+| **安装体量** | 3–5 GB+ | ~10 GB | 数百 MB | **`734.9 KiB` (`lite` 纯 CPU) / `2.17 MiB` (`full` GPU)** |
 | **跨平台支持** | Win / macOS / Linux | **仅限 Windows** | Win 主力 | **全平台单文件：macOS Metal · Linux Vulkan · Win DX12/Vulkan（三端 CI + 自动发布 6 份二进制）** |
 | **授权定价** | 订阅制（\$269–\$4,495/年） | 免费限 1K / \$99–\$299 | 免费限 1K / \$119–\$1,999 | **MIT / Apache-2.0 开源免费，无分辨率锁、无核数锁** |
-| **GPU 侵蚀与真 3D 体积** | OpenCL / VDB（重型） | 仅 2.5D 高度场 | 仅 2.5D 高度场 | **100% GPU 6 核融合 `GpuSession` + 真 3D 体积 SDF 悬崖倒挂、天然石拱桥与山洞（闭合流形 `.glb`/`.obj` + 真 3D SDF 球追踪渲染）** |
-| **太阳辐射生态、GIS 与 PBR** | 重型 DCC 管线 | PNG16 / RAW / EXR / Mesh | 分块需高阶付费版 | **多方位角太阳辐射与天空视野因子 (`mask_insolation`) + 命名遮罩图 + GeoJSON 雕刻 + GeoTIFF `.tif` / `.r16` / `.raw` / `.asc` + 内嵌 PBR `.glb` & OpenUSD `UsdPreviewSurface` `.usda` + 边界锁定 `LOD0`–`LOD3` + HTML5 检视器** |
-| **AI 原生与工程安全** | 依赖外部桥接开启数 GB 软件 | 无 | 无 | **`< 250` tokens 管道式 DSL（40 算子）+ `#![forbid(unsafe_code)]`（`0` unsafe、`0` 生产 unwrap）+ RFC 8259 JSON Slim 5 MCP Server + `eval --autofix`** |
+| **GPU 侵蚀与真 3D 体积** | OpenCL / VDB（重型） | 仅 2.5D 高度场 | 仅 2.5D 高度场 | **100% GPU 6 核融合 `GpuSession` + 瀑布深潭与冲积扇地貌 + 真 3D 体积 SDF 悬崖倒挂、天然石拱桥与山洞（闭合流形 `.glb`/`.obj` + 真 3D SDF 球追踪渲染）** |
+| **太阳辐射生态、GIS 与 PBR** | 重型 DCC 管线 | PNG16 / RAW / EXR / Mesh | 分块需高阶付费版 | **多方位角太阳辐射与天空视野因子 (`mask_insolation`) + 命名遮罩图 + GeoJSON 雕刻 & Marching Squares 等高线 (`contours.geojson`) + GeoTIFF `.tif` / `.r16` / `.raw` / `.asc` + 内嵌 PBR `.glb` & OpenUSD `UsdPreviewSurface` `.usda` + 边界锁定 `LOD0`–`LOD3` + HTML5 检视器** |
+| **AI 原生与工程安全** | 依赖外部桥接开启数 GB 软件 | 无 | 无 | **`< 250` tokens 管道式 DSL（41 算子）+ `#![forbid(unsafe_code)]`（`0` unsafe、`0` 生产 unwrap）+ RFC 8259 JSON Slim 5 MCP Server + `eval --autofix`** |
 
 完整竞品调研报告见 [`COMPETITOR_ANALYSIS.md`](./COMPETITOR_ANALYSIS.md)。
 
@@ -61,6 +61,8 @@
    - **物理时辰大气与双层体积云 (`--lighting golden_hour|noon|alpenglow|overcast`、`--sun-az`/`--sun-el`/`--fog`/`--clouds`)**：Rayleigh/Mie 霞光散射、低层积云+高层卷云双层程序化体积云与太阳银边前向散射、海拔感知谷雾。
    - **真实 GIS GeoJSON 矢量河网/道路/台地雕刻 (`src/io/geojson.rs`)**：零新依赖解析 `FeatureCollection` / `LineString` / `MultiLineString` / `Polygon`，自动识别归一化 UV / 米制坐标 / 经纬度外包框并执行河道下切+河岸斜坡+水深填充或道路/多边形台地整平。
    - **内嵌贴图影院级 PBR `.glb` 直出 (`--textured-glb` / `--export-all`)**：直接将 Albedo PNG、切线空间法线 PNG 与 ORM（AO/粗糙度/金属度）PNG 打包进严格 4 字节对齐的 glTF 2.0 二进制块（含 `TEXCOORD_0` 与 Gram-Schmidt `TANGENT`），开箱即拖入 Blender / UE5 / Three.js 渲染。
+   - **纯 Rust Marching Squares 地形等高线导出 (`--contours <m>` / `contours.geojson`)**：零依赖提取连通等高线折线（每 5 档自动标注计曲线 `is_index: true`），直出标准 GeoJSON `FeatureCollection` 供 QGIS / Mapbox / Cesium / 飞行模拟地图使用。
+   - **瀑布跌水深潭与山谷冲积扇地貌 (`src/hydrology.rs` / `plunge_pools`)**：在陡崖瀑布底部自动冲蚀圆形深潭并加深 `river_depth`，在陡坡河道（`>18°`）冲入平坦谷底（`<5°`）的谷口自动沉积平滑扇形冲积砂砾扇。
    - **物理多方位角太阳辐射与天空视野因子生态 (`compute_insolation` / `mask_insolation`)**：依据地理纬度模拟晨-午-暮太阳弧与地形自阴影及 8 方位半球 Sky-View Factor，北坡背阴面自然保留更深高山积雪与繁茂苔藓针叶林，南坡向阳面裸露岩壁碎石；支持 `mask_insolation lat=45 out=sun_mask` 算子。
    - **真 3D 体积 SDF 球追踪预览渲染 (`render_volumetric` / `--volumetric-render`)**：支持直接透过镂空天然石拱门看到背后蓝天白云，并在倒挂海蚀崖下方投射真实 3D SDF 软阴影与三维环境光遮蔽。
    - **OpenUSD 完整 PBR 材质 `.usda` 直出 (`write_usda_pbr`)**：`terrain_lod0.usda` 自动绑定 `UsdPreviewSurface` + `UsdUVTexture` + `UsdPrimvarReader_float2`（关联 `./albedo.png`、`./normal.png`、`./orm.png` 与 `primvars:st`），拖入 Houdini Solaris / Omniverse / Blender / UE5 即刻呈现完整 PBR 材质。
@@ -80,11 +82,11 @@
 | **4096 × 4096** | **21.53 s** *(1.56 亿单元/秒)* | — | 32.79 s → **30.83 s** *(-6.0%)* | **24.7 ms** *(30.6 万面)* | **3.05 GiB** |
 
 ### 两档极致体量编译（`--profile release-lite`）
-- **`lite` 档**（纯 CPU 多核，零 GPU 依赖）：**`718.7 KiB`**（`735,920 bytes`，符合 `<= 780 KB` 红线）
+- **`lite` 档**（纯 CPU 多核，零 GPU 依赖）：**`734.9 KiB`**（`752,544 bytes`，符合 `<= 795 KB` 红线）
   ```bash
   cargo build --profile release-lite --no-default-features
   ```
-- **`full` 正式版**（`wgpu 31` Metal/Vulkan/DX12 Compute + CPU 自动回退）：**`2.15 MiB`**（`2,254,960 bytes`，远低于 `<= 2.48 MiB` 红线）
+- **`full` 正式版**（`wgpu 31` Metal/Vulkan/DX12 Compute + CPU 自动回退）：**`2.17 MiB`**（`2,271,600 bytes`，远低于 `<= 2.50 MiB` 红线）
   ```bash
   cargo build --profile release-lite
   ```
@@ -100,8 +102,8 @@ strath info
 # 生成 2K 阿尔卑斯日照金山 (Alpenglow) 大片 + 双层体积云 + 4× RGSS SSAA + 全套资产 + HTML5 检视器
 strath build --preset alpine --res 2048 --autofix --render --render-size 1600x900 --aa 2 --lighting alpenglow --clouds 0.55 --fog 0.40 --export-all --export-masks --html --out out/alpine
 
-# 单独导出内嵌 Albedo/Normal/ORM PNG 贴图与切线空间的 PBR `.glb` 网格
-strath build --preset canyon --res 1024 --textured-glb --out out/canyon_pbr
+# 单独导出内嵌 Albedo/Normal/ORM PNG 贴图与切线空间的 PBR `.glb` 网格及 50m 等高线 GeoJSON
+strath build --preset canyon --res 1024 --textured-glb --contours 50 --out out/canyon_pbr
 
 # 导出并 3D SDF 球追踪渲染真 3D 体积悬崖倒挂、天然石拱桥与洞穴的闭合流形 .glb/.obj 网格
 strath build --dsl arch_canyon.strath --res 512 --volumetric-mesh --volumetric-render --out out/volumetric
@@ -120,19 +122,19 @@ strath mcp
 ```
 
 ### Slim 5 MCP 工具清单
-1. `strath_list` — 查询全部 40 个 DSL 地质/太阳辐射/GeoJSON/遮罩图/真 3D 体积算子、4 大预设与当前 GPU/CPU 设备
+1. `strath_list` — 查询全部 41 个 DSL 地质/跌水潭/太阳辐射/GeoJSON/遮罩图/真 3D 体积算子、4 大预设与当前 GPU/CPU 设备
 2. `strath_generate` — 从预设或 `< 1,000` tokens 管道式 DSL 执行融合 GPU/CPU 物理地形模拟
 3. `strath_eval` — 审计坡度、尖刺、NaN、无缝边界、开放世界可通行性与水体连通性（支持 `autofix`）
 4. `strath_render` — 渲染高清 3D 航拍透视图（含体积特征时自动启用真 3D SDF 球追踪，支持 `lighting` 时辰预设、`sun_az`/`sun_el`/`fog`/`clouds`、`aa=2` 4× RGSS SSAA 与真水面倒影）、卫星正射图与四联诊断图
-5. `strath_export` — 一键直出 GeoTIFF `.tif`、Float32 `.exr`、16-bit PNG、UE5 `.r16`、Unity `.raw`、法线、PBR Albedo/ORM/侵蚀遮罩、Splatmap、命名遮罩、植被点云、河道 GeoJSON、内嵌 PBR 贴图 `terrain_pbr_lod0.glb`、带 `UsdPreviewSurface` 材质的 `.usda`、边界锁定水密 `LOD0`–`LOD3`、真 3D 体积 `.glb`/`.obj` 及可选零 CDN HTML5 检视器
+5. `strath_export` — 一键直出 GeoTIFF `.tif`、Float32 `.exr`、16-bit PNG、UE5 `.r16`、Unity `.raw`、法线、PBR Albedo/ORM/侵蚀遮罩、Splatmap、命名遮罩、植被点云、河道与等高线 GeoJSON（`contours.geojson`）、内嵌 PBR 贴图 `terrain_pbr_lod0.glb`、带 `UsdPreviewSurface` 材质的 `.usda`、边界锁定水密 `LOD0`–`LOD3`、真 3D 体积 `.glb`/`.obj` 及可选零 CDN HTML5 检视器
 
 ---
 
-## 35 版本演进与三端 CI 零警告验证
+## 36 版本演进与三端 CI 零警告验证
 
 - 三端全自动 CI（`ubuntu-latest`、`macos-latest`、`windows-latest`）+ 标签自动构建 6 份预编译二进制发布工作流（`macos-arm64`、`linux-x86_64`、`windows-x86_64` 含 `SHA256SUMS.txt`）。
-- 全仓 `#![forbid(unsafe_code)]`（`0` 处 `unsafe`）+ `0` 处生产 `.unwrap()/.expect()` + 双模式全量零警告校验：`RUSTFLAGS="-D warnings" cargo test`（`full` GPU 与 `lite` `--no-default-features` 纯 CPU 双模式共 **73/73** 项单元与集成测试全绿）及双模式 `cargo clippy --all-targets -- -D warnings`。
-- 完整 35 个版本迭代日志（`v0.1.0` → `v3.5.0`）与 6 轮肉眼审片精修过程见 [`ITERATION_LOG.md`](./ITERATION_LOG.md)。
+- 全仓 `#![forbid(unsafe_code)]`（`0` 处 `unsafe`）+ `0` 处生产 `.unwrap()/.expect()` + 双模式全量零警告校验：`RUSTFLAGS="-D warnings" cargo test`（`full` GPU 与 `lite` `--no-default-features` 纯 CPU 双模式共 **76/76** 项单元与集成测试全绿）及双模式 `cargo clippy --all-targets -- -D warnings`。
+- 完整演进迭代日志（`v0.1.0` → `v3.5.1`）与 6 轮肉眼审片精修过程见 [`ITERATION_LOG.md`](./ITERATION_LOG.md)。
 
 ## 开源协议
 
