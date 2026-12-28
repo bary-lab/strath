@@ -26,14 +26,14 @@
 
 ## 核心优势与竞品对比
 
-| 维度 | SideFX Houdini HeightFields | QuadSpinner Gaea 2 | World Machine | **`strath` (`v3.5.26`)** |
+| 维度 | SideFX Houdini HeightFields | QuadSpinner Gaea 2 | World Machine | **`strath` (`v3.5.27`)** |
 | :--- | :--- | :--- | :--- | :--- |
-| **安装体量** | 3–5 GB+ | ~10 GB | 数百 MB | **`832.5 KiB` (`lite` 纯 CPU) / `2.28 MiB` (`full` GPU)** |
+| **安装体量** | 3–5 GB+ | ~10 GB | 数百 MB | **`848.7 KiB` (`lite` 纯 CPU) / `2.28 MiB` (`full` GPU)** |
 | **跨平台支持** | Win / macOS / Linux | **仅限 Windows** | Win 主力 | **全平台单文件：macOS Metal · Linux Vulkan · Win DX12/Vulkan + 浏览器 `wasm32-unknown-unknown` (`wasm_api`)** |
 | **授权定价** | 订阅制（\$269–\$4,495/年） | 免费限 1K / \$99–\$299 | 免费限 1K / \$119–\$1,999 | **MIT / Apache-2.0 开源免费，无分辨率锁、无核数锁** |
-| **GPU 侵蚀与真 3D 体积** | OpenCL / VDB（重型） | 仅 2.5D 高度场 | 仅 2.5D 高度场 | **100% GPU 6 核融合 `GpuSession` + 干旱雅丹/丹霞密集刀脊冲沟 (`badlands`) / 瑞士 SLF 高山雪崩起始与能量线冲出区 (`mask_avalanche`) / 分汊河口三角洲与冲积沙洲 (`river_delta`) / GIS 多准则加权选址与 Top-K NMS 定位 (`mask_suitability`) / USGS/瑞士多方位制图山体阴影 (`mask_hillshade`) / $O(N)$ 精确欧氏距河缓冲带 (`mask_distance_to_stream`) / 多观测塔联合 3D 视域覆盖与盲区 (`mask_viewshed_multi`) / 复杂行星撞击坑与中央反弹峰 (`impact_crater`) / Zevenbergen & Thorne (1987) 剖面·平面·平均·高斯微分曲率 (`mask_curvature_zt`) / 差异风化盖岩台地 (`mesa_strata`) / Yokoyama (2002) 正负地形开阔度 (`mask_openness`) / Zakšek (2011) 天空开阔度 (`mask_svf`) / 冰川 U 形槽谷与冰碛垄雕刻 (`glacial_carve`) / 非对称新月/横向沙丘 (`sand_dunes`) / USDA/FAO RUSLE 水土流失 (`mask_soil_erosion`) / 曲流河道与点坝河漫滩 (`river_meander`) / 海岸波浪海蚀崖与沙滩沉积 (`coastal_erosion`) / 复式破火山口与侧翼崩塌 (`stratovolcano`) / 喀斯特溶蚀天坑 (`karst_dissolve`) / 瀑布深潭/冲积扇/流域分割 (`mask_watershed`) / 雪崩风雪堆积 (`mask_snow_drift`) / 3D 通视域 (`mask_viewshed`) / 无限边坡滑坡风险 (`mask_landslide`) / Rothermel 林火风险 (`mask_wildfire`) / 10 类 Geomorphon 地貌分类 (`mask_landform`) / 洪水仿真 (`mask_flood`) / Beven-Kirkby TWI (`mask_twi`) / Winstral $Sx$ 风暴露 (`mask_wind_exposure`) / $O(N)$ 积分图 TPI & TRI (`mask_tpi`) + 真 3D 体积 SDF 悬崖倒挂、石拱与山洞** |
+| **GPU 侵蚀与真 3D 体积** | OpenCL / VDB（重型） | 仅 2.5D 高度场 | 仅 2.5D 高度场 | **100% GPU 6 核融合 `GpuSession` + 顺地形黏性玄武岩熔岩流冷却舌 (`lava_flow`) / Moore (1991) 河流侵蚀功率指数 (`mask_spi`) / 干旱雅丹/丹霞密集刀脊冲沟 (`badlands`) / 瑞士 SLF 高山雪崩起始与能量线冲出区 (`mask_avalanche`) / 分汊河口三角洲与冲积沙洲 (`river_delta`) / GIS 多准则加权选址与 Top-K NMS 定位 (`mask_suitability`) / USGS/瑞士多方位制图山体阴影 (`mask_hillshade`) / $O(N)$ 精确欧氏距河缓冲带 (`mask_distance_to_stream`) / 多观测塔联合 3D 视域覆盖与盲区 (`mask_viewshed_multi`) / 复杂行星撞击坑与中央反弹峰 (`impact_crater`) / Zevenbergen & Thorne (1987) 剖面·平面·平均·高斯微分曲率 (`mask_curvature_zt`) / 差异风化盖岩台地 (`mesa_strata`) / Yokoyama (2002) 正负地形开阔度 (`mask_openness`) / Zakšek (2011) 天空开阔度 (`mask_svf`) / 冰川 U 形槽谷与冰碛垄雕刻 (`glacial_carve`) / 非对称新月/横向沙丘 (`sand_dunes`) / USDA/FAO RUSLE 水土流失 (`mask_soil_erosion`) / 曲流河道与点坝河漫滩 (`river_meander`) / 海岸波浪海蚀崖与沙滩沉积 (`coastal_erosion`) / 复式破火山口与侧翼崩塌 (`stratovolcano`) / 喀斯特溶蚀天坑 (`karst_dissolve`) / 瀑布深潭/冲积扇/流域分割 (`mask_watershed`) / 雪崩风雪堆积 (`mask_snow_drift`) / 3D 通视域 (`mask_viewshed`) / 无限边坡滑坡风险 (`mask_landslide`) / Rothermel 林火风险 (`mask_wildfire`) / 10 类 Geomorphon 地貌分类 (`mask_landform`) / 洪水仿真 (`mask_flood`) / Beven-Kirkby TWI (`mask_twi`) / Winstral $Sx$ 风暴露 (`mask_wind_exposure`) / $O(N)$ 积分图 TPI & TRI (`mask_tpi`) + 真 3D 体积 SDF 悬崖倒挂、石拱与山洞** |
 | **太阳辐射生态、GIS 与关卡寻路** | 重型 DCC 管线 | PNG16 / RAW / EXR / Mesh | 分块需高阶付费版 | **通信/无人机第一菲涅耳区视距链路分析仪 (`strath los`，ITU-R 60% 净空 & $k=4/3$ 地球曲率) + 比特级 1px 共享边无缝世界瓦片分块 (`--tiles NxN` → `tiles/tile_{x}_{y}.r16` + `tiles_manifest.json`) + 晴空地平线自阴影日辐射量积分 (`mask_insolation`, $\text{kWh/m}^2/\text{day}$) + 工程级纵断面剖面提取 (`strath profile` JSON/CSV/SVG) + PCG 蓝噪声泊松散布 (`scatter_points` → `scatter.geojson`) + 土木挖填平衡场平 (`grade_pad`) & 梯形走廊开挖填筑 (`carve_corridor`) + Strahler 高程积分 (`eval`) + 严格单位分解 RGBA Splatmap (`--splatmap`, `R+G+B+A==255`) + A* 盘山公路寻路 (`auto_road` → `roads.geojson`) + 命名遮罩图 + GeoJSON 雕刻 & 等高线 + 双向无损 GeoTIFF `.tif` (`import_geotiff`，`Float32`/`UInt16` `II`/`MM` 含 `sync_scale` 与 `GDAL_NODATA` 修复) / ESRI `.asc` (`import_asc`) / `.r16` (`import_r16`) / PNG16 (`import_png`) / `.raw` + 内嵌 PBR `.glb`、OpenUSD `#usda 1.0` (`--usda`)、量化 Web 瓦片 JSON & `LOD0`–`LOD3`** |
-| **AI 原生与工程安全** | 依赖外部桥接开启数 GB 软件 | 无 | 无 | **`< 250` tokens 管道式 DSL（78 算子）+ 逐算子剖析 `strath bench <file.strath>` / 多随机种子批生成 `--variants N` / 零模拟 `strath inspect` / 土方 `strath diff` / 纵断面 `strath profile` / 菲涅耳 `strath los` / `wasm_api` + `#![forbid(unsafe_code)]`（`0` unsafe、`0` 生产 unwrap）+ Slim 5 MCP Server** |
+| **AI 原生与工程安全** | 依赖外部桥接开启数 GB 软件 | 无 | 无 | **`< 250` tokens 管道式 DSL（80 算子里程碑）+ 逐算子剖析 `strath bench <file.strath>` / 多随机种子批生成 `--variants N` / 零模拟 `strath inspect` / 土方 `strath diff` / 纵断面 `strath profile` / 菲涅耳 `strath los` / `wasm_api` + `#![forbid(unsafe_code)]`（`0` unsafe、`0` 生产 unwrap）+ Slim 5 MCP Server** |
 
 完整竞品调研报告见 [`COMPETITOR_ANALYSIS.md`](./COMPETITOR_ANALYSIS.md)。
 
@@ -61,7 +61,8 @@
    - **物理时辰大气与双层体积云 (`--lighting golden_hour|noon|alpenglow|overcast`、`--sun-az`/`--sun-el`/`--fog`/`--clouds`)**：Rayleigh/Mie 霞光散射、低层积云+高层卷云双层程序化体积云与太阳银边前向散射、海拔感知谷雾。
    - **真实 GIS GeoJSON 矢量河网/道路/台地雕刻 (`src/io/geojson.rs`)**：零新依赖解析 `FeatureCollection` / `LineString` / `MultiLineString` / `Polygon`，自动识别归一化 UV / 米制坐标 / 经纬度外包框并执行河道下切+河岸斜坡+水深填充或道路/多边形台地整平。
    - **内嵌贴图影院级 PBR `.glb` 直出 (`--textured-glb` / `--export-all`)**：直接将 Albedo PNG、切线空间法线 PNG 与 ORM（AO/粗糙度/金属度）PNG 打包进严格 4 字节对齐的 glTF 2.0 二进制块（含 `TEXCOORD_0` 与 Gram-Schmidt `TANGENT`），开箱即拖入 Blender / UE5 / Three.js 渲染。
-   - **瑞士 SLF 高山雪崩起始与能量线冲出区评估 (`mask_avalanche`)、干旱雅丹/丹霞密集冲沟 (`badlands`) & `-Wl,-map` Mach-O 专项无损瘦身（78 算子 · 突破 180/180 双模式测试里程碑 · 双档直降 `-48.9 KiB`）**：`mask_avalanche` 实现 Maggioni & Gruber (2003) / SLF 高山雪崩起始区（PRA，高程高于 `snowline` 且坡度处于 `28°..55°`、`38°` 达峰值，平地 `<28°` 与垂直陡崖 `>60°` 严格为 `0`）与 Heim $\alpha$ 能量角冲出区（沿最陡下降路径自高向低延伸至谷底并按 `alpha_deg` 精确停止），透传 `release_pct`/`runout_pct`/`high_hazard_pct` 至 `wasm_api`；`badlands` 沿中等坡面雕刻高密度锋利刀脊与分枝冲沟（严格受 `depth` 上限约束，支持 `mask=<name>`）；同步通过 `-Wl,-map` 符号剖析消除全库 `core::slice::sort` 泛型膨胀（替换为零 `unsafe` 紧凑堆排）并移除孤立 `BTreeMap` / `HashMap<usize>`，在新增两大复杂算子的同时将 `lite` 从 `881.4 KiB` 直压至 **`832.5 KiB`（`-48.9 KiB`）**、`full` 从 `2.32 MiB` 压至 **`2.28 MiB`（`-48.8 KiB`）**。
+   - **Moore (1991) 河流侵蚀功率指数 (`mask_spi`) & 顺地形黏性熔岩流冷却舌 (`lava_flow`，正式达成 80 DSL 算子里程碑 · 185/185 双模式全绿)**：`mask_spi` 与 `mask_twi` 严格对偶，复用 Priority-Flood + Freeman/Quinn MFD 上游单位等高线汇水面积 $a$ 计算 $SPI = a \cdot \tan\beta$（均匀斜坡解析误差 `< 1.0%`，透传 `mean_spi`/`p95_spi`/`high_incision_pct` 至 `wasm_api`）；`lava_flow` 采用严格质量守恒的 Hulme (1974) 宾汉塑性流变元胞路由，从喷口沿真实地形严格顺坡下泄（零逆坡爬升，体积守恒误差 `< 0.5%`）、遇横向河谷自然汇聚填谷、随流距与时间冷却凝固抬升坚硬玄武岩基岩与 `hardness` 并可选输出 `out=lava_mask`。
+   - **瑞士 SLF 高山雪崩起始与能量线冲出区评估 (`mask_avalanche`)、干旱雅丹/丹霞密集冲沟 (`badlands`) & `-Wl,-map` Mach-O 专项无损瘦身**：`mask_avalanche` 实现 Maggioni & Gruber (2003) / SLF 高山雪崩起始区（PRA，高程高于 `snowline` 且坡度处于 `28°..55°`、`38°` 达峰值，平地 `<28°` 与垂直陡崖 `>60°` 严格为 `0`）与 Heim $\alpha$ 能量角冲出区（沿最陡下降路径自高向低延伸至谷底并按 `alpha_deg` 精确停止），透传 `release_pct`/`runout_pct`/`high_hazard_pct` 至 `wasm_api`；`badlands` 沿中等坡面雕刻高密度锋利刀脊与分枝冲沟（严格受 `depth` 上限约束，支持 `mask=<name>`）；同步通过 `-Wl,-map` 符号剖析消除全库 `core::slice::sort` 泛型膨胀（替换为零 `unsafe` 紧凑堆排）并移除孤立 `BTreeMap` / `HashMap<usize>`，在新增两大复杂算子的同时将 `lite` 从 `881.4 KiB` 直压至 **`832.5 KiB`（`-48.9 KiB`）**、`full` 从 `2.32 MiB` 压至 **`2.28 MiB`（`-48.8 KiB`）**。
    - **GIS 多准则加权选址评价 (`mask_suitability`) & 分汊河口三角洲地貌 (`river_delta`)**：`mask_suitability` 支持对任意物理遮罩组合正负加权线性综合评价（`weights="insol:0.6,twi:-0.4"`）、硬约束排除超坡（`max_slope`）与洪水/滑坡灾害区（`exclude`），并通过 NMS 自动提取间距严格 `>= min_sep` 的 Top-K 最优候选选址 `(x_m, y_m, elev_m, score)` 透传至 `wasm_api`；`river_delta` 从入海口沿扇形张角沉积平缓三角洲淤积洲滩并递归分汊刻蚀多级曲折入海汊道与天然岸堤。
    - **$O(N)$ 精确欧氏距河缓冲带 (`mask_distance_to_stream`) & USGS/瑞士多方位制图山体阴影 (`mask_hillshade`)**：`mask_distance_to_stream` 采用纯 Rust Felzenszwalb-Huttenlocher $O(N)$ 可分离抛物线精确 2D 欧氏距离变换，自动按汇水阈值/水位提取河道与水体种子并计算物理距河距离（米）与河岸缓冲带遮罩（笔直河道解析垂直距离误差 `< 1e-4 m`，透传 `mean_dist_m`/`riparian_pct`/`stream_cells` 至 `wasm_api`）；`mask_hillshade` 实现 Mark (1992) / USGS 四方位加权多向山影（`225°, 270°, 315°, 360°` 正交权重）与经典 Horn 单方位山影，水平平面精确输出 $\sin(\text{altitude})$（`< 1e-4`）且对平行主光束走向的 NW–SE 山脊仍保持清晰明暗对比。
    - **多站点联合 3D 视域与重叠度分析 (`mask_viewshed_multi`) & 原生 Baseline GeoTIFF 无损导入闭环 (`import_geotiff`)**：`mask_viewshed_multi` 支持同时布设多达 64 座瞭望塔/5G 基站/雷达坐标（`points=[[0.2,0.2],[0.8,0.8],...]`），输出 `union` 联合覆盖与盲区遮罩或 `count` 冗余重叠热图，并将 `observers`/`coverage_pct`/`blind_spot_pct`/`overlap_pct` 透传至 `wasm_api`；`import_geotiff` 原生支持 Little-Endian (`II`) / Big-Endian (`MM`) 的 `Float32`/`Float64`/`UInt16`/`Int16`/`UInt8` GeoTIFF，自动解析 `ModelPixelScaleTag (33550)`（`sync_scale=true` 还原物理尺度）并修复 `GDAL_NODATA (42113)` 空洞（与 `write_geotiff` 往返误差 `< 1e-4 m`）。
@@ -108,11 +109,11 @@
 | **4096 × 4096** | **21.53 s** *(1.56 亿单元/秒)* | — | 32.79 s → **30.83 s** *(-6.0%)* | **24.7 ms** *(30.6 万面)* | **3.05 GiB** |
 
 ### 两档极致体量编译（`--profile release-lite`）
-- **`lite` 档**（纯 CPU 多核，零 GPU 依赖，同时支持 `wasm32-unknown-unknown` 浏览器内存 `wasm_api`）：**`832.5 KiB`**（`852,512 bytes`，`-Wl,-map` 专项无损瘦身直降 **`-48.9 KiB`**，远低于 `<= 900 KiB` 红线）
+- **`lite` 档**（纯 CPU 多核，零 GPU 依赖，同时支持 `wasm32-unknown-unknown` 浏览器内存 `wasm_api`）：**`848.7 KiB`**（`869,056 bytes`，严格符合 `<= 860 KiB` / `<= 900 KiB` 红线）
   ```bash
   cargo build --profile release-lite --no-default-features
   ```
-- **`full` 正式版**（`wgpu 31` Metal/Vulkan/DX12 Compute + CPU 自动回退）：**`2.28 MiB`**（`2,387,808 bytes`，无损瘦身直降 **`-48.8 KiB`**，远低于 `<= 2.64 MiB` 红线）
+- **`full` 正式版**（`wgpu 31` Metal/Vulkan/DX12 Compute + CPU 自动回退）：**`2.28 MiB`**（`2,387,840 bytes`，新增 2 物理算子仅增 `+32 B`，远低于 `<= 2.64 MiB` 红线）
   ```bash
   cargo build --profile release-lite
   ```
@@ -164,7 +165,7 @@ strath mcp
 ```
 
 ### Slim 5 MCP 工具清单
-1. `strath_list` — 查询全部 **78 个 DSL** 地质/干旱恶地丹霞 `badlands`/瑞士 SLF 高山雪崩 `mask_avalanche`/分汊河口三角洲 `river_delta`/GIS 多准则加权选址 `mask_suitability`/多方位制图山影 `mask_hillshade`/精确欧氏距河缓冲带 `mask_distance_to_stream`/多塔联合视域 `mask_viewshed_multi`/无损 GeoTIFF 导入 `import_geotiff`/行星撞击坑 `impact_crater`/Zevenbergen-Thorne 微分曲率 `mask_curvature_zt`/盖岩台地 `mesa_strata`/正负地形开阔度 `mask_openness`/天空开阔度 `mask_svf`/冰川 U 形谷 `glacial_carve`/RUSLE 水土流失 `mask_soil_erosion`/非对称风成沙丘 `sand_dunes`/曲流河道 `river_meander`/海岸波浪海蚀崖与沙滩 `coastal_erosion`/复式火山破火山口 `stratovolcano`/Rothermel 林火风险 `mask_wildfire`/喀斯特溶蚀 `karst_dissolve`/PCG 蓝噪声散布 `scatter_points`/$O(N)$ TPI&TRI `mask_tpi`/走廊开挖 `carve_corridor`/土木场平 `grade_pad`/Winstral 风暴露 `mask_wind_exposure`/晴空日照 kWh/游戏引擎 `.r16`&`PNG` 导入/地形湿度指数 TWI/洪水淹没/ESRI `.asc` 导入/Geomorphon 地貌分类/滑坡风险/3D 通视域/雪崩积雪/流域分割/盘山寻路/跌水潭/GeoJSON/遮罩图/真 3D 体积算子、4 大预设与当前 GPU/CPU 设备
+1. `strath_list` — 查询全部 **80 个 DSL** 地质/顺地形黏性熔岩流 `lava_flow`/河流侵蚀功率指数 `mask_spi`/干旱恶地丹霞 `badlands`/瑞士 SLF 高山雪崩 `mask_avalanche`/分汊河口三角洲 `river_delta`/GIS 多准则加权选址 `mask_suitability`/多方位制图山影 `mask_hillshade`/精确欧氏距河缓冲带 `mask_distance_to_stream`/多塔联合视域 `mask_viewshed_multi`/无损 GeoTIFF 导入 `import_geotiff`/行星撞击坑 `impact_crater`/Zevenbergen-Thorne 微分曲率 `mask_curvature_zt`/盖岩台地 `mesa_strata`/正负地形开阔度 `mask_openness`/天空开阔度 `mask_svf`/冰川 U 形谷 `glacial_carve`/RUSLE 水土流失 `mask_soil_erosion`/非对称风成沙丘 `sand_dunes`/曲流河道 `river_meander`/海岸波浪海蚀崖与沙滩 `coastal_erosion`/复式火山破火山口 `stratovolcano`/Rothermel 林火风险 `mask_wildfire`/喀斯特溶蚀 `karst_dissolve`/PCG 蓝噪声散布 `scatter_points`/$O(N)$ TPI&TRI `mask_tpi`/走廊开挖 `carve_corridor`/土木场平 `grade_pad`/Winstral 风暴露 `mask_wind_exposure`/晴空日照 kWh/游戏引擎 `.r16`&`PNG` 导入/地形湿度指数 TWI/洪水淹没/ESRI `.asc` 导入/Geomorphon 地貌分类/滑坡风险/3D 通视域/雪崩积雪/流域分割/盘山寻路/跌水潭/GeoJSON/遮罩图/真 3D 体积算子、4 大预设与当前 GPU/CPU 设备
 2. `strath_generate` — 从预设或 `< 1,000` tokens 管道式 DSL 执行融合 GPU/CPU 物理地形模拟
 3. `strath_eval` — 审计坡度、尖刺、NaN、无缝边界、开放世界可通行性与水体连通性（支持 `autofix`）
 4. `strath_render` — 渲染高清 3D 航拍透视图（含体积特征时自动启用真 3D SDF 球追踪，支持 `lighting` 时辰预设、`sun_az`/`sun_el`/`fog`/`clouds`、`aa=2` 4× RGSS SSAA 与真水面倒影）、卫星正射图与四联诊断图
@@ -172,11 +173,11 @@ strath mcp
 
 ---
 
-## 61 版本演进与三端 + WASM CI 零警告验证（78 算子 · 180/180 双模式测试里程碑）
+## 62 版本演进与三端 + WASM CI 零警告验证（80 算子里程碑 · 185/185 双模式测试全绿）
 
 - 三端全自动 CI（`ubuntu-latest`、`macos-latest`、`windows-latest` + `wasm32-unknown-unknown` 浏览器库检查）+ 标签自动构建 6 份预编译二进制发布工作流（`macos-arm64`、`linux-x86_64`、`windows-x86_64` 含 `SHA256SUMS.txt`）。
-- 全仓 `#![forbid(unsafe_code)]`（`0` 处 `unsafe`）+ `0` 处生产 `.unwrap()/.expect()` + 双模式全量零警告校验：`RUSTFLAGS="-D warnings" cargo test`（`full` GPU 与 `lite` `--no-default-features` 纯 CPU 双模式共 **180/180** 项单元与集成测试全绿）及双模式 `cargo clippy --all-targets -- -D warnings`。
-- 完整演进迭代日志（`v0.1.0` → `v3.5.26`）与 6 轮肉眼审片精修过程见 [`ITERATION_LOG.md`](./ITERATION_LOG.md)。
+- 全仓 `#![forbid(unsafe_code)]`（`0` 处 `unsafe`）+ `0` 处生产 `.unwrap()/.expect()` + 双模式全量零警告校验：`RUSTFLAGS="-D warnings" cargo test`（`full` GPU 与 `lite` `--no-default-features` 纯 CPU 双模式共 **185/185** 项单元与集成测试全绿）及双模式 `cargo clippy --all-targets -- -D warnings`。
+- 完整演进迭代日志（`v0.1.0` → `v3.5.27`）与 6 轮肉眼审片精修过程见 [`ITERATION_LOG.md`](./ITERATION_LOG.md)。
 
 ## 开源协议
 

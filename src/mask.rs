@@ -4511,6 +4511,137 @@ pub fn mask_avalanche(hf: &HeightField, cfg: AvalancheConfig) -> (MaskField, Ava
     (mask, field)
 }
 
+/// Configuration for Moore et al. (1991) Stream Power Index (`mask_spi`).
+///
+/// Strict dual of Beven & Kirkby TWI: computes erosive stream power $SPI = a \cdot \tan\beta$
+/// where $a$ is specific upslope catchment area per unit contour width (`m`) and $\tan\beta$ is
+/// local terrain slope tangent.
+#[derive(Debug, Clone, Copy)]
+pub struct SpiConfig {
+    /// Optional lower log-SPI bound `ln(1 + SPI)` for `[0, 1]` normalization (`None` = auto 2nd percentile).
+    pub min_log_spi: Option<f32>,
+    /// Optional upper log-SPI bound `ln(1 + SPI)` for `[0, 1]` normalization (`None` = auto 98th percentile).
+    pub max_log_spi: Option<f32>,
+    /// Physical SPI threshold (`m`) classifying high incision / active gully-erosion zones (default `100.0`).
+    pub high_threshold: f32,
+}
+
+impl Default for SpiConfig {
+    fn default() -> Self {
+        Self {
+            min_log_spi: None,
+            max_log_spi: None,
+            high_threshold: 100.0,
+        }
+    }
+}
+
+/// Physical Moore et al. (1991) Stream Power Index field & summary incision telemetry.
+#[derive(Debug, Clone)]
+pub struct SpiField {
+    pub width: usize,
+    pub height: usize,
+    /// Physical Stream Power Index $SPI = a \cdot \tan\beta$ (`m`) per cell (`0.0` on flats/water).
+    pub spi: Vec<f32>,
+    /// Spatial mean SPI across all cells.
+    pub mean_spi: f32,
+    /// 95th-percentile SPI across all cells.
+    pub p95_spi: f32,
+    /// Percentage of cells with `SPI >= cfg.high_threshold` (`0.0..=100.0`).
+    pub high_incision_pct: f32,
+}
+
+/// Computes Moore et al. (1991) Stream Power Index $SPI = a \cdot \tan\beta$ reusing
+/// Priority-Flood conditioned Freeman/Quinn MFD specific upslope catchment area $a$.
+#[inline(never)]
+pub fn compute_spi(hf: &HeightField, cfg: SpiConfig) -> SpiField {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    if w < 2 || h < 2 {
+        return SpiField {
+            width: w,
+            height: h,
+            spi: vec![0.0; n],
+            mean_spi: 0.0,
+            p95_spi: 0.0,
+            high_incision_pct: 0.0,
+        };
+    }
+
+    let twi = compute_twi(hf, TwiConfig::default());
+    let sea = hf.scale.sea_level_m;
+    let high_thr = cfg.high_threshold.max(1e-3);
+    let heights = hf.combined_heights();
+
+    let mut spi = vec![0.0f32; n];
+    let mut sum = 0.0f64;
+    let mut high_cells = 0usize;
+
+    for y in 0..h {
+        let row_off = y * w;
+        for x in 0..w {
+            let i = row_off + x;
+            let z = heights[i];
+            if !z.is_finite() || z <= sea || hf.lake[i] > 0.25 {
+                continue;
+            }
+            let a_m = twi.specific_catchment_m[i].max(0.0);
+            let tan_b = hf.slope_rad(x, y).tan().max(0.0);
+            let val = if a_m.is_finite() && tan_b.is_finite() {
+                a_m * tan_b
+            } else {
+                0.0
+            };
+            spi[i] = val;
+            sum += val as f64;
+            if val >= high_thr {
+                high_cells += 1;
+            }
+        }
+    }
+
+    let mut sorted = spi.clone();
+    crate::parallel::sort_f32_asc(&mut sorted);
+    let p95_spi = sorted[(n.saturating_sub(1) * 95) / 100];
+    SpiField {
+        width: w,
+        height: h,
+        spi,
+        mean_spi: (sum / n as f64) as f32,
+        p95_spi,
+        high_incision_pct: (high_cells as f32 * 100.0) / n as f32,
+    }
+}
+
+/// Procedural selector generating a log-normalized `[0.0, 1.0]` Moore et al. (1991) Stream Power
+/// Index mask plus full physical `SpiField` incision telemetry.
+pub fn mask_spi(hf: &HeightField, cfg: SpiConfig) -> (MaskField, SpiField) {
+    let field = compute_spi(hf, cfg);
+    let n = field.spi.len();
+    let log_vals: Vec<f32> = field.spi.iter().map(|&v| v.max(0.0).ln_1p()).collect();
+    let (lo, hi) = match (cfg.min_log_spi, cfg.max_log_spi) {
+        (Some(a), Some(b)) if b > a + 1e-4 => (a, b),
+        (opt_a, opt_b) => {
+            let mut s = log_vals.clone();
+            crate::parallel::sort_f32_asc(&mut s);
+            let auto_lo = if n > 0 { s[(n - 1) * 2 / 100] } else { 0.0 };
+            let auto_hi = if n > 0 { s[(n - 1) * 98 / 100] } else { 6.0 };
+            let a = opt_a.unwrap_or(auto_lo);
+            let b = opt_b.unwrap_or(auto_hi.max(a + 0.5));
+            (a, b.max(a + 1e-4))
+        }
+    };
+    let inv = 1.0 / (hi - lo);
+    let values = log_vals.into_iter().map(|v| ((v - lo) * inv).clamp(0.0, 1.0)).collect();
+    let mask = MaskField {
+        width: field.width,
+        height: field.height,
+        values,
+    };
+    (mask, field)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6176,5 +6307,68 @@ mod tests {
             "avalanche runout must stop past alpha-angle energy line"
         );
         assert!(af.release_pct > 5.0 && af.runout_pct > 5.0);
+    }
+
+    #[test]
+    fn spi_matches_analytical_linear_slope_within_one_percent_and_peaks_in_steep_v_channel() {
+        // 1. Uniform tilted plane: z(x, y) = 800 - y * cell_m * tan(beta) with tan(beta) = 0.25
+        let scale = WorldScale {
+            world_size_m: 1280.0, // 65x65 => cell_m = 20.0 m
+            max_elevation_m: 1200.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let cell_m = 20.0f32;
+        let tan_b = 0.25f32;
+        let mut plane = HeightField::new(65, 65, scale);
+        for y in 0..65 {
+            for x in 0..65 {
+                let i = plane.idx(x, y);
+                plane.bedrock[i] = 800.0 - (y as f32) * cell_m * tan_b;
+            }
+        }
+        let (mask, spi_f) = mask_spi(&plane, SpiConfig::default());
+        assert_eq!(mask.len(), 65 * 65);
+        assert!(spi_f.spi.iter().all(|v| v.is_finite() && *v >= 0.0));
+
+        // Along central interior column x = 32, rows y = 2..20 are unaffected by lateral boundaries:
+        // exact analytical SPI(y) = (y + 1) * cell_m * tan_b
+        let mut prev = 0.0f32;
+        for y in 2..=20 {
+            let measured = spi_f.spi[y * 65 + 32];
+            let expected = ((y + 1) as f32) * cell_m * tan_b;
+            let rel_err = (measured - expected).abs() / expected;
+            assert!(
+                rel_err < 0.01,
+                "SPI at y={y} expected {expected:.3}m, got {measured:.3}m (err={:.3}%)",
+                rel_err * 100.0
+            );
+            assert!(measured > prev, "SPI must increase strictly linearly downslope");
+            prev = measured;
+        }
+
+        // 2. Flat plateau => SPI identically 0.0 everywhere
+        let mut flat = HeightField::new(33, 33, scale);
+        flat.bedrock.fill(300.0);
+        let spi_flat = compute_spi(&flat, SpiConfig::default());
+        assert!(spi_flat.mean_spi.abs() < 1e-6 && spi_flat.p95_spi.abs() < 1e-6);
+
+        // 3. Steep convergent V-valley: incised channel floor >> ridge crests
+        let mut valley = HeightField::new(65, 65, scale);
+        for y in 0..65 {
+            for x in 0..65 {
+                let i = valley.idx(x, y);
+                let dist_center = (x as f32 - 32.0).abs() * cell_m;
+                let down_drop = (64 - y) as f32 * 4.5;
+                valley.bedrock[i] = 100.0 + down_drop + dist_center * 0.45;
+            }
+        }
+        let spi_v = compute_spi(&valley, SpiConfig::default());
+        let crest_spi = spi_v.spi[48 * 65 + 4];
+        let channel_spi = spi_v.spi[48 * 65 + 32];
+        assert!(
+            channel_spi > crest_spi * 5.0,
+            "V-channel SPI ({channel_spi:.1}) must greatly exceed ridge crest SPI ({crest_spi:.1})"
+        );
     }
 }

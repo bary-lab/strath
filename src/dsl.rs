@@ -39,24 +39,26 @@ use crate::mask::{
     HillshadeField, HillshadeMode, InsolationConfig, InsolationField, LandslideConfig,
     MaskCombineOp, MaskRegister, MultiViewshedConfig, MultiViewshedField, MultiViewshedMode,
     OpennessConfig, OpennessField, OpennessMode, RusleConfig, RusleField, SnowDriftConfig,
-    SolarSeason, StreamDistanceConfig, StreamDistanceField, SuitabilityConfig, SuitabilityField,
-    SvfConfig, SvfField, TpiConfig, TpiField, TpiMode, TwiConfig, TwiField, ViewshedConfig,
-    WildfireConfig, WildfireField, WindExposureConfig, WindExposureField, apply_hardness_mask,
-    mask_avalanche, mask_blur, mask_cavity, mask_combine, mask_curvature, mask_curvature_zt,
-    mask_distance_to_stream, mask_flood, mask_flow, mask_height, mask_hillshade,
-    mask_insolation_with_config, mask_landform, mask_landslide, mask_openness, mask_slope,
-    mask_snow_drift, mask_soil_erosion, mask_suitability, mask_svf, mask_tpi, mask_twi,
-    mask_viewshed, mask_viewshed_multi, mask_watershed, mask_wildfire, mask_wind_exposure,
+    SolarSeason, SpiConfig, SpiField, StreamDistanceConfig, StreamDistanceField,
+    SuitabilityConfig, SuitabilityField, SvfConfig, SvfField, TpiConfig, TpiField, TpiMode,
+    TwiConfig, TwiField, ViewshedConfig, WildfireConfig, WildfireField, WindExposureConfig,
+    WindExposureField, apply_hardness_mask, mask_avalanche, mask_blur, mask_cavity, mask_combine,
+    mask_curvature, mask_curvature_zt, mask_distance_to_stream, mask_flood, mask_flow, mask_height,
+    mask_hillshade, mask_insolation_with_config, mask_landform, mask_landslide, mask_openness,
+    mask_slope, mask_snow_drift, mask_soil_erosion, mask_spi, mask_suitability, mask_svf, mask_tpi,
+    mask_twi, mask_viewshed, mask_viewshed_multi, mask_watershed, mask_wildfire,
+    mask_wind_exposure,
 };
 use crate::noise::FractalParams;
 use crate::tectonics::{
-    BadlandsConfig, BlendMode, CanyonMeanderConfig, ImpactCraterConfig, KarstConfig, LochConfig,
-    MesaStrataConfig, SandDunesConfig, StrataConfig, StratovolcanoConfig, TectonicConfig,
-    VolcanoConfig, apply_badlands, apply_canyon_meander, apply_canyon_river_ribbon,
-    apply_domain_warp, apply_fbm, apply_glacial_valley, apply_highland_escarpment,
-    apply_impact_crater, apply_island_archipelago, apply_karst_dissolve, apply_mesa_strata,
-    apply_ridged, apply_river_or_loch_basin, apply_sand_dunes, apply_strata_terrace,
-    apply_stratovolcano, apply_swiss, apply_tectonic_voronoi, apply_volcano_caldera,
+    BadlandsConfig, BlendMode, CanyonMeanderConfig, ImpactCraterConfig, KarstConfig,
+    LavaFlowConfig, LavaFlowResult, LochConfig, MesaStrataConfig, SandDunesConfig, StrataConfig,
+    StratovolcanoConfig, TectonicConfig, VolcanoConfig, apply_badlands, apply_canyon_meander,
+    apply_canyon_river_ribbon, apply_domain_warp, apply_fbm, apply_glacial_valley,
+    apply_highland_escarpment, apply_impact_crater, apply_island_archipelago, apply_karst_dissolve,
+    apply_lava_flow, apply_mesa_strata, apply_ridged, apply_river_or_loch_basin, apply_sand_dunes,
+    apply_strata_terrace, apply_stratovolcano, apply_swiss, apply_tectonic_voronoi,
+    apply_volcano_caldera,
 };
 use crate::volumetric::{ArchConfig, CaveConfig, OverhangCliffConfig, VolumetricFeature};
 use std::collections::HashMap;
@@ -151,6 +153,10 @@ pub struct TerrainPackage {
     pub suitability: Option<SuitabilityField>,
     /// Optional Swiss SLF alpine avalanche PRA & alpha-angle runout (`mask_avalanche`) metrics.
     pub avalanche: Option<AvalancheField>,
+    /// Optional Moore et al. (1991) Stream Power Index (`mask_spi`) incision metrics.
+    pub spi: Option<SpiField>,
+    /// Terrain-routed viscous basalt lava flows (`lava_flow`) telemetry.
+    pub lava_flows: Vec<LavaFlowResult>,
     pub theme: BiomeTheme,
     pub backend_name: String,
     pub used_gpu: bool,
@@ -592,6 +598,8 @@ pub fn execute_pipeline(
     let mut hillshade: Option<HillshadeField> = None;
     let mut suitability: Option<SuitabilityField> = None;
     let mut avalanche: Option<AvalancheField> = None;
+    let mut spi: Option<SpiField> = None;
+    let mut lava_flows: Vec<LavaFlowResult> = Vec::new();
     let mut used_gpu = false;
     let mut stage_timings_ms = Vec::new();
 
@@ -1137,6 +1145,18 @@ pub fn execute_pipeline(
                 let (m, afield) = mask_avalanche(&hf, cfg);
                 masks.insert(out_name, m);
                 avalanche = Some(afield);
+            }
+            "mask_spi" => {
+                let out_name = arg_out(&st.args, "spi_mask");
+                let d = SpiConfig::default();
+                let cfg = SpiConfig {
+                    min_log_spi: get_opt_f32(&st.args, "min_spi"),
+                    max_log_spi: get_opt_f32(&st.args, "max_spi"),
+                    high_threshold: get_f32(&st.args, "high_thresh", d.high_threshold),
+                };
+                let (m, sfield) = mask_spi(&hf, cfg);
+                masks.insert(out_name, m);
+                spi = Some(sfield);
             }
             "mask_combine" => {
                 let a_name = req_arg(&st.args, "a", "mask_combine")?;
@@ -1788,6 +1808,23 @@ pub fn execute_pipeline(
                 };
                 apply_badlands(&mut hf, cfg);
             }
+            "lava_flow" => {
+                let d = LavaFlowConfig::default();
+                let cfg = LavaFlowConfig {
+                    x: get_f32(&st.args, "x", d.x),
+                    y: get_f32(&st.args, "y", d.y),
+                    volume_m3: get_f32(&st.args, "volume", d.volume_m3),
+                    thickness_m: get_f32(&st.args, "thickness", d.thickness_m),
+                    viscosity: get_f32(&st.args, "viscosity", d.viscosity),
+                    steps: get_u32(&st.args, "steps", d.steps),
+                    seed: stage_seed,
+                };
+                let (lres, lmask) = apply_lava_flow(&mut hf, cfg);
+                if let Some(out_name) = get_arg(&st.args, "out") {
+                    masks.insert(out_name.to_string(), lmask);
+                }
+                lava_flows.push(lres);
+            }
             other => {
                 return Err(format!("unknown DSL stage `{other}`"));
             }
@@ -1848,6 +1885,8 @@ pub fn execute_pipeline(
         hillshade,
         suitability,
         avalanche,
+        spi,
+        lava_flows,
         theme,
         backend_name: format!("{} ({})", dev.name, dev.backend),
         used_gpu,
@@ -2033,6 +2072,7 @@ pub fn inspect_pipeline(pipeline: &Pipeline, res_override: Option<usize>) -> Pip
             "mask_distance_to_stream" => Some("riparian_mask"),
             "mask_hillshade" => Some("shade_mask"),
             "mask_avalanche" => Some("avalanche_mask"),
+            "mask_spi" => Some("spi_mask"),
             _ => None,
         };
         if let Some(def_out) = default_mask_out {
@@ -2090,6 +2130,13 @@ pub fn inspect_pipeline(pipeline: &Pipeline, res_override: Option<usize>) -> Pip
                     record_consume(src, &masks_created, &mut masks_consumed, &mut unresolved_masks);
                 }
                 if let Some(out) = get_arg(&st.args, "out").or_else(|| get_arg(&st.args, "src"))
+                    && !masks_created.iter().any(|s| s == out)
+                {
+                    masks_created.push(out.to_string());
+                }
+            }
+            "lava_flow" => {
+                if let Some(out) = get_arg(&st.args, "out")
                     && !masks_created.iter().any(|s| s == out)
                 {
                     masks_created.push(out.to_string());

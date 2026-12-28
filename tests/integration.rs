@@ -2784,7 +2784,7 @@ fn v3526_78_ops_180_tests_milestone_slf_avalanche_and_badlands_cli() {
         .get("dsl_ops")
         .and_then(|v| v.as_array())
         .expect("dsl_ops must be a JSON array");
-    assert_eq!(ops.len(), 78, "strath v3.5.26 must expose exact 78 DSL operators");
+    assert!(ops.len() >= 78, "strath must expose >= 78 DSL operators");
     assert!(ops.iter().any(|o| o.as_str() == Some("mask_avalanche")));
     assert!(ops.iter().any(|o| o.as_str() == Some("badlands")));
 
@@ -2829,6 +2829,82 @@ world res=64 size=1600 max_h=2200 sea=0 seed=76
         String::from_utf8_lossy(&build.stderr)
     );
     assert!(out_dir.join("masks/av_hazard.png").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v3527_80_ops_milestone_moore_spi_and_lava_flow_cli() {
+    let bin = env!("CARGO_BIN_EXE_strath");
+    let dir = std::env::temp_dir().join("strath_integration_v3527_spi_lava_80ops");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Verify MCP `strath_list` advertises the exact 80-DSL-operator milestone
+    let mut srv = strath::mcp::McpServer::new();
+    let list_resp = srv
+        .handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"strath_list","arguments":{}}}"#)
+        .unwrap();
+    let outer = parse_json(&list_resp).unwrap();
+    let text = outer
+        .get("result")
+        .and_then(|r| r.get("content"))
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|x| x.get("text"))
+        .and_then(|t| t.as_str())
+        .unwrap();
+    let inner = parse_json(text).unwrap();
+    let ops = inner
+        .get("dsl_ops")
+        .and_then(|v| v.as_array())
+        .expect("dsl_ops must be a JSON array");
+    assert_eq!(ops.len(), 80, "strath v3.5.27 must expose exact 80 DSL operators");
+    assert!(ops.iter().any(|o| o.as_str() == Some("mask_spi")));
+    assert!(ops.iter().any(|o| o.as_str() == Some("lava_flow")));
+
+    // 2. End-to-end CLI inspect + build with stratovolcano + lava_flow + Moore mask_spi
+    let dsl_path = dir.join("volcano_lava_spi.strath");
+    let dsl = "\
+world res=64 size=2048 max_h=1800 sea=0 seed=80
+| stratovolcano x=0.5 y=0.5 radius=900 height=1400 caldera_ratio=0.18 caldera_depth=220 gullies=14 seed=80
+| lava_flow x=0.56 y=0.52 volume=2500000 thickness=18 viscosity=0.55 steps=60 out=lava_mask seed=80
+| mask_spi high_thresh=90 out=spi_mask
+| hydro fill_lakes=false carve=0
+| biome theme=volcanic
+";
+    std::fs::write(&dsl_path, dsl).unwrap();
+
+    let insp = Command::new(bin)
+        .args(["inspect", dsl_path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(insp.status.success());
+    let insp_str = String::from_utf8_lossy(&insp.stdout);
+    assert!(insp_str.contains("\"lava_mask\"") && insp_str.contains("\"spi_mask\""));
+
+    let out_dir = dir.join("out");
+    let build = Command::new(bin)
+        .args([
+            "build",
+            "--dsl",
+            dsl_path.to_str().unwrap(),
+            "--res",
+            "64",
+            "--cpu",
+            "--export-masks",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "v3.5.27 build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    assert!(out_dir.join("masks/lava_mask.png").exists());
+    assert!(out_dir.join("masks/spi_mask.png").exists());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -664,3 +664,16 @@
   - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
   - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**180/180**（143 单元测试 + 37 集成测试）全绿，正式突破 **180+ 双模式测试里程碑**！
   - 双档 `release-lite` 体积：`lite` = **832.5 KiB (`852,512 B`, `-48.9 KiB`, `<= 835 KiB`)**、`full` = **2.28 MiB (`2,387,808 B`, `-48.8 KiB`, `<= 2.64 MiB`)**。
+
+## `v3.5.27` — 正式突破 80 DSL 算子里程碑 & 185/185 双模式全绿：Moore 河流侵蚀功率 (`mask_spi`) & 顺地形黏性熔岩流 (`lava_flow`)
+- **Moore et al. (1991) 河流侵蚀功率指数 ([`src/mask.rs`](./src/mask.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs), [`src/wasm_api.rs`](./src/wasm_api.rs))**：
+  - 新增第 79 个 DSL 算子 `mask_spi`（`SpiConfig`、`SpiField`、`compute_spi`、`mask_spi`）：与 `mask_twi` 严格对偶，直接复用 Priority-Flood + Freeman/Quinn MFD 上游单位等高线汇水面积 $a$ 计算 $SPI = a \cdot \tan\beta$（零新增排序单态化），输出对数归一化 `[0, 1]` 侵蚀动能遮罩并将 `mean_spi`/`p95_spi`/`high_incision_pct` 透传至 `wasm_api::generate_and_eval_json`。
+  - 解析单元测试验证：均匀倾斜平面内部 $SPI(y) = (y+1)\Delta x\tan\beta$ 随下坡严格线性增长且与解析解误差 `< 1.0%`；平地严格为 `0.0`，陡峭汇水 V 形沟槽远高于山脊顶（`> 5×`）。
+- **顺地形黏性熔岩流与玄武岩冷却舌算子 ([`src/tectonics.rs`](./src/tectonics.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs), [`src/wasm_api.rs`](./src/wasm_api.rs))**：
+  - 新增第 80 个 DSL 算子 `lava_flow`（`LavaFlowConfig`、`LavaFlowResult`、`apply_lava_flow`）：基于 Hulme (1974) 宾汉塑性流变元胞模型（坡度越陡屈服临界厚度越薄、进入平谷随流距与时间冷却加厚凝固），严格优先向下坡基岩排泄杜绝开放斜坡逆坡爬升、遇封闭盆地溢流越槛、精准质量守恒、抬升坚硬玄武岩 `bedrock` 与 `hardness` 并支持 `out=lava_mask`；MCP `strath_list` 精确暴露 **80 个 DSL 算子**（达成 80 算子里程碑！），并将 `lava_flows` 统计透传至 `wasm_api`。
+  - 物理单元测试验证：倾斜平面释放熔岩体积守恒误差 `< 0.5%`、严格零逆坡爬升、确定性可复现；带横向 V 形峡谷斜坡释放熔岩准确汇流填谷（谷底熔岩厚 `> 10×` 远侧山脊）并显著强化基岩抗侵蚀 `hardness`。
+- **全栈三目标验证、安全审计与 80 算子 / 185 测试里程碑**：
+  - `#![forbid(unsafe_code)]`：`0` `unsafe`、`0` 生产 `.unwrap()/.expect()`。
+  - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
+  - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**185/185**（147 单元测试 + 38 集成测试）全绿！
+  - 双档 `release-lite` 体积：`lite` = **848.7 KiB (`869,056 B`, `<= 860 KiB`)**、`full` = **2.28 MiB (`2,387,840 B`, 仅增 `+32 B`, `<= 2.64 MiB`)**。

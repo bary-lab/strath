@@ -1787,6 +1787,289 @@ pub fn apply_badlands(hf: &mut HeightField, cfg: BadlandsConfig) {
     }
 }
 
+/// Configuration for terrain-routed viscous basalt lava flow (`lava_flow`).
+#[derive(Debug, Clone, Copy)]
+pub struct LavaFlowConfig {
+    /// Vent X coordinate (`<= 1.0` normalized UV in `[0, 1]`, or meters if `> 1.0`; default `0.5`).
+    pub x: f32,
+    /// Vent Y coordinate (`<= 1.0` normalized UV in `[0, 1]`, or meters if `> 1.0`; default `0.5`).
+    pub y: f32,
+    /// Total erupted lava volume in cubic meters (default `2_000_000.0` m³).
+    pub volume_m3: f32,
+    /// Characteristic cooled basalt lobe thickness in meters (default `18.0` m).
+    pub thickness_m: f32,
+    /// Rheological viscosity in `[0.05, 0.98]` (`0.2` runny pahoehoe, `0.8` thick aa; default `0.6`).
+    pub viscosity: f32,
+    /// Number of cellular flow & cooling iterations (default `60`).
+    pub steps: u32,
+    pub seed: u32,
+}
+
+impl Default for LavaFlowConfig {
+    fn default() -> Self {
+        Self {
+            x: 0.5,
+            y: 0.5,
+            volume_m3: 2_000_000.0,
+            thickness_m: 18.0,
+            viscosity: 0.6,
+            steps: 60,
+            seed: 42,
+        }
+    }
+}
+
+/// Physical telemetry returned by [`apply_lava_flow`].
+#[derive(Debug, Clone, Copy)]
+pub struct LavaFlowResult {
+    /// Vent world coordinates `[x_m, y_m]`.
+    pub vent_m: [f32; 2],
+    /// Total solidified basalt volume added to bedrock in cubic meters (strictly mass-conserving).
+    pub added_volume_m3: f64,
+    /// Peak solidified lava thickness in meters.
+    pub max_thickness_m: f32,
+    /// Area covered by solidified lava (`>= 0.05 m`) in km².
+    pub covered_area_km2: f64,
+    /// Maximum downslope runout distance from vent in meters.
+    pub runout_m: f32,
+    /// Number of grid cells covered by solidified lava.
+    pub covered_cells: usize,
+}
+
+#[inline]
+fn lava_cell_jitter(x: usize, y: usize, dir: usize, seed: u32) -> f32 {
+    let mut h = (x as u32)
+        .wrapping_mul(374_761_393)
+        .wrapping_add((y as u32).wrapping_mul(668_265_263))
+        .wrapping_add((dir as u32).wrapping_mul(2_246_822_519))
+        .wrapping_add(seed.wrapping_mul(326_648_991));
+    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+    h ^= h >> 16;
+    ((h & 0xFFFF) as f32 / 32_767.5) - 1.0
+}
+
+/// Routes a mass-conserving Bingham-plastic viscous lava flow down real topography from a vent,
+/// cooling with time and distance into steep-margined, flat-topped basalt tongues that raise
+/// `hf.bedrock` and harden `hf.hardness`. Returns telemetry and a normalized `[0, 1]` lava mask.
+#[inline(never)]
+pub fn apply_lava_flow(hf: &mut HeightField, cfg: LavaFlowConfig) -> (LavaFlowResult, crate::mask::MaskField) {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    let empty_mask = crate::mask::MaskField {
+        width: w,
+        height: h,
+        values: vec![0.0; n],
+    };
+    if w < 3 || h < 3 || !cfg.volume_m3.is_finite() || cfg.volume_m3 <= 0.0 {
+        return (
+            LavaFlowResult {
+                vent_m: [0.0, 0.0],
+                added_volume_m3: 0.0,
+                max_thickness_m: 0.0,
+                covered_area_km2: 0.0,
+                runout_m: 0.0,
+                covered_cells: 0,
+            },
+            empty_mask,
+        );
+    }
+
+    let world = hf.scale.world_size_m.max(1.0);
+    let cell_m = hf.cell_size_m().max(0.25);
+    let cell_area = (cell_m as f64) * (cell_m as f64);
+
+    let to_grid = |v: f32, dim: usize| -> usize {
+        let u = if (0.0..=1.0).contains(&v) {
+            v
+        } else {
+            (v / world).clamp(0.0, 1.0)
+        };
+        ((u * (dim - 1) as f32).round() as usize).min(dim - 1)
+    };
+    let vx = to_grid(cfg.x, w);
+    let vy = to_grid(cfg.y, h);
+    let vent_idx = vy * w + vx;
+
+    let steps = cfg.steps.clamp(4, 400);
+    let visc = cfg.viscosity.clamp(0.05, 0.98);
+    let thick = cfg.thickness_m.clamp(0.5, 250.0);
+    let base_yield = thick * (0.16 + 0.68 * visc);
+    let flow_rate = (0.52 * (1.0 - 0.55 * visc)).clamp(0.14, 0.48);
+
+    let base_h = hf.combined_heights();
+    let target_h_sum = (cfg.volume_m3 as f64 / cell_area) as f32;
+    let feed_steps = (steps / 3).clamp(1, 24);
+    let inject_per_step = target_h_sum / feed_steps as f32;
+
+    let mut lava = vec![0.0f32; n];
+    let mut delta = vec![0.0f32; n];
+
+    const NB8: [(isize, isize, f32); 8] = [
+        (-1, 0, 1.0),
+        (1, 0, 1.0),
+        (0, -1, 1.0),
+        (0, 1, 1.0),
+        (-1, -1, std::f32::consts::SQRT_2),
+        (1, -1, std::f32::consts::SQRT_2),
+        (-1, 1, std::f32::consts::SQRT_2),
+        (1, 1, std::f32::consts::SQRT_2),
+    ];
+    let wi = w as isize;
+    let hi = h as isize;
+
+    for step in 0..steps {
+        if step < feed_steps {
+            lava[vent_idx] += inject_per_step;
+        }
+        let cool = step as f32 / steps as f32;
+        delta.fill(0.0);
+
+        for y in 0..h {
+            let row_off = y * w;
+            let yi = y as isize;
+            for x in 0..w {
+                let i = row_off + x;
+                let li = lava[i];
+                if li <= 1e-4 {
+                    continue;
+                }
+                let zi = base_h[i];
+                let surf_i = zi + li;
+                let d_vent = ((x as f32 - vx as f32).hypot(y as f32 - vy as f32)) * cell_m;
+                let dist_cool = 1.0 + 0.35 * (d_vent / (world * 0.35)).min(1.5);
+                let local_yield = base_yield * (0.28 + 0.72 * cool) * dist_cool;
+
+                let mut weights = [0.0f32; 8];
+                let mut targets = [usize::MAX; 8];
+                let mut sum_w = 0.0f32;
+                let mut max_dh = 0.0f32;
+                let mut max_tan = 0.0f32;
+                let xi = x as isize;
+
+                // Prefer draining toward lower/level bedrock before allowing rim spillover
+                let mut has_downhill_bed = false;
+                for &(ox, oy, _) in &NB8 {
+                    let nx = xi + ox;
+                    let ny = yi + oy;
+                    if nx < 0 || nx >= wi || ny < 0 || ny >= hi {
+                        continue;
+                    }
+                    let ni = (ny as usize) * w + (nx as usize);
+                    if base_h[ni] <= zi + 0.05 && base_h[ni] + lava[ni] < surf_i - 1e-4 {
+                        has_downhill_bed = true;
+                        break;
+                    }
+                }
+
+                for (k, &(ox, oy, d_scale)) in NB8.iter().enumerate() {
+                    let nx = xi + ox;
+                    let ny = yi + oy;
+                    if nx < 0 || nx >= wi || ny < 0 || ny >= hi {
+                        continue;
+                    }
+                    let ni = (ny as usize) * w + (nx as usize);
+                    let zn = base_h[ni];
+                    let ln = lava[ni];
+                    let surf_n = zn + ln;
+                    let dh = surf_i - surf_n;
+                    if dh <= 1e-4 {
+                        continue;
+                    }
+                    if zn > zi + 0.05 && (has_downhill_bed || (ln <= 1e-5 && surf_i < zn + local_yield * 0.5)) {
+                        continue;
+                    }
+                    let tan_k = dh / (d_scale * cell_m);
+                    if dh > max_dh {
+                        max_dh = dh;
+                    }
+                    if tan_k > max_tan {
+                        max_tan = tan_k;
+                    }
+                    let jitter = 1.0 + 0.08 * lava_cell_jitter(x, y, k, cfg.seed);
+                    let wk = (dh / d_scale).powf(1.35) * jitter;
+                    weights[k] = wk;
+                    targets[k] = ni;
+                    sum_w += wk;
+                }
+
+                if sum_w <= 1e-7 {
+                    continue;
+                }
+                // Hulme (1974) Bingham plastic yield thickness decreases on steep flanks and thickens on flats
+                let h_crit = local_yield / (1.0 + 2.5 * max_tan);
+                let mobile = (li - h_crit).max(0.0);
+                if mobile <= 1e-5 {
+                    continue;
+                }
+                let outflow = (mobile * flow_rate).min(max_dh * 0.45).min(li * 0.85);
+                if outflow <= 1e-6 {
+                    continue;
+                }
+
+                delta[i] -= outflow;
+                let inv_w = outflow / sum_w;
+                for k in 0..8 {
+                    let ni = targets[k];
+                    if ni != usize::MAX && weights[k] > 0.0 {
+                        delta[ni] += weights[k] * inv_w;
+                    }
+                }
+            }
+        }
+
+        for (l, &d) in lava.iter_mut().zip(delta.iter()) {
+            *l = (*l + d).max(0.0);
+        }
+    }
+
+    let mut total_h_sum = 0.0f64;
+    let mut max_thick = 0.0f32;
+    let mut covered_cells = 0usize;
+    let mut max_runout_m = 0.0f32;
+
+    for y in 0..h {
+        let row_off = y * w;
+        for x in 0..w {
+            let i = row_off + x;
+            let li = lava[i];
+            if li > 1e-5 && li.is_finite() {
+                hf.bedrock[i] += li;
+                hf.deposition[i] += li;
+                let harden = (li / (thick * 0.5).max(1.0)).clamp(0.0, 1.0);
+                hf.hardness[i] = (hf.hardness[i] + 0.35 * harden).clamp(0.05, 1.0);
+                total_h_sum += li as f64;
+                if li > max_thick {
+                    max_thick = li;
+                }
+                if li >= 0.05 {
+                    covered_cells += 1;
+                    let dist = ((x as f32 - vx as f32).hypot(y as f32 - vy as f32)) * cell_m;
+                    if dist > max_runout_m {
+                        max_runout_m = dist;
+                    }
+                }
+            }
+        }
+    }
+
+    let inv_max = if max_thick > 1e-4 { 1.0 / max_thick } else { 0.0 };
+    let mask = crate::mask::MaskField {
+        width: w,
+        height: h,
+        values: lava.iter().map(|&l| (l * inv_max).clamp(0.0, 1.0)).collect(),
+    };
+    let result = LavaFlowResult {
+        vent_m: [vx as f32 * cell_m, vy as f32 * cell_m],
+        added_volume_m3: total_h_sum * cell_area,
+        max_thickness_m: max_thick,
+        covered_area_km2: (covered_cells as f64 * cell_area) / 1_000_000.0,
+        runout_m: max_runout_m,
+        covered_cells,
+    };
+    (result, mask)
+}
+
 #[inline]
 pub fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
@@ -2250,5 +2533,128 @@ mod tests {
             }
         }
         assert!(max_cut > 20.0 && cut_cells > 500, "badlands must carve dense rills: max={max_cut:.1}m cells={cut_cells}");
+    }
+
+    #[test]
+    fn lava_flow_conserves_volume_flows_strictly_downslope_and_is_deterministic() {
+        let scale = WorldScale {
+            world_size_m: 1280.0, // 65x65 => cell_m = 20m
+            max_elevation_m: 1200.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let mut a = HeightField::new(65, 65, scale);
+        for y in 0..65 {
+            for x in 0..65 {
+                let i = a.idx(x, y);
+                // Uniform 20° plane sloping down toward +y
+                a.bedrock[i] = 600.0 - (y as f32) * 7.28;
+            }
+        }
+        let orig = a.bedrock.clone();
+        let mut b = a.clone();
+
+        let cfg = LavaFlowConfig {
+            x: 0.5,
+            y: 0.25,
+            volume_m3: 1_500_000.0,
+            thickness_m: 14.0,
+            viscosity: 0.55,
+            steps: 70,
+            seed: 42,
+        };
+        let (res_a, mask_a) = apply_lava_flow(&mut a, cfg);
+        let (res_b, _) = apply_lava_flow(&mut b, cfg);
+
+        assert_eq!(a.count_non_finite(), 0);
+        assert_eq!(a.bedrock, b.bedrock);
+        assert!((res_a.added_volume_m3 - res_b.added_volume_m3).abs() < 1e-3);
+        let vol_err = (res_a.added_volume_m3 - cfg.volume_m3 as f64).abs() / cfg.volume_m3 as f64;
+        assert!(
+            vol_err < 0.005,
+            "lava volume conservation error {:.3}% (got {:.1} vs {:.1})",
+            vol_err * 100.0,
+            res_a.added_volume_m3,
+            cfg.volume_m3
+        );
+        assert!(res_a.runout_m > 120.0, "lava must flow clearly downslope, runout={:.1}m", res_a.runout_m);
+
+        // Vent is at y = 16; strictly zero lava may creep uphill to y <= 13
+        let mut uphill_added = 0.0f32;
+        let mut downslope_added = 0.0f32;
+        for y in 0..65 {
+            for x in 0..65 {
+                let i = y * 65 + x;
+                let dh = a.bedrock[i] - orig[i];
+                assert!(dh >= -1e-5, "lava must never erode terrain");
+                if y <= 13 {
+                    uphill_added += dh;
+                } else if y >= 18 {
+                    downslope_added += dh;
+                }
+            }
+        }
+        assert!(uphill_added < 1e-4, "lava crept uphill: {uphill_added:.3}m");
+        assert!(downslope_added > 100.0, "expected substantial downslope tongue: {downslope_added:.1}m");
+        let (mlo, mhi) = mask_a.range();
+        assert!(mlo >= 0.0 && mhi > 0.99);
+    }
+
+    #[test]
+    fn lava_flow_converges_into_transverse_valley_and_raises_basalt_hardness() {
+        let scale = WorldScale {
+            world_size_m: 1280.0,
+            max_elevation_m: 1200.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let mut hf = HeightField::new(65, 65, scale);
+        hf.hardness.fill(0.35);
+        for y in 0..65 {
+            for x in 0..65 {
+                let i = hf.idx(x, y);
+                // Sloping toward +y with a V-shaped valley centered along x = 32
+                let slope_z = 500.0 - (y as f32) * 5.0;
+                let valley_wall = ((x as f32 - 32.0).abs() * 3.5).min(120.0);
+                hf.bedrock[i] = slope_z + valley_wall;
+            }
+        }
+        let orig = hf.bedrock.clone();
+        // Release lava slightly off-axis on the valley flank (x = 0.38, y = 0.20)
+        let (res, _) = apply_lava_flow(
+            &mut hf,
+            LavaFlowConfig {
+                x: 0.38,
+                y: 0.20,
+                volume_m3: 2_000_000.0,
+                thickness_m: 16.0,
+                viscosity: 0.50,
+                steps: 90,
+                seed: 77,
+            },
+        );
+        assert_eq!(hf.count_non_finite(), 0);
+        assert!(res.added_volume_m3 > 1_900_000.0);
+
+        // Downslope valley floor (x in 30..=34, y in 26..50) must collect much more lava than far ridge (x in 52..60)
+        let mut valley_sum = 0.0f32;
+        let mut ridge_sum = 0.0f32;
+        let mut max_hard = 0.0f32;
+        for y in 26..50 {
+            for x in 30..=34 {
+                let i = y * 65 + x;
+                valley_sum += hf.bedrock[i] - orig[i];
+                max_hard = max_hard.max(hf.hardness[i]);
+            }
+            for x in 52..=56 {
+                let i = y * 65 + x;
+                ridge_sum += hf.bedrock[i] - orig[i];
+            }
+        }
+        assert!(
+            valley_sum > 200.0 && valley_sum > ridge_sum * 10.0,
+            "lava must channel into valley floor (valley={valley_sum:.1}m vs ridge={ridge_sum:.1}m)"
+        );
+        assert!(max_hard > 0.55, "cooled basalt must harden bedrock: {max_hard:.3}");
     }
 }

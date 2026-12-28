@@ -172,6 +172,29 @@ pub fn generate_and_eval_json(
         ),
         None => "null".to_string(),
     };
+    let spi_json = match &pkg.spi {
+        Some(sp) => format!(
+            "{{\"mean_spi\":{:.2},\"p95_spi\":{:.2},\"high_incision_pct\":{:.2}}}",
+            sp.mean_spi, sp.p95_spi, sp.high_incision_pct
+        ),
+        None => "null".to_string(),
+    };
+    let lava_json: Vec<String> = pkg
+        .lava_flows
+        .iter()
+        .map(|l| {
+            format!(
+                "{{\"vent_m\":[{:.1},{:.1}],\"added_volume_m3\":{:.1},\"max_thickness_m\":{:.2},\"covered_area_km2\":{:.4},\"runout_m\":{:.1},\"covered_cells\":{}}}",
+                l.vent_m[0],
+                l.vent_m[1],
+                l.added_volume_m3,
+                l.max_thickness_m,
+                l.covered_area_km2,
+                l.runout_m,
+                l.covered_cells
+            )
+        })
+        .collect();
     let pads_json: Vec<String> = pkg
         .graded_pads
         .iter()
@@ -244,6 +267,8 @@ pub fn generate_and_eval_json(
             "  \"hillshade\": {},\n",
             "  \"suitability\": {},\n",
             "  \"avalanche\": {},\n",
+            "  \"spi\": {},\n",
+            "  \"lava_flows\": [{}],\n",
             "  \"eval\": {}\n",
             "}}"
         ),
@@ -277,6 +302,8 @@ pub fn generate_and_eval_json(
         hs_json,
         suit_json,
         av_json,
+        spi_json,
+        lava_json.join(","),
         eval.to_json()
     ))
 }
@@ -954,5 +981,29 @@ world res=64 size=1600 max_h=2200 sea=0 seed=76
             .expect("avalanche telemetry must exist");
         assert!(av.get("release_pct").and_then(JsonVal::as_f64).unwrap_or(0.0) > 1.0);
         assert!(av.get("high_hazard_pct").and_then(JsonVal::as_f64).unwrap_or(0.0) > 1.0);
+    }
+
+    #[test]
+    fn wasm_api_supports_moore_spi_and_viscous_lava_flow() {
+        let dsl = "\
+world res=64 size=2048 max_h=1800 sea=0 seed=80
+| stratovolcano x=0.5 y=0.5 radius=900 height=1400 caldera_ratio=0.18 caldera_depth=220 gullies=12 seed=80
+| lava_flow x=0.56 y=0.52 volume=3000000 thickness=18 viscosity=0.55 steps=65 out=lava_mask seed=80
+| mask_spi high_thresh=80 out=spi_mask
+| hydro fill_lakes=false carve=0
+| biome theme=volcanic
+";
+        let out = generate_and_eval_json(dsl, 64, None).unwrap();
+        let parsed = parse_json(&out).unwrap();
+        let sp = parsed.get("spi").expect("spi telemetry must exist");
+        assert!(sp.get("mean_spi").and_then(JsonVal::as_f64).unwrap_or(0.0) > 1.0);
+        assert!(sp.get("p95_spi").and_then(JsonVal::as_f64).unwrap_or(0.0) > 10.0);
+        let flows = parsed
+            .get("lava_flows")
+            .and_then(JsonVal::as_array)
+            .expect("lava_flows array must exist");
+        assert_eq!(flows.len(), 1);
+        assert!(flows[0].get("added_volume_m3").and_then(JsonVal::as_f64).unwrap_or(0.0) > 2_500_000.0);
+        assert!(flows[0].get("runout_m").and_then(JsonVal::as_f64).unwrap_or(0.0) > 150.0);
     }
 }
