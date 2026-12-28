@@ -4,7 +4,8 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Instant;
 use strath::dsl::{
-    benchmark_pipeline, execute_pipeline, inspect_pipeline, parse_dsl, preset_dsl, preset_names,
+    benchmark_pipeline, execute_pipeline, format_pipeline_dsl, inspect_pipeline, parse_dsl,
+    preset_dsl, preset_names,
 };
 use strath::erosion::{DropletConfig, ShallowWaterConfig, ThermalConfig};
 use strath::eval::{
@@ -62,6 +63,7 @@ fn print_usage() {
             "                 [--res <N>] [--seed <S>] [--cpu] [--tx-height 30] [--rx-height 20]\n",
             "                 [--freq-ghz 2.4] [--samples 257] [--earth-curvature] [--json]\n",
             "  strath inspect [<file.strath> | --dsl <file> | --preset <name>] [--res <N>] [--json]\n",
+            "  strath fmt     <input.strath> [--check | --write]\n",
             "  strath bench   [<file.strath> | --dsl <file> | --preset <name>] [--res 256] [--cpu] [--json]\n",
             "                 [--sizes 1024,2048,4096] [--iters 200] [--droplets 250000] [--cpu-compare]\n",
             "  strath mcp\n"
@@ -1100,6 +1102,32 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
 }
 
 #[inline(never)]
+fn cmd_fmt(args: &[String]) -> Result<(), String> {
+    let (positional, flag_args) = split_positional_and_flags("fmt", args, "")?;
+    let parsed = ParsedArgs::parse("fmt", &flag_args, "", "--check --write")?;
+    let check = parsed.has("--check");
+    let write = parsed.has("--write");
+    if check && write {
+        return Err("`strath fmt` cannot combine `--check` and `--write`".into());
+    }
+    let path_str = positional
+        .ok_or_else(|| "usage: `strath fmt <input.strath> [--check | --write]`".to_string())?;
+    let path = Path::new(path_str);
+    let src = std::fs::read_to_string(path).map_err(|e| io_err("read", path, e))?;
+    let formatted = format_pipeline_dsl(&src)?;
+    if check {
+        if src != formatted {
+            return Err(format!("`{path_str}` is not canonically formatted (run `strath fmt {path_str} --write`)"));
+        }
+    } else if write {
+        std::fs::write(path, &formatted).map_err(|e| io_err("write", path, e))?;
+    } else {
+        print!("{formatted}");
+    }
+    Ok(())
+}
+
+#[inline(never)]
 fn cmd_bench(args: &[String]) -> Result<(), String> {
     const VFLAGS: &str = "--sizes --iters --droplets --preset --dsl --res --seed";
     let (positional, flag_args) = split_positional_and_flags("bench", args, VFLAGS)?;
@@ -1281,6 +1309,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "profile" => cmd_profile(rest),
         "los" => cmd_los(rest),
         "inspect" => cmd_inspect(rest),
+        "fmt" => cmd_fmt(rest),
         "bench" => cmd_bench(rest),
         "mcp" => {
             let _ = ParsedArgs::parse("mcp", rest, "", "")?;

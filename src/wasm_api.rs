@@ -4,7 +4,10 @@
 //! Every function operates strictly on `&str` / `&[u8]` -> `Result<String | Vec<u8>, String>`
 //! with zero filesystem calls, zero `unsafe`, and zero panics on malformed user input.
 
-use crate::dsl::{benchmark_pipeline, execute_pipeline, inspect_pipeline, parse_dsl, preset_dsl};
+use crate::dsl::{
+    benchmark_pipeline, execute_pipeline, format_pipeline_dsl, inspect_pipeline, parse_dsl,
+    preset_dsl,
+};
 use crate::eval::{
     LosLinkConfig, analyze_los_link, compute_terrain_diff, evaluate_terrain, extract_profile,
 };
@@ -234,6 +237,13 @@ pub fn generate_and_eval_json(
         ),
         None => "null".to_string(),
     };
+    let snowline_json = match &pkg.snowline {
+        Some(sl) => format!(
+            "{{\"snow_cover_pct\":{:.2},\"mean_snow\":{:.4},\"effective_snowline_m\":{:.2}}}",
+            sl.snow_cover_pct, sl.mean_snow, sl.effective_snowline_m
+        ),
+        None => "null".to_string(),
+    };
     let lava_json: Vec<String> = pkg
         .lava_flows
         .iter()
@@ -329,6 +339,7 @@ pub fn generate_and_eval_json(
             "  \"prominence\": {},\n",
             "  \"traversability\": {},\n",
             "  \"ridges\": {},\n",
+            "  \"snowline\": {},\n",
             "  \"lava_flows\": [{}],\n",
             "  \"eval\": {}\n",
             "}}"
@@ -370,6 +381,7 @@ pub fn generate_and_eval_json(
         prom_json,
         trav_json,
         ridges_json,
+        snowline_json,
         lava_json.join(","),
         eval.to_json()
     ))
@@ -382,6 +394,20 @@ pub fn inspect_dsl_json(dsl_or_preset: &str, resolution: Option<usize>) -> Resul
     let src = resolve_dsl_source(dsl_or_preset, base_res, None)?;
     let pipe = parse_dsl(&src)?;
     Ok(inspect_pipeline(&pipe, resolution).to_json())
+}
+
+/// Formats a `.strath` pipeline DSL string purely in memory (WASM-safe, zero file I/O) and
+/// returns an RFC 8259 JSON envelope containing `changed`, `stage_count`, and canonical `formatted`.
+pub fn strath_format_dsl_json(dsl: &str) -> Result<String, String> {
+    let formatted = format_pipeline_dsl(dsl)?;
+    let pipe = parse_dsl(&formatted)?;
+    let changed = formatted != dsl;
+    Ok(format!(
+        "{{\"status\":\"ok\",\"changed\":{},\"stage_count\":{},\"formatted\":\"{}\"}}",
+        changed,
+        pipe.stages.len(),
+        escape_json_str(&formatted)
+    ))
 }
 
 /// Runs two terrain DSL pipelines purely in memory and computes exact civil-engineering Cut/Fill
@@ -1181,5 +1207,44 @@ world res=64 size=2560 max_h=1200 sea=0 seed=93
         let rd = parsed.get("ridges").expect("ridges telemetry must exist");
         assert!(rd.get("mean_ridge").and_then(JsonVal::as_f64).unwrap_or(0.0) > 0.01);
         assert!(rd.get("max_curvature").and_then(JsonVal::as_f64).unwrap_or(0.0) > 0.001);
+    }
+
+    #[test]
+    fn wasm_api_supports_moraine_salt_flat_scree_and_snowline() {
+        let dsl = "\
+world res=64 size=2048 max_h=2400 sea=0 seed=97
+| ridged freq=1.4 oct=4 amp=2000 mode=replace
+| normalize min=200 max=2400
+| moraine x=0.5 y=0.5 azimuth=0 radius=320 width=70 height=55 asymmetry=0.7 lateral=0.5 seed=97
+| salt_flat level=420 flatness=0.96 polygon_scale=50 ridge_height=0.35 blend=25 seed=97
+| scree cliff_deg=38 talus_deg=33 amount=1.1 iterations=12
+| mask_snowline snowline=1500 transition=240 aspect_shift=200 max_slope=50 hemisphere=north out=snow_mask
+| hydro fill_lakes=false carve=0
+| biome theme=alpine
+";
+        let out = generate_and_eval_json(dsl, 64, None).unwrap();
+        let parsed = parse_json(&out).unwrap();
+        let sl = parsed.get("snowline").expect("snowline telemetry must exist");
+        assert!(sl.get("snow_cover_pct").and_then(JsonVal::as_f64).unwrap_or(0.0) > 5.0);
+        assert!(sl.get("mean_snow").and_then(JsonVal::as_f64).unwrap_or(0.0) > 0.05);
+    }
+
+    #[test]
+    fn wasm_api_format_dsl_json_is_idempotent_and_handles_crlf_and_errors() {
+        let raw = "# test\r\nWORLD  seed=7  res=64\r\n| RIDGED  amp=500  freq=1.2\r\n";
+        let j1 = strath_format_dsl_json(raw).unwrap();
+        let p1 = parse_json(&j1).unwrap();
+        assert_eq!(p1.get("changed").and_then(JsonVal::as_bool), Some(true));
+        assert_eq!(p1.get("stage_count").and_then(JsonVal::as_f64), Some(2.0));
+        let formatted = p1.get("formatted").and_then(JsonVal::as_str).unwrap();
+        assert!(!formatted.contains('\r'));
+
+        let j2 = strath_format_dsl_json(formatted).unwrap();
+        let p2 = parse_json(&j2).unwrap();
+        assert_eq!(p2.get("changed").and_then(JsonVal::as_bool), Some(false));
+        assert_eq!(p2.get("formatted").and_then(JsonVal::as_str), Some(formatted));
+
+        assert!(strath_format_dsl_json("").is_err());
+        assert!(strath_format_dsl_json("world res=64 | ridged broken").is_err());
     }
 }

@@ -3275,7 +3275,7 @@ fn v3532_93_ops_mask_ridges_cirque_and_atoll_cli() {
         .get("dsl_ops")
         .and_then(|v| v.as_array())
         .expect("dsl_ops must be a JSON array");
-    assert_eq!(ops.len(), 93, "strath v3.5.32 must expose exact 93 DSL operators");
+    assert!(ops.len() >= 93, "strath must expose >= 93 DSL operators");
     assert!(ops.iter().any(|o| o.as_str() == Some("mask_ridges")));
     assert!(ops.iter().any(|o| o.as_str() == Some("cirque")));
     assert!(ops.iter().any(|o| o.as_str() == Some("atoll")));
@@ -3321,6 +3321,121 @@ world res=64 size=2560 max_h=1200 sea=0 seed=93
         String::from_utf8_lossy(&build.stderr)
     );
     assert!(out_dir.join("masks/ridge_mask.png").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v3533_97_ops_moraine_salt_flat_scree_snowline_and_fmt_cli() {
+    let bin = env!("CARGO_BIN_EXE_strath");
+    let dir = std::env::temp_dir().join("strath_integration_v3533_97ops_fmt");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Verify MCP `strath_list` advertises exact 97 DSL operators including moraine, salt_flat, scree & mask_snowline
+    let mut srv = strath::mcp::McpServer::new();
+    let list_resp = srv
+        .handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"strath_list","arguments":{}}}"#)
+        .unwrap();
+    let outer = parse_json(&list_resp).unwrap();
+    let text = outer
+        .get("result")
+        .and_then(|r| r.get("content"))
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|x| x.get("text"))
+        .and_then(|t| t.as_str())
+        .unwrap();
+    let inner = parse_json(text).unwrap();
+    let ops = inner
+        .get("dsl_ops")
+        .and_then(|v| v.as_array())
+        .expect("dsl_ops must be a JSON array");
+    assert_eq!(ops.len(), 97, "strath v3.5.33 must expose exact 97 DSL operators");
+    for expected in ["moraine", "salt_flat", "scree", "mask_snowline"] {
+        assert!(
+            ops.iter().any(|o| o.as_str() == Some(expected)),
+            "missing DSL operator `{expected}`"
+        );
+    }
+
+    // 2. End-to-end CLI `strath fmt` (CRLF input, --check fail -> --write -> --check pass, stdout idempotent)
+    let dsl_path = dir.join("alpine_playa_97ops.strath");
+    let messy_dsl = concat!(
+        "# 97-op glacial-playa showcase\r\n",
+        "  WORLD  seed=97  res=64  size=2048  max_h=2400  sea=0 \r\n",
+        "|  RIDGED  amp=2000  freq=1.4  oct=4  mode=replace\r\n",
+        "|  normalize  max=2400  min=200\r\n",
+        "|  moraine  height=55  radius=320  width=70  x=0.5  y=0.5  azimuth=0  asymmetry=0.7  lateral=0.5  seed=97\r\n",
+        "|  salt_flat  blend=25  flatness=0.96  level=420  polygon_scale=50  ridge_height=0.35  seed=97\r\n",
+        "|  scree  amount=1.1  cliff_deg=38  iterations=12  talus_deg=33\r\n",
+        "|  mask_snowline  aspect_shift=200  hemisphere=north  max_slope=50  out=snow_mask  snowline=1500  transition=240\r\n",
+        "|  hydro  carve=0  fill_lakes=false\r\n",
+        "|  biome  theme=alpine\r\n",
+    );
+    std::fs::write(&dsl_path, messy_dsl).unwrap();
+
+    // --check must fail on unformatted CRLF input
+    let chk_fail = Command::new(bin)
+        .args(["fmt", dsl_path.to_str().unwrap(), "--check"])
+        .output()
+        .unwrap();
+    assert!(!chk_fail.status.success(), "strath fmt --check must fail on unformatted CRLF input");
+
+    // stdout mode prints canonical LF-only DSL
+    let fmt_out = Command::new(bin)
+        .args(["fmt", dsl_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(fmt_out.status.success());
+    let stdout_str = String::from_utf8_lossy(&fmt_out.stdout).to_string();
+    assert!(!stdout_str.contains('\r'));
+    assert!(stdout_str.starts_with("# 97-op glacial-playa showcase\nworld res=64 size=2048 max_h=2400 sea=0 seed=97\n"));
+
+    // --write updates file in place, then --check passes with exit code 0
+    let wr = Command::new(bin)
+        .args(["fmt", dsl_path.to_str().unwrap(), "--write"])
+        .output()
+        .unwrap();
+    assert!(wr.status.success(), "strath fmt --write failed: {}", String::from_utf8_lossy(&wr.stderr));
+    let on_disk = std::fs::read_to_string(&dsl_path).unwrap();
+    assert_eq!(on_disk, stdout_str);
+
+    let chk_ok = Command::new(bin)
+        .args(["fmt", dsl_path.to_str().unwrap(), "--check"])
+        .output()
+        .unwrap();
+    assert!(chk_ok.status.success(), "strath fmt --check must succeed after --write");
+
+    // --check + --write together returns clean CLI error
+    let bad_combo = Command::new(bin)
+        .args(["fmt", dsl_path.to_str().unwrap(), "--check", "--write"])
+        .output()
+        .unwrap();
+    assert!(!bad_combo.status.success());
+
+    // 3. Build formatted 97-op pipeline and verify snow_mask export
+    let out_dir = dir.join("out");
+    let build = Command::new(bin)
+        .args([
+            "build",
+            "--dsl",
+            dsl_path.to_str().unwrap(),
+            "--res",
+            "64",
+            "--cpu",
+            "--export-masks",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "v3.5.33 build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    assert!(out_dir.join("masks/snow_mask.png").exists());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

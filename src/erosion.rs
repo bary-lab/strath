@@ -599,17 +599,23 @@ pub fn erode_thermal_cpu(hf: &mut HeightField, cfg: ThermalConfig) {
 
     for _iter in 0..cfg.iterations {
         let heights = hf.combined_heights();
-        let sed_ref = &hf.sediment;
-        let hard_ref = &hf.hardness;
+        let sed_ref = &hf.sediment[..n];
+        let hard_ref = &hf.hardness[..n];
 
         // Pass 1: compute strictly symmetric outflow budgets per cell
         par_for_each_row_mut(&mut transfer, w, |y, row| {
-            for (x, out) in row.iter_mut().enumerate() {
-                let i = y * w + x;
-                let h_self = heights[i];
-                // Loose sediment slips at gentler talus angle; bare hard rock stands steeper
-                let has_scree = (sed_ref[i] / (sed_ref[i] + 1.2)).clamp(0.0, 1.0);
-                let rock_tan = tan_talus + (tan_rock - tan_talus) * hard_ref[i].clamp(0.0, 1.0);
+            let base = y * w;
+            let h_row = &heights[base..base + w];
+            let s_row = &sed_ref[base..base + w];
+            let hd_row = &hard_ref[base..base + w];
+            for (((x, out), &h_self), (&sv, &hd)) in row
+                .iter_mut()
+                .enumerate()
+                .zip(h_row)
+                .zip(s_row.iter().zip(hd_row))
+            {
+                let has_scree = (sv / (sv + 1.2)).clamp(0.0, 1.0);
+                let rock_tan = tan_talus + (tan_rock - tan_talus) * hd.clamp(0.0, 1.0);
                 let eff_tan = rock_tan * (1.0 - has_scree) + tan_talus * has_scree;
 
                 let mut excesses = [0.0f32; 8];
@@ -617,27 +623,18 @@ pub fn erode_thermal_cpu(hf: &mut HeightField, cfg: ThermalConfig) {
                 let mut max_excess = 0.0f32;
 
                 for (k, &(ox, oy, dist, _)) in OFFSETS_8.iter().enumerate() {
-                    let nx = x as isize + ox;
-                    let ny = y as isize + oy;
-                    if !tileable && (nx < 0 || nx >= w as isize || ny < 0 || ny >= h as isize) {
-                        continue;
-                    }
-                    let (ux, uy) = if tileable {
-                        (
-                            nx.rem_euclid(w as isize) as usize,
-                            ny.rem_euclid(h as isize) as usize,
-                        )
-                    } else {
-                        (nx as usize, ny as usize)
-                    };
-                    let dh = h_self - heights[uy * w + ux];
-                    let thresh = eff_tan * cell_m * dist;
-                    if dh > thresh {
-                        let ex = dh - thresh;
-                        excesses[k] = ex;
-                        sum_excess += ex;
-                        if ex > max_excess {
-                            max_excess = ex;
+                    if let Some(ni) = wrap_nb(x, y, ox, oy, w, h, tileable)
+                        && let Some(&hn) = heights.get(ni)
+                    {
+                        let dh = h_self - hn;
+                        let thresh = eff_tan * cell_m * dist;
+                        if dh > thresh {
+                            let ex = dh - thresh;
+                            excesses[k] = ex;
+                            sum_excess += ex;
+                            if ex > max_excess {
+                                max_excess = ex;
+                            }
                         }
                     }
                 }
@@ -655,29 +652,19 @@ pub fn erode_thermal_cpu(hf: &mut HeightField, cfg: ThermalConfig) {
 
         // Pass 2: apply outflows (erode bedrock/sediment) and inflows (deposit talus scree) — exact conservation!
         for y in 0..h {
-            for x in 0..w {
-                let i = y * w + x;
-                let out_sum: f32 = transfer[i].iter().sum();
+            let base = y * w;
+            for (x, tr_cell) in transfer[base..base + w].iter().enumerate() {
+                let i = base + x;
+                let out_sum: f32 = tr_cell.iter().sum();
                 let mut in_sum = 0.0f32;
                 for (k, &(ox, oy, _, _)) in OFFSETS_8.iter().enumerate() {
-                    let nx = x as isize + ox;
-                    let ny = y as isize + oy;
-                    if !tileable && (nx < 0 || nx >= w as isize || ny < 0 || ny >= h as isize) {
-                        continue;
+                    if let Some(ni) = wrap_nb(x, y, ox, oy, w, h, tileable)
+                        && let Some(tn) = transfer.get(ni)
+                    {
+                        in_sum += tn[OPPOSITE_8[k]];
                     }
-                    let (ux, uy) = if tileable {
-                        (
-                            nx.rem_euclid(w as isize) as usize,
-                            ny.rem_euclid(h as isize) as usize,
-                        )
-                    } else {
-                        (nx as usize, ny as usize)
-                    };
-                    in_sum += transfer[uy * w + ux][OPPOSITE_8[k]];
                 }
                 if out_sum > 0.0 {
-                    // Exact mass removal: take from sediment first, then bedrock without hardness discount
-                    // so total solid mass out == total talus mass in!
                     let from_sed = out_sum.min(hf.sediment[i]);
                     hf.sediment[i] -= from_sed;
                     hf.bedrock[i] -= out_sum - from_sed;
@@ -938,46 +925,52 @@ pub fn apply_coastal_erosion(hf: &mut HeightField, cfg: CoastalErosionConfig) {
     let mut delta_dep = vec![0.0f32; n];
 
     let chamfer_dist = |dist: &mut [f32]| {
+        let mut relax = |i: usize, nb: usize, step: f32| {
+            if let Some(&nd) = dist.get(nb)
+                && let Some(cur) = dist.get_mut(i)
+            {
+                let cand = nd + step;
+                if cand < *cur {
+                    *cur = cand;
+                }
+            }
+        };
         for y in 0..h {
             let row_start = y * w;
             for x in 0..w {
                 let i = row_start + x;
-                let mut d = dist[i];
                 if x > 0 {
-                    d = d.min(dist[i - 1] + cell_m);
+                    relax(i, i - 1, cell_m);
                 }
                 if y > 0 {
                     let up = i - w;
-                    d = d.min(dist[up] + cell_m);
+                    relax(i, up, cell_m);
                     if x > 0 {
-                        d = d.min(dist[up - 1] + diag_m);
+                        relax(i, up - 1, diag_m);
                     }
                     if x + 1 < w {
-                        d = d.min(dist[up + 1] + diag_m);
+                        relax(i, up + 1, diag_m);
                     }
                 }
-                dist[i] = d;
             }
         }
         for y in (0..h).rev() {
             let row_start = y * w;
             for x in (0..w).rev() {
                 let i = row_start + x;
-                let mut d = dist[i];
                 if x + 1 < w {
-                    d = d.min(dist[i + 1] + cell_m);
+                    relax(i, i + 1, cell_m);
                 }
                 if y + 1 < h {
                     let dn = i + w;
-                    d = d.min(dist[dn] + cell_m);
+                    relax(i, dn, cell_m);
                     if x > 0 {
-                        d = d.min(dist[dn - 1] + diag_m);
+                        relax(i, dn - 1, diag_m);
                     }
                     if x + 1 < w {
-                        d = d.min(dist[dn + 1] + diag_m);
+                        relax(i, dn + 1, diag_m);
                     }
                 }
-                dist[i] = d;
             }
         }
     };
@@ -1039,6 +1032,19 @@ pub fn apply_coastal_erosion(hf: &mut HeightField, cfg: CoastalErosionConfig) {
                     let platform_reach = (beach_w * 0.65).max(cell_m * 1.5);
                     let toe_max_h = (22.0 * energy * (0.6 + 0.4 * cliff_k)).max(6.0);
 
+                    let mut add_cut_dep = |cut_i: usize, cut_v: f32, dep_i: usize, dep_v: f32| {
+                        if cut_v > 0.0
+                            && let Some(c) = delta_cut.get_mut(cut_i)
+                        {
+                            *c += cut_v;
+                        }
+                        if dep_v > 0.0
+                            && let Some(d) = delta_dep.get_mut(dep_i)
+                        {
+                            *d += dep_v;
+                        }
+                    };
+
                     if tan_b > 0.22 {
                         // Steep rocky headland: carve wave-cut platform & undercut cliff toe
                         if sd <= platform_reach && elev_above < toe_max_h * 1.6 {
@@ -1047,14 +1053,12 @@ pub fn apply_coastal_erosion(hf: &mut HeightField, cfg: CoastalErosionConfig) {
                             let prox = (1.0 - sd / platform_reach).clamp(0.0, 1.0);
                             let rate = (0.12 + 0.16 * prox) * energy.min(2.5) * (0.65 + 0.35 * cliff_k);
                             let cut = (excess * rate.min(0.45)).min(cell_m * 0.45 * energy);
-                            delta_cut[i] += cut;
-                            delta_dep[sea_ni] += cut * 0.45;
+                            add_cut_dep(i, cut, sea_ni, cut * 0.45);
                         } else if sd > platform_reach * 0.8 && sd <= beach_w * 1.35 && elev_above < toe_max_h * 2.2 {
                             // Undercut lower cliff face to sharpen steepness without collapsing upper crest
                             let toe_w = (1.0 - (elev_above / (toe_max_h * 2.2))).clamp(0.0, 1.0);
                             let cut = (elev_above * 0.05 * toe_w * cliff_k * energy).min(cell_m * 0.25);
-                            delta_cut[i] += cut;
-                            delta_dep[sea_ni] += cut * 0.40;
+                            add_cut_dep(i, cut, sea_ni, cut * 0.40);
                         }
                     } else if sd <= beach_w {
                         // Gentle embayment: Bruun/Dean concave sandy beach equilibrium grading
@@ -1063,11 +1067,10 @@ pub fn apply_coastal_erosion(hf: &mut HeightField, cfg: CoastalErosionConfig) {
                         let diff = eq_h - z;
                         let swash_w = (1.0 - u).powf(0.6) * (0.14 * energy).clamp(0.04, 0.30);
                         if diff > 0.0 {
-                            delta_dep[i] += (diff * swash_w).min(cell_m * 0.18);
+                            add_cut_dep(i, 0.0, i, (diff * swash_w).min(cell_m * 0.18));
                         } else {
                             let cut = ((-diff) * swash_w * 0.65).min(cell_m * 0.14);
-                            delta_cut[i] += cut;
-                            delta_dep[sea_ni] += cut * 0.80;
+                            add_cut_dep(i, cut, sea_ni, cut * 0.80);
                         }
                     }
                 } else if z <= sl && ld <= beach_w * 0.85 {
@@ -1076,18 +1079,20 @@ pub fn apply_coastal_erosion(hf: &mut HeightField, cfg: CoastalErosionConfig) {
                     let eq_sub = sl - 0.032 * beach_w * u.powf(0.85);
                     if z < eq_sub && z > sl - beach_w * 0.22 {
                         let dep = ((eq_sub - z) * (0.12 * energy).clamp(0.04, 0.28)).min(cell_m * 0.16);
-                        delta_dep[i] += dep;
+                        if let Some(d) = delta_dep.get_mut(i) {
+                            *d += dep;
+                        }
                     }
                 }
             }
         }
 
-        for i in 0..n {
-            if delta_cut[i] > 0.0 {
-                hf.erode_cell(i, delta_cut[i]);
+        for (i, (&cut, &dep)) in delta_cut.iter().zip(&delta_dep).enumerate() {
+            if cut > 0.0 {
+                hf.erode_cell(i, cut);
             }
-            if delta_dep[i] > 0.0 {
-                hf.deposit_cell(i, delta_dep[i]);
+            if dep > 0.0 {
+                hf.deposit_cell(i, dep);
             }
         }
     }
@@ -1178,21 +1183,21 @@ pub fn apply_glacial_carve(hf: &mut HeightField, cfg: GlacialCarveConfig) {
         let heights = hf.combined_heights();
         // 1. Top-down elevation-sorted glacial ice accumulation & downhill valley concentration
         crate::parallel::sort_indices_by_f32_desc(&mut order, &heights);
-        for (i, &z) in heights.iter().enumerate() {
-            if z.is_finite() && z > snowline {
-                ice[i] = ice_mult * (0.4 + ((z - snowline) / 220.0).min(2.5));
+        for (&z, ic) in heights.iter().zip(&mut ice) {
+            *ic = if z.is_finite() && z > snowline {
+                ice_mult * (0.4 + ((z - snowline) / 220.0).min(2.5))
             } else {
-                ice[i] = 0.0;
-            }
+                0.0
+            };
         }
         for &i in &order {
-            let ic = ice[i];
+            let ic = ice.get(i).copied().unwrap_or(0.0);
             if ic <= 0.02 {
                 continue;
             }
             let x = i % w;
             let y = i / w;
-            let z = heights[i];
+            let z = heights.get(i).copied().unwrap_or(0.0);
             // Gradual ablation below snowline while keeping strong valley-tongue ice flux
             let retain = if z >= snowline {
                 0.985
@@ -1203,27 +1208,30 @@ pub fn apply_glacial_carve(hf: &mut HeightField, cfg: GlacialCarveConfig) {
             let mut weights = [0.0f32; 8];
             let mut n_idx = [0usize; 8];
             let mut w_sum = 0.0f32;
-            for (k, &(ox, oy, dist, _)) in OFFSETS_8.iter().enumerate() {
-                let nx = x as isize + ox;
-                let ny = y as isize + oy;
-                if nx < 0 || nx >= w as isize || ny < 0 || ny >= h as isize {
-                    continue;
-                }
-                let ni = (ny as usize) * w + (nx as usize);
-                let dz = z - heights[ni];
-                if dz > 1e-4 {
-                    // Concentrated power-2 slope routing funnels ice cleanly into the valley trunk
-                    let s = (dz / (dist * cell_m)).powi(2);
-                    weights[k] = s;
-                    n_idx[k] = ni;
-                    w_sum += s;
+            for ((wt, ni_slot), &(ox, oy, dist, _)) in weights
+                .iter_mut()
+                .zip(&mut n_idx)
+                .zip(&OFFSETS_8)
+            {
+                if let Some(ni) = wrap_nb(x, y, ox, oy, w, h, false)
+                    && let Some(&nz) = heights.get(ni)
+                {
+                    let dz = z - nz;
+                    if dz > 1e-4 {
+                        let s = (dz / (dist * cell_m)).powi(2);
+                        *wt = s;
+                        *ni_slot = ni;
+                        w_sum += s;
+                    }
                 }
             }
             if w_sum > 0.0 {
                 let inv = flow_ice / w_sum;
-                for k in 0..8 {
-                    if weights[k] > 0.0 {
-                        ice[n_idx[k]] += weights[k] * inv;
+                for (&wt, &ni) in weights.iter().zip(&n_idx) {
+                    if wt > 0.0
+                        && let Some(dst) = ice.get_mut(ni)
+                    {
+                        *dst += wt * inv;
                     }
                 }
             }
@@ -1241,13 +1249,14 @@ pub fn apply_glacial_carve(hf: &mut HeightField, cfg: GlacialCarveConfig) {
         moraine_dep.fill(0.0);
 
         for y in 1..h - 1 {
+            let row = y * w;
             for x in 1..w - 1 {
-                let i = y * w + x;
-                let ic = ice[i];
+                let i = row + x;
+                let ic = ice.get(i).copied().unwrap_or(0.0);
                 if ic < trunk_thresh {
                     continue;
                 }
-                let z0 = heights[i];
+                let z0 = heights.get(i).copied().unwrap_or(f32::NAN);
                 if !z0.is_finite() {
                     continue;
                 }
@@ -1256,17 +1265,15 @@ pub fn apply_glacial_carve(hf: &mut HeightField, cfg: GlacialCarveConfig) {
                 let mut fx = 0.0f32;
                 let mut fy = 0.0f32;
                 for &(ox, oy, dist, _) in &OFFSETS_8 {
-                    let nx = x as isize + ox;
-                    let ny = y as isize + oy;
-                    if nx < 0 || nx >= w as isize || ny < 0 || ny >= h as isize {
-                        continue;
-                    }
-                    let ni = (ny as usize) * w + (nx as usize);
-                    let slp = (z0 - heights[ni]) / (dist * cell_m);
-                    if slp > best_slope {
-                        best_slope = slp;
-                        fx = ox as f32 / dist;
-                        fy = oy as f32 / dist;
+                    if let Some(ni) = wrap_nb(x, y, ox, oy, w, h, false)
+                        && let Some(&nz) = heights.get(ni)
+                    {
+                        let slp = (z0 - nz) / (dist * cell_m);
+                        if slp > best_slope {
+                            best_slope = slp;
+                            fx = ox as f32 / dist;
+                            fy = oy as f32 / dist;
+                        }
                     }
                 }
                 let has_dir = best_slope > 1e-4;
@@ -1278,11 +1285,9 @@ pub fn apply_glacial_carve(hf: &mut HeightField, cfg: GlacialCarveConfig) {
                 let base_drop = (step_base * 0.35 * strength).min(max_depth * 0.12);
                 let wall_rise = (half_w_m * 0.22).max(base_drop * 1.2);
                 for &(ox, oy, u_rad) in &u_kernel {
-                    let nx = x as isize + ox;
-                    let ny = y as isize + oy;
-                    if nx < 0 || nx >= w as isize || ny < 0 || ny >= h as isize {
+                    let Some(ni) = wrap_nb(x, y, ox, oy, w, h, false) else {
                         continue;
-                    }
+                    };
                     let (z_bed, u_perp) = if has_dir {
                         let along = ox as f32 * fx + oy as f32 * fy;
                         if along.abs() > 1.5 {
@@ -1294,10 +1299,11 @@ pub fn apply_glacial_carve(hf: &mut HeightField, cfg: GlacialCarveConfig) {
                     } else {
                         (z0, u_rad)
                     };
-                    let ni = (ny as usize) * w + (nx as usize);
                     let z_u = (z_bed - base_drop) + wall_rise * u_perp.powf(3.2);
-                    if z_u < u_target[ni] {
-                        u_target[ni] = z_u;
+                    if let Some(slot) = u_target.get_mut(ni)
+                        && z_u < *slot
+                    {
+                        *slot = z_u;
                     }
                 }
 
@@ -1306,15 +1312,13 @@ pub fn apply_glacial_carve(hf: &mut HeightField, cfg: GlacialCarveConfig) {
                     let snout_boost = if z0 < snowline { 1.6 } else { 0.85 };
                     let dep_amt = (base_drop * 0.06 * moraine_k * snout_boost).min(cell_m * 0.18);
                     for &(ox, oy, wm) in &m_kernel {
-                        let nx = x as isize + ox;
-                        let ny = y as isize + oy;
-                        if nx < 0 || nx >= w as isize || ny < 0 || ny >= h as isize {
-                            continue;
-                        }
-                        let ni = (ny as usize) * w + (nx as usize);
-                        let val = dep_amt * wm;
-                        if val > moraine_dep[ni] {
-                            moraine_dep[ni] = val;
+                        if let Some(ni) = wrap_nb(x, y, ox, oy, w, h, false)
+                            && let Some(slot) = moraine_dep.get_mut(ni)
+                        {
+                            let val = dep_amt * wm;
+                            if val > *slot {
+                                *slot = val;
+                            }
                         }
                     }
                 }
@@ -1322,21 +1326,27 @@ pub fn apply_glacial_carve(hf: &mut HeightField, cfg: GlacialCarveConfig) {
         }
 
         // Apply strictly bounded U-trough incision & moraine ridge deposition
-        for i in 0..n {
-            if u_target[i].is_finite() && heights[i] > u_target[i] {
-                let rem = (max_depth - total_cut[i]).max(0.0);
+        for (i, (((&ut, &zh), tc), &md)) in u_target
+            .iter()
+            .zip(&heights)
+            .zip(&mut total_cut)
+            .zip(&moraine_dep)
+            .enumerate()
+        {
+            if ut.is_finite() && zh > ut {
+                let rem = (max_depth - *tc).max(0.0);
                 if rem > 0.0 {
-                    let cut = (heights[i] - u_target[i])
-                        .min(step_base * 1.35)
-                        .min(rem);
+                    let cut = (zh - ut).min(step_base * 1.35).min(rem);
                     if cut > 0.0 {
                         let actual = hf.erode_cell(i, cut);
-                        total_cut[i] += actual;
-                        hf.glacial[i] += actual;
+                        *tc += actual;
+                        if let Some(g) = hf.glacial.get_mut(i) {
+                            *g += actual;
+                        }
                     }
                 }
-            } else if moraine_dep[i] > 0.0 {
-                hf.deposit_cell(i, moraine_dep[i]);
+            } else if md > 0.0 {
+                hf.deposit_cell(i, md);
             }
         }
     }
@@ -1396,36 +1406,35 @@ pub fn erode_wind_cpu(hf: &mut HeightField, cfg: WindConfig) {
         delta_in.fill(0.0);
 
         for y in 0..h {
-            for x in 0..w {
-                let i = y * w + x;
-                let z = heights[i];
-                if z <= sea + 1.0 || hf.lake[i] > 0.3 {
+            let base = y * w;
+            let h_row = &heights[base..base + w];
+            let lk_row = &hf.lake[base..base + w];
+            let hd_row = &hf.hardness[base..base + w];
+            for (x, ((&z, &lk), &hd)) in h_row.iter().zip(lk_row).zip(hd_row).enumerate() {
+                if z <= sea + 1.0 || lk > 0.3 {
                     continue;
                 }
                 let nrm = hf.normal_at(x, y);
-                // Windward facing intensity (positive when surface faces INTO the incoming wind)
                 let windward = -(nrm[0] * wx + nrm[2] * wy);
                 if windward <= 0.04 {
                     continue;
                 }
-                // Upwind elevation check: exposed peaks experience stronger shear than sheltered valleys
                 let ux = x as isize - (wx * 3.0).round() as isize;
                 let uy = y as isize - (wy * 3.0).round() as isize;
                 let (cux, cuy) = hf.coord(ux, uy);
-                let shelter = ((heights[cuy * w + cux] - z) / (3.0 * cell_m)).clamp(0.0, 1.0);
+                let uh = heights.get(cuy * w + cux).copied().unwrap_or(z);
+                let shelter = ((uh - z) / (3.0 * cell_m)).clamp(0.0, 1.0);
                 let exposure = (1.0 - shelter) * windward;
                 if exposure <= 0.02 {
                     continue;
                 }
 
-                // Lift soft sediment easily, abrade rock slowly according to hardness
-                let hard = hf.hardness[i].clamp(0.08, 0.98);
+                let hard = hd.clamp(0.08, 0.98);
                 let lift = (exposure * max_lift * (1.0 - 0.55 * hard)).min(max_lift);
                 if lift <= 1e-5 {
                     continue;
                 }
 
-                // Deposit downwind into bilinearly distributed destination cells (strictly mass-conserving!)
                 let dx_f = x as f32 + wx * step_cells;
                 let dy_f = y as f32 + wy * step_cells;
                 if !tileable
@@ -1450,26 +1459,196 @@ pub fn erode_wind_cpu(hf: &mut HeightField, cfg: WindConfig) {
                     (iy, (iy + 1).min(h - 1), dy_f - iy as f32)
                 };
 
-                delta_out[i] += lift;
-                delta_in[y0 * w + x0] += lift * (1.0 - tx) * (1.0 - ty);
-                delta_in[y0 * w + x1] += lift * tx * (1.0 - ty);
-                delta_in[y1 * w + x0] += lift * (1.0 - tx) * ty;
-                delta_in[y1 * w + x1] += lift * tx * ty;
+                delta_out[base + x] += lift;
+                for (di, wt) in [
+                    (y0 * w + x0, (1.0 - tx) * (1.0 - ty)),
+                    (y0 * w + x1, tx * (1.0 - ty)),
+                    (y1 * w + x0, (1.0 - tx) * ty),
+                    (y1 * w + x1, tx * ty),
+                ] {
+                    if let Some(dst) = delta_in.get_mut(di) {
+                        *dst += lift * wt;
+                    }
+                }
             }
         }
 
-        for i in 0..n {
-            let out_m = delta_out[i];
+        for (i, (&out_m, &in_m)) in delta_out.iter().zip(&delta_in).enumerate() {
             if out_m > 0.0 {
                 let from_sed = out_m.min(hf.sediment[i]);
                 hf.sediment[i] -= from_sed;
                 hf.bedrock[i] -= out_m - from_sed;
                 hf.wear[i] += out_m;
             }
-            let in_m = delta_in[i];
             if in_m > 0.0 {
                 hf.deposit_cell(i, in_m);
             }
+        }
+    }
+}
+
+/// Configuration for alpine gravitational rockfall scree / talus apron deposition (`scree`).
+#[derive(Debug, Clone, Copy)]
+pub struct ScreeConfig {
+    /// Minimum cliff slope angle in degrees that sheds rockfall debris (default `40.0`).
+    pub cliff_deg: f32,
+    /// Angle of repose in degrees toward which scree aprons settle (default `33.0`).
+    pub talus_deg: f32,
+    /// Rockfall debris shedding intensity multiplier (default `1.0`).
+    pub amount: f32,
+    /// Number of gravitational downslope redistribution iterations (default `18`).
+    pub iterations: u32,
+}
+
+impl Default for ScreeConfig {
+    fn default() -> Self {
+        Self {
+            cliff_deg: 40.0,
+            talus_deg: 33.0,
+            amount: 1.0,
+            iterations: 18,
+        }
+    }
+}
+
+/// Physically sheds rockfall debris off steep cliff walls (`slope > cliff_deg`) and cascades it
+/// downslope to build natural talus / scree aprons converging toward `talus_deg` at cliff feet.
+#[inline(never)]
+pub fn apply_scree(hf: &mut HeightField, cfg: ScreeConfig) {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    if w < 3 || h < 3 || cfg.iterations == 0 || cfg.amount <= 0.0 {
+        return;
+    }
+
+    let cell_m = hf.cell_size_m().max(0.25);
+    let tan_cliff = cfg.cliff_deg.clamp(15.0, 82.0).to_radians().tan();
+    let tan_talus = cfg.talus_deg.clamp(10.0, 60.0).to_radians().tan();
+    let amount = cfg.amount.clamp(0.05, 5.0);
+    let iters = cfg.iterations.min(80);
+    let tileable = hf.scale.tileable;
+
+    // 1. Seed mobile rockfall debris from cliff cells steeper than `cliff_deg`
+    let init_h = hf.combined_heights();
+    let mut mobile = vec![0.0f32; n];
+    let mut has_any = false;
+
+    for y in 0..h {
+        let ym = if tileable { (y + h - 1) % h } else { y.saturating_sub(1) };
+        let yp = if tileable { (y + 1) % h } else { (y + 1).min(h - 1) };
+        let ru = &init_h[ym * w..(ym + 1) * w];
+        let rc = &init_h[y * w..(y + 1) * w];
+        let rd = &init_h[yp * w..(yp + 1) * w];
+        let base = y * w;
+        for x in 0..w {
+            let xm = if tileable { (x + w - 1) % w } else { x.saturating_sub(1) };
+            let xp = if tileable { (x + 1) % w } else { (x + 1).min(w - 1) };
+            let dx_m = if xm == xp { cell_m } else { (xp.abs_diff(xm) as f32).min(2.0) * cell_m };
+            let dy_m = if ym == yp { cell_m } else { (yp.abs_diff(ym) as f32).min(2.0) * cell_m };
+            let gx = (rc[xp] - rc[xm]) / dx_m;
+            let gy = (rd[x] - ru[x]) / dy_m;
+            let tan_s = gx.hypot(gy);
+            if tan_s > tan_cliff {
+                let shed = ((tan_s - tan_cliff) * cell_m * 0.42 * amount).min(cell_m * 0.85);
+                if shed > 1e-4 {
+                    mobile[base + x] = shed;
+                    has_any = true;
+                }
+            }
+        }
+    }
+    if !has_any {
+        return;
+    }
+
+    // 2. Iteratively cascade mobile talus & settling scree downslope until slopes <= `talus_deg`
+    let mut surface = init_h;
+    let mut deposited = vec![0.0f32; n];
+    let mut next_mob = vec![0.0f32; n];
+    let mut delta_dep = vec![0.0f32; n];
+
+    for _ in 0..iters {
+        next_mob.fill(0.0);
+        delta_dep.fill(0.0);
+
+        for y in 0..h {
+            let base = y * w;
+            for x in 0..w {
+                let i = base + x;
+                let avail = mobile[i] + deposited[i];
+                if avail <= 1e-5 {
+                    continue;
+                }
+                let zi = surface[i];
+                let mut excesses = [0.0f32; 8];
+                let mut nbs = [usize::MAX; 8];
+                let mut sum_ex = 0.0f32;
+                let mut max_ex = 0.0f32;
+
+                for (k, &(ox, oy, dist, _)) in OFFSETS_8.iter().enumerate() {
+                    if let Some(ni) = wrap_nb(x, y, ox, oy, w, h, tileable)
+                        && let Some(&zn) = surface.get(ni)
+                    {
+                        let ex = (zi - zn) - tan_talus * cell_m * dist;
+                        if ex > 0.0 {
+                            excesses[k] = ex;
+                            nbs[k] = ni;
+                            sum_ex += ex;
+                            if ex > max_ex {
+                                max_ex = ex;
+                            }
+                        }
+                    }
+                }
+
+                if sum_ex > 1e-6 {
+                    let move_mob = mobile[i];
+                    let move_dep = (0.45 * max_ex).min(deposited[i]);
+                    let total_move = move_mob + move_dep;
+                    if move_dep > 0.0 {
+                        delta_dep[i] -= move_dep;
+                    }
+                    let inv_sum = 1.0 / sum_ex;
+                    for k in 0..8 {
+                        if excesses[k] > 0.0 {
+                            let ni = nbs[k];
+                            let share = total_move * (excesses[k] * inv_sum);
+                            if let Some(dst) = next_mob.get_mut(ni) {
+                                *dst += share;
+                            }
+                        }
+                    }
+                } else if mobile[i] > 0.0 {
+                    delta_dep[i] += mobile[i];
+                }
+            }
+        }
+
+        for (((s, dep), &dd), (m, &nm)) in surface
+            .iter_mut()
+            .zip(&mut deposited)
+            .zip(&delta_dep)
+            .zip(mobile.iter_mut().zip(&next_mob))
+        {
+            *dep = (*dep + dd).max(0.0);
+            *s += dd;
+            *m = nm;
+        }
+    }
+
+    for ((((&dep, &mob), sed), dep_m), hd) in deposited
+        .iter()
+        .zip(&mobile)
+        .zip(&mut hf.sediment)
+        .zip(&mut hf.deposition)
+        .zip(&mut hf.hardness)
+    {
+        let total = dep + mob;
+        if total > 1e-4 {
+            *sed += total;
+            *dep_m += total;
+            *hd = (*hd - 0.12).clamp(0.14, 0.98);
         }
     }
 }
@@ -1697,5 +1876,59 @@ mod tests {
 
         let total_moraine: f32 = hf.sediment.iter().copied().sum();
         assert!(total_moraine > 5.0, "expected lateral/terminal moraine deposition, got {total_moraine}");
+    }
+
+    #[test]
+    fn scree_builds_talus_apron_at_cliff_foot_and_leaves_flat_plane_unchanged() {
+        let scale = WorldScale {
+            world_size_m: 1280.0, // 65x65 => cell_m = 20m
+            max_elevation_m: 800.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        // 1. Flat terrain undergoes exact zero change
+        let mut flat = HeightField::new(33, 33, scale);
+        flat.bedrock.fill(200.0);
+        let flat_before = flat.bedrock.clone();
+        apply_scree(&mut flat, ScreeConfig::default());
+        assert_eq!(flat.bedrock, flat_before);
+        assert!(flat.sediment.iter().all(|&s| s == 0.0));
+
+        // 2. Step cliff along x = 28..32 (steep > 55° cliff descending onto flat valley x >= 33)
+        let mut cliff = HeightField::new(65, 65, scale);
+        for y in 0..65 {
+            for x in 0..65 {
+                let z = if x <= 28 {
+                    340.0
+                } else if x <= 32 {
+                    340.0 - ((x - 28) as f32 / 4.0) * 240.0
+                } else {
+                    100.0
+                };
+                let i = cliff.idx(x, y);
+                cliff.bedrock[i] = z;
+            }
+        }
+        let mut cliff_b = cliff.clone();
+        let cfg = ScreeConfig {
+            cliff_deg: 40.0,
+            talus_deg: 33.0,
+            amount: 1.4,
+            iterations: 24,
+        };
+        apply_scree(&mut cliff, cfg);
+        apply_scree(&mut cliff_b, cfg);
+
+        assert_eq!(cliff.count_non_finite(), 0);
+        assert_eq!(cliff.sediment, cliff_b.sediment);
+        let foot_elev = cliff.elevation(33, 32);
+        let foot_sed = cliff.sediment[cliff.idx(33, 32)];
+        assert!(
+            foot_elev > 105.0 && foot_sed > 5.0,
+            "cliff foot expected talus apron > 105m (sed > 5m), got elev={foot_elev:.2}m sed={foot_sed:.2}m"
+        );
+        assert!((cliff.elevation(58, 32) - 100.0).abs() < 1e-4);
+        let apron_slope = cliff.slope_rad(34, 32).to_degrees();
+        assert!(apron_slope < 42.0, "scree apron slope should settle near repose, got {apron_slope:.1}°");
     }
 }

@@ -10,7 +10,8 @@ use crate::biome::{
 };
 use crate::erosion::{
     CoastalConfig, CoastalErosionConfig, DropletConfig, GlacialCarveConfig, GlacialConfig,
-    ShallowWaterConfig, ThermalConfig, WindConfig, apply_coastal_erosion, apply_glacial_carve,
+    ScreeConfig, ShallowWaterConfig, ThermalConfig, WindConfig, apply_coastal_erosion,
+    apply_glacial_carve, apply_scree,
 };
 use crate::field::{HeightField, WorldScale};
 use crate::gpu::{
@@ -37,35 +38,38 @@ use crate::level::{
 use crate::mask::{
     AlpineZone, AlpineZonesConfig, AlpineZonesField, AspectConfig, AspectField, AvalancheConfig,
     AvalancheField, CurvatureKind, CurvatureMode, CurvatureZtConfig, CurvatureZtField, FloodConfig,
-    FloodField, FloodMode, GeomorphonConfig, HillshadeConfig, HillshadeField, HillshadeMode,
-    InsolationConfig, InsolationField, LandslideConfig, MaskCombineOp, MaskRegister,
+    FloodField, FloodMode, GeomorphonConfig, Hemisphere, HillshadeConfig, HillshadeField,
+    HillshadeMode, InsolationConfig, InsolationField, LandslideConfig, MaskCombineOp, MaskRegister,
     MultiViewshedConfig, MultiViewshedField, MultiViewshedMode, OpennessConfig, OpennessField,
     OpennessMode, ProminenceConfig, ProminenceField, RidgesConfig, RidgesField, RusleConfig,
-    RusleField, SnowDriftConfig, SolarSeason, SpiConfig, SpiField, StreamDistanceConfig,
-    StreamDistanceField, SuitabilityConfig, SuitabilityField, SvfConfig, SvfField, TpiConfig,
-    TpiField, TpiMode, TraversabilityConfig, TraversabilityField, TwiConfig, TwiField,
-    ViewshedConfig, VrmConfig, VrmField, WildfireConfig, WildfireField, WindExposureConfig,
-    WindExposureField, apply_hardness_mask, mask_alpine_zones, mask_aspect, mask_avalanche,
-    mask_blur, mask_cavity, mask_combine, mask_curvature, mask_curvature_zt,
+    RusleField, SnowDriftConfig, SnowlineConfig, SnowlineField, SolarSeason, SpiConfig, SpiField,
+    StreamDistanceConfig, StreamDistanceField, SuitabilityConfig, SuitabilityField, SvfConfig,
+    SvfField, TpiConfig, TpiField, TpiMode, TraversabilityConfig, TraversabilityField, TwiConfig,
+    TwiField, ViewshedConfig, VrmConfig, VrmField, WildfireConfig, WildfireField,
+    WindExposureConfig, WindExposureField, apply_hardness_mask, mask_alpine_zones, mask_aspect,
+    mask_avalanche, mask_blur, mask_cavity, mask_combine, mask_curvature, mask_curvature_zt,
     mask_distance_to_stream, mask_flood, mask_flow, mask_height, mask_hillshade,
     mask_insolation_with_config, mask_landform, mask_landslide, mask_openness, mask_prominence,
-    mask_ridges, mask_slope, mask_snow_drift, mask_soil_erosion, mask_spi, mask_suitability,
-    mask_svf, mask_tpi, mask_traversability, mask_twi, mask_viewshed, mask_viewshed_multi,
-    mask_vrm, mask_watershed, mask_wildfire, mask_wind_exposure,
+    mask_ridges, mask_slope, mask_snow_drift, mask_snowline, mask_soil_erosion, mask_spi,
+    mask_suitability, mask_svf, mask_tpi, mask_traversability, mask_twi, mask_viewshed,
+    mask_viewshed_multi, mask_vrm, mask_watershed, mask_wildfire, mask_wind_exposure,
 };
 use crate::noise::FractalParams;
 use crate::tectonics::{
     AtollConfig, BadlandsConfig, BlendMode, CanyonMeanderConfig, CirqueConfig,
     ContourTerracesConfig, FaultScarpConfig, FjordCarveConfig, ImpactCraterConfig, KarstConfig,
-    LavaFlowConfig, LavaFlowResult, LochConfig, MesaStrataConfig, SandDunesConfig, StrataConfig,
-    StratovolcanoConfig, TectonicConfig, VolcanoConfig, apply_atoll, apply_badlands,
-    apply_canyon_meander, apply_canyon_river_ribbon, apply_cirque, apply_contour_terraces,
-    apply_domain_warp, apply_fault_scarp, apply_fbm, apply_fjord_carve, apply_glacial_valley,
-    apply_highland_escarpment, apply_impact_crater, apply_island_archipelago, apply_karst_dissolve,
-    apply_lava_flow, apply_mesa_strata, apply_ridged, apply_river_or_loch_basin, apply_sand_dunes,
-    apply_strata_terrace, apply_stratovolcano, apply_swiss, apply_tectonic_voronoi,
-    apply_volcano_caldera,
+    LavaFlowConfig, LavaFlowResult, LochConfig, MesaStrataConfig, MoraineConfig, SaltFlatConfig,
+    SandDunesConfig, StrataConfig, StratovolcanoConfig, TectonicConfig, VolcanoConfig, apply_atoll,
+    apply_badlands, apply_canyon_meander, apply_canyon_river_ribbon, apply_cirque,
+    apply_contour_terraces, apply_domain_warp, apply_fault_scarp, apply_fbm, apply_fjord_carve,
+    apply_glacial_valley, apply_highland_escarpment, apply_impact_crater, apply_island_archipelago,
+    apply_karst_dissolve, apply_lava_flow, apply_mesa_strata, apply_moraine, apply_ridged,
+    apply_river_or_loch_basin, apply_salt_flat, apply_sand_dunes, apply_strata_terrace,
+    apply_stratovolcano, apply_swiss, apply_tectonic_voronoi, apply_volcano_caldera,
 };
+
+/// Canonical error type for `strath` DSL parsing, formatting, and pipeline execution.
+pub type StrathError = String;
 use crate::volumetric::{ArchConfig, CaveConfig, OverhangCliffConfig, VolumetricFeature};
 use std::collections::HashMap;
 
@@ -173,6 +177,8 @@ pub struct TerrainPackage {
     pub traversability: Option<TraversabilityField>,
     /// Optional Hessian principal-curvature watershed ridge skeleton (`mask_ridges`) metrics.
     pub ridges: Option<RidgesField>,
+    /// Optional topoclimatic aspect-shifted snowline & snowpack (`mask_snowline`) metrics.
+    pub snowline: Option<SnowlineField>,
     /// Terrain-routed viscous basalt lava flows (`lava_flow`) telemetry.
     pub lava_flows: Vec<LavaFlowResult>,
     pub theme: BiomeTheme,
@@ -359,6 +365,161 @@ pub fn parse_dsl(src: &str) -> Result<Pipeline, String> {
     })
 }
 
+fn split_code_and_comment(line: &str) -> (&str, Option<&str>) {
+    let mut in_quotes = false;
+    let mut prev_bs = false;
+    for (idx, ch) in line.char_indices() {
+        if ch == '"' && !prev_bs {
+            in_quotes = !in_quotes;
+        } else if ch == '#' && !in_quotes {
+            return (&line[..idx], Some(&line[idx..]));
+        }
+        prev_bs = in_quotes && ch == '\\' && !prev_bs;
+    }
+    (line, None)
+}
+
+fn split_unquoted_pipes(code: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut prev_bs = false;
+    for (idx, ch) in code.char_indices() {
+        if ch == '"' && !prev_bs {
+            in_quotes = !in_quotes;
+        } else if ch == '|' && !in_quotes {
+            parts.push(&code[start..idx]);
+            start = idx + 1;
+        }
+        prev_bs = in_quotes && ch == '\\' && !prev_bs;
+    }
+    parts.push(&code[start..]);
+    parts
+}
+
+fn world_key_rank(k: &str) -> u8 {
+    match k {
+        "res" => 0,
+        "size" => 1,
+        "max_h" => 2,
+        "sea" => 3,
+        "tileable" => 4,
+        "seed" => 5,
+        _ => 6,
+    }
+}
+
+fn format_dsl_value(v: &str) -> String {
+    let needs_quote = v.is_empty()
+        || v.chars()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '#' | '|'));
+    if !needs_quote {
+        return v.to_string();
+    }
+    let mut out = String::with_capacity(v.len() + 2);
+    out.push('"');
+    for ch in v.chars() {
+        if matches!(ch, '"' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    out
+}
+
+/// Formats a `.strath` terrain pipeline DSL string into canonical, strictly idempotent form:
+/// - Normalizes `\r\n` / `\r` line endings to `\n`;
+/// - Preserves comment lines (`# ...`) and inline comments outside quotes;
+/// - Canonicalizes operator names, argument keys, single-space separation, and deterministic key ordering;
+/// - Guarantees `format_pipeline_dsl(&format_pipeline_dsl(s)?)? == format_pipeline_dsl(s)?` and
+///   preserves the exact parsed `Pipeline` AST and bit-identical execution output.
+#[inline(never)]
+pub fn format_pipeline_dsl(source: &str) -> Result<String, StrathError> {
+    // Validate first via canonical parser so malformed inputs return exact diagnostics
+    let normalized = source.replace('\r', "");
+    let _ = parse_dsl(&normalized)?;
+
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut stage_idx = 0usize;
+
+    for raw_line in normalized.split('\n') {
+        let (code, comment) = split_code_and_comment(raw_line);
+        let code_trimmed = code.trim();
+        if code_trimmed.is_empty() {
+            if let Some(cmt) = comment {
+                out_lines.push(cmt.trim().to_string());
+            }
+            continue;
+        }
+
+        let segs: Vec<&str> = split_unquoted_pipes(code_trimmed)
+            .into_iter()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let seg_count = segs.len();
+
+        for (si, seg) in segs.into_iter().enumerate() {
+            let toks = split_stage_tokens(seg)?;
+            let mut it = toks.into_iter();
+            let Some(raw_op) = it.next() else {
+                continue;
+            };
+            let op = raw_op.to_ascii_lowercase();
+            let mut kv: Vec<(String, String)> = Vec::new();
+            for tok in it {
+                let (k, v) = if let Some((kk, vv)) = tok.split_once('=') {
+                    (kk.to_ascii_lowercase(), vv.to_string())
+                } else if op == "world" && !kv.iter().any(|(ek, _)| ek == "res") {
+                    ("res".to_string(), tok)
+                } else {
+                    return Err(format!("invalid token `{tok}` in stage `{op}` (expected key=value)"));
+                };
+                if let Some(slot) = kv.iter_mut().find(|(ek, _)| *ek == k) {
+                    slot.1 = v;
+                } else {
+                    kv.push((k, v));
+                }
+            }
+
+            crate::parallel::sort_slice_by(&mut kv, |a, b| {
+                if op == "world" {
+                    world_key_rank(&a.0)
+                        .cmp(&world_key_rank(&b.0))
+                        .then_with(|| a.0.cmp(&b.0))
+                } else {
+                    a.0.cmp(&b.0)
+                }
+            });
+
+            let mut line = String::new();
+            if stage_idx > 0 {
+                line.push_str("| ");
+            }
+            line.push_str(&op);
+            for (k, v) in kv {
+                line.push(' ');
+                line.push_str(&k);
+                line.push('=');
+                line.push_str(&format_dsl_value(&v));
+            }
+            if si + 1 == seg_count
+                && let Some(cmt) = comment
+            {
+                line.push_str("  ");
+                line.push_str(cmt.trim());
+            }
+            out_lines.push(line);
+            stage_idx += 1;
+        }
+    }
+
+    let mut out = out_lines.join("\n");
+    out.push('\n');
+    Ok(out)
+}
+
 #[inline(never)]
 fn get_arg<'a>(args: &'a HashMap<String, String>, key: &str) -> Option<&'a str> {
     args.get(key).map(String::as_str)
@@ -540,9 +701,9 @@ fn lookup_pipe_kv<'a>(table: &'a str, key: &str) -> Option<&'a str> {
 const MASKED_STAGE_OPS: &str = concat!(
     "import_dem|import_geojson|ridged|swiss|fbm|warp|tectonic|strata|mesa_strata|",
     "volcano|stratovolcano|impact_crater|canyon|canyon_river|glacial_valley|fjord|",
-    "cirque|island|atoll|highland|karst_dissolve|badlands|fault_scarp|contour_terraces|",
-    "alluvial_fan|braided_river|fjord_carve|coastal_erosion|glacial_carve|river_meander|",
-    "river_delta|sand_dunes|loch|normalize|flatten_spline|stamp_plateau|auto_road"
+    "cirque|moraine|island|atoll|salt_flat|highland|karst_dissolve|badlands|fault_scarp|",
+    "contour_terraces|alluvial_fan|braided_river|fjord_carve|coastal_erosion|glacial_carve|",
+    "scree|river_meander|river_delta|sand_dunes|loch|normalize|flatten_spline|stamp_plateau|auto_road"
 );
 
 const DEFAULT_MASK_OUTS: &str = concat!(
@@ -554,7 +715,7 @@ const DEFAULT_MASK_OUTS: &str = concat!(
     "mask_soil_erosion=rusle_mask|mask_svf=svf_mask|mask_openness=openness_mask|",
     "mask_distance_to_stream=riparian_mask|mask_hillshade=shade_mask|mask_avalanche=avalanche_mask|",
     "mask_spi=spi_mask|mask_vrm=vrm_mask|mask_aspect=aspect_mask|mask_alpine_zones=zone_mask|",
-    "mask_prominence=peaks_mask|mask_traversability=trav_mask|mask_ridges=ridge_mask"
+    "mask_prominence=peaks_mask|mask_traversability=trav_mask|mask_ridges=ridge_mask|mask_snowline=snow_mask"
 );
 
 struct FieldSnapshot {
@@ -600,6 +761,7 @@ struct ExecState {
     prominence: Option<ProminenceField>,
     traversability: Option<TraversabilityField>,
     ridges: Option<RidgesField>,
+    snowline: Option<SnowlineField>,
     lava_flows: Vec<LavaFlowResult>,
 }
 
@@ -641,6 +803,7 @@ impl ExecState {
             prominence: None,
             traversability: None,
             ridges: None,
+            snowline: None,
             lava_flows: Vec::new(),
         })
     }
@@ -1218,6 +1381,25 @@ fn exec_mask_stage(s: &mut ExecState, st: &Stage) -> Result<bool, String> {
             let (m, rfield) = mask_ridges(hf, cfg);
             masks.insert(out_name, m);
             s.ridges = Some(rfield);
+        }
+        "mask_snowline" => {
+            let out_name = arg_out(&st.args, "snow_mask");
+            let d = SnowlineConfig::default();
+            let hemisphere = match get_arg(&st.args, "hemisphere") {
+                None => d.hemisphere,
+                Some(v) => Hemisphere::from_str_name(v)
+                    .ok_or_else(|| bad_enum("mask_snowline hemisphere", v, "north|south"))?,
+            };
+            let cfg = SnowlineConfig {
+                snowline_m: get_f32(&st.args, "snowline", d.snowline_m),
+                transition_m: get_f32(&st.args, "transition", d.transition_m),
+                aspect_shift_m: get_f32(&st.args, "aspect_shift", d.aspect_shift_m),
+                max_slope_deg: get_f32(&st.args, "max_slope", d.max_slope_deg),
+                hemisphere,
+            };
+            let (m, sfield) = mask_snowline(hf, cfg);
+            masks.insert(out_name, m);
+            s.snowline = Some(sfield);
         }
         "mask_combine" => {
             let a_name = req_arg(&st.args, "a", "mask_combine")?;
@@ -2001,6 +2183,47 @@ fn exec_terrain_stage(s: &mut ExecState, st: &Stage, stage_seed: u32) -> Result<
             };
             apply_atoll(hf, cfg);
         }
+        "moraine" => {
+            let d = MoraineConfig::default();
+            let cfg = MoraineConfig {
+                x: get_opt_f32(&st.args, "x")
+                    .or_else(|| get_opt_f32(&st.args, "cx"))
+                    .unwrap_or(d.x),
+                y: get_opt_f32(&st.args, "y")
+                    .or_else(|| get_opt_f32(&st.args, "cy"))
+                    .unwrap_or(d.y),
+                azimuth_deg: get_f32(&st.args, "azimuth", d.azimuth_deg),
+                radius_m: get_f32(&st.args, "radius", d.radius_m),
+                width_m: get_f32(&st.args, "width", d.width_m),
+                height_m: get_f32(&st.args, "height", d.height_m),
+                asymmetry: get_f32(&st.args, "asymmetry", d.asymmetry),
+                lateral: get_f32(&st.args, "lateral", d.lateral),
+                seed: stage_seed,
+            };
+            apply_moraine(hf, cfg);
+        }
+        "salt_flat" => {
+            let d = SaltFlatConfig::default();
+            let cfg = SaltFlatConfig {
+                level_m: get_opt_f32(&st.args, "level"),
+                flatness: get_f32(&st.args, "flatness", d.flatness),
+                polygon_scale_m: get_f32(&st.args, "polygon_scale", d.polygon_scale_m),
+                ridge_height_m: get_f32(&st.args, "ridge_height", d.ridge_height_m),
+                blend_m: get_f32(&st.args, "blend", d.blend_m),
+                seed: stage_seed,
+            };
+            apply_salt_flat(hf, cfg);
+        }
+        "scree" => {
+            let d = ScreeConfig::default();
+            let cfg = ScreeConfig {
+                cliff_deg: get_f32(&st.args, "cliff_deg", d.cliff_deg),
+                talus_deg: get_f32(&st.args, "talus_deg", d.talus_deg),
+                amount: get_f32(&st.args, "amount", d.amount),
+                iterations: get_u32(&st.args, "iterations", get_u32(&st.args, "iters", d.iterations)),
+            };
+            apply_scree(hf, cfg);
+        }
         _ => return Ok(false),
     }
     Ok(true)
@@ -2145,6 +2368,7 @@ pub fn execute_pipeline(
         prominence: st.prominence,
         traversability: st.traversability,
         ridges: st.ridges,
+        snowline: st.snowline,
         lava_flows: st.lava_flows,
         theme: st.theme,
         backend_name: format!("{} ({})", dev.name, dev.backend),
@@ -2803,5 +3027,86 @@ world res=64 size=2560 max_h=1200 sea=0 seed=93
         assert!(rep.masks_created.iter().any(|s| s == "ridge_mask"));
         let pkg = execute_pipeline(&pipe, ComputeBackend::Cpu, Some(64)).unwrap();
         assert!(pkg.ridges.as_ref().is_some_and(|r| r.mean_ridge > 0.01 && r.max_curvature > 0.001));
+    }
+
+    #[test]
+    fn dsl_97_op_pipeline_combines_moraine_salt_flat_scree_and_snowline() {
+        let dsl = "\
+world res=64 size=2048 max_h=2400 sea=0 seed=97
+| ridged freq=1.4 oct=4 amp=2000 mode=replace
+| normalize min=200 max=2400
+| moraine x=0.5 y=0.5 azimuth=0 radius=320 width=70 height=55 asymmetry=0.7 lateral=0.5 seed=97
+| salt_flat level=420 flatness=0.96 polygon_scale=50 ridge_height=0.35 blend=25 seed=97
+| scree cliff_deg=38 talus_deg=33 amount=1.1 iterations=12
+| mask_snowline snowline=1500 transition=240 aspect_shift=200 max_slope=50 hemisphere=north out=snow_mask
+| hydro fill_lakes=false carve=0
+| biome theme=alpine
+";
+        let pipe = parse_dsl(dsl).unwrap();
+        let rep = inspect_pipeline(&pipe, Some(64));
+        assert!(rep.masks_created.iter().any(|s| s == "snow_mask"));
+        let pkg = execute_pipeline(&pipe, ComputeBackend::Cpu, Some(64)).unwrap();
+        assert_eq!(pkg.field.count_non_finite(), 0);
+        assert!(pkg.snowline.as_ref().is_some_and(|s| s.snow_cover_pct > 5.0 && s.mean_snow > 0.05));
+    }
+
+    #[test]
+    fn format_pipeline_dsl_is_idempotent_preserves_comments_handles_crlf_and_matches_ast() {
+        let messy = concat!(
+            "# Leading header comment\r\n",
+            "   WORLD   seed=97   res=64   size=1600   max_h=1200  \r\n",
+            "\r\n",
+            "  |  RIDGED   amp=800   freq=1.5   oct=4   mode=replace   # inline note\r\n",
+            "  |   scree   iterations=10   cliff_deg=40   talus_deg=33  |  hydro  fill_lakes=false  carve=0\r\n",
+            "# Footer comment\r\n",
+        );
+        let f1 = format_pipeline_dsl(messy).expect("messy DSL must format cleanly");
+        assert!(!f1.contains('\r'), "formatted output must use LF only");
+        assert!(f1.ends_with('\n'));
+        assert!(f1.contains("# Leading header comment"));
+        assert!(f1.contains("# inline note"));
+        assert!(f1.contains("# Footer comment"));
+
+        // Strong idempotency: fmt(fmt(s)) == fmt(s)
+        let f2 = format_pipeline_dsl(&f1).expect("second pass must succeed");
+        assert_eq!(f1, f2, "format_pipeline_dsl must be strictly idempotent");
+
+        // Exact AST and bit-identical terrain execution equivalence
+        let p_orig = parse_dsl(messy).unwrap();
+        let p_fmt = parse_dsl(&f1).unwrap();
+        assert_eq!(p_orig.stages.len(), p_fmt.stages.len());
+        for (a, b) in p_orig.stages.iter().zip(p_fmt.stages.iter()) {
+            assert_eq!(a.op, b.op);
+            assert_eq!(a.args, b.args);
+        }
+        let r_orig = execute_pipeline(&p_orig, ComputeBackend::Cpu, Some(48)).unwrap();
+        let r_fmt = execute_pipeline(&p_fmt, ComputeBackend::Cpu, Some(48)).unwrap();
+        assert_eq!(r_orig.field.bedrock, r_fmt.field.bedrock);
+        assert_eq!(r_orig.field.sediment, r_fmt.field.sediment);
+    }
+
+    #[test]
+    fn format_pipeline_dsl_roundtrips_all_builtin_presets_with_identical_ast() {
+        for &name in preset_names() {
+            let src = preset_dsl(name, 256, Some(42)).unwrap();
+            let crlf = src.replace('\n', "\r\n");
+            let formatted = format_pipeline_dsl(&crlf).expect("preset must format cleanly");
+            assert_eq!(format_pipeline_dsl(&formatted).unwrap(), formatted);
+            let p1 = parse_dsl(&src).unwrap();
+            let p2 = parse_dsl(&formatted).unwrap();
+            assert_eq!(p1.stages.len(), p2.stages.len());
+            for (a, b) in p1.stages.iter().zip(p2.stages.iter()) {
+                assert_eq!(a.op, b.op);
+                assert_eq!(a.args, b.args);
+            }
+        }
+    }
+
+    #[test]
+    fn format_pipeline_dsl_rejects_malformed_dsl_without_panicking() {
+        assert!(format_pipeline_dsl("").is_err());
+        assert!(format_pipeline_dsl("# only comments\r\n   ").is_err());
+        assert!(format_pipeline_dsl("world res=64 | ridged badtoken").is_err());
+        assert!(format_pipeline_dsl("world res=64 | import_dem path=\"unterminated").is_err());
     }
 }

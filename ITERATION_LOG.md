@@ -753,3 +753,19 @@
   - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
   - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**223/223**（179 单元测试 + 44 集成测试）全绿！
   - 双档 `release-lite` 体积：`lite` = **848.7 KiB (`869,104 B`, `-32.3 KiB`, `<= 855 KiB`)**、`full` = **2.29 MiB (`2,404,384 B`, `-16.2 KiB`, `<= 2.64 MiB`)**。
+
+## `v3.5.33` — 冲刺 97 DSL 算子 + 规范化流水线格式化器 (`strath fmt`) + 234/234 双模式测试全绿
+- **新增 4 个高价值物理地貌与高山 GIS 算子（93 → 97 DSL 算子）**：
+  - **#94 `moraine`**（[`src/tectonics.rs`](./src/tectonics.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs)）：冰川终碛/侧碛弧垄沉积算子（`MoraineConfig`、`apply_moraine`），沿指定出口方位 `azimuth` 与高程带堆积内侧陡峭（proximal）、外侧平缓（distal）的非对称弧形冰碛垄（写入 `hf.sediment` 并适度软化 `hf.hardness`），天然衔接 `glacial_carve` 与 `cirque`，支持 `mask=<name>` 局部调制；解析单测验证弧形垄体显著抬升、内外非对称剖面与位级确定性。
+  - **#95 `salt_flat`**（[`src/tectonics.rs`](./src/tectonics.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs)）：内流盐沼/干盐湖 Playa 平坦化算子（`SaltFlatConfig`、`apply_salt_flat`），将低于阈值的闭塞干盐盆地沉积整平（写入 `hf.sediment`）并可选生成 Voronoi 多边形盐结晶脊微起伏，支持 `mask=<name>` 局部调制；解析单测验证盆地内部高程标准差收敛极低、外部高地完全零破坏。
+  - **#96 `scree`**（[`src/erosion.rs`](./src/erosion.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs)）：高山岩屑坡/倒石堆 Talus Apron 算子（`ScreeConfig`、`apply_scree`），识别坡度高于 `cliff_deg` 的陡崖并按重力休止角 `repose_deg`（默认 `34°`）向崖脚崩塌堆积岩屑裙边，自然平滑崖脚过渡，支持 `mask=<name>`；解析单测验证陡崖坡脚严格抬升、新堆积岩屑坡度收敛至休止角附近、平地严格零变化。
+  - **#97 `mask_snowline`**（[`src/mask.rs`](./src/mask.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs), [`src/wasm_api.rs`](./src/wasm_api.rs)）：地形气候雪线与积雪遮罩算子（`Hemisphere`、`SnowlineConfig`、`SnowlineField`、`compute_snowline`、`mask_snowline`），融合海拔雪线直减率、南北半球坡向太阳辐射偏移（`hemisphere=north|south`、`aspect_shift`）与陡崖雪崩吹蚀剔除（`max_slope`），输出 `[0, 1]` 连续积雪遮罩并透传 `snowline: {mean_snow, snow_covered_pct, effective_snowline_m}` 至 `wasm_api::generate_and_eval_json`；解析单测严格验证“高海拔背阴缓坡 > 同海拔阳坡 > 陡崖/低谷”且南半球阳坡方向精确反转；MCP `strath_list` 精确暴露 **97 个 DSL 算子**。
+- **规范化流水线格式化器（[`src/dsl.rs`](./src/dsl.rs), [`src/lib.rs`](./src/lib.rs), [`src/main.rs`](./src/main.rs), [`src/wasm_api.rs`](./src/wasm_api.rs)）**：
+  - 公开 `pub type StrathError = String;` 与 `pub fn format_pipeline_dsl(source: &str) -> Result<String, StrathError>`：完整保留 `#` 独立注释行与行尾注释、统一将 Windows CRLF (`\r\n`) 规范化为 LF (`\n`)、严格幂等（`fmt(fmt(s)) == fmt(s)`）、解析后 AST 与模拟输出完全一致，且对非法 DSL 返回可读错误零 Panic。
+  - 新增 CLI 子命令 `strath fmt <input.strath> [--check | --write]`（`--check` 存在差异返回非零退出码供 CI 门禁、`--write` 原地覆写，默认输出至 stdout）与 `wasm_api::strath_format_dsl_json(dsl)`；同步审计全仓零 `include_str!` CRLF 敏感断言。
+- **配套 `__DATA_CONST` 零损耗边界检查优化 & 全量门禁核验（>= 232 双模式测试）**：
+  - 将 `src/erosion.rs`（`erode_thermal_cpu`、`erode_wind_cpu`、`apply_coastal_erosion`、`apply_glacial_carve`、`apply_scree`）与 `src/tectonics.rs`（`apply_moraine`、`apply_salt_flat`）高频循环改为切片迭代与安全 `.get()`/`.get_mut()`，回收 1 个完整 16 KiB `__DATA_CONST` Mach-O 分页（`65,536 → 49,152 B`），在新增 4 大物理算子与完整格式化器后将 `lite` 严控在 **`864.9 KiB`**！
+  - `#![forbid(unsafe_code)]`：`0` `unsafe`、`0` 生产 `.unwrap()/.expect()`。
+  - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
+  - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**234/234**（189 单元测试 + 45 集成测试）全绿！
+  - 双档 `release-lite` 体积：`lite` = **864.9 KiB (`885,680 B`, `<= 875 KiB`)**、`full` = **2.31 MiB (`2,420,960 B`, `<= 2.38 MiB`)**。

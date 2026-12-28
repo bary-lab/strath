@@ -5670,6 +5670,170 @@ pub fn mask_ridges(hf: &HeightField, cfg: RidgesConfig) -> (MaskField, RidgesFie
     (mask, field)
 }
 
+/// Geographic hemisphere for topoclimatic solar-aspect snowline shift (`mask_snowline`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hemisphere {
+    North,
+    South,
+}
+
+impl Hemisphere {
+    pub fn from_str_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "north" | "n" | "northern" => Some(Self::North),
+            "south" | "s" | "southern" => Some(Self::South),
+            _ => None,
+        }
+    }
+}
+
+/// Configuration for topoclimatic snowline & snowpack mask (`mask_snowline`).
+#[derive(Debug, Clone, Copy)]
+pub struct SnowlineConfig {
+    /// Baseline snowline elevation in meters (default `1800.0`).
+    pub snowline_m: f32,
+    /// Smooth elevation transition band width in meters (default `250.0`).
+    pub transition_m: f32,
+    /// Aspect-driven solar shading snowline shift in ±meters (default `220.0`).
+    pub aspect_shift_m: f32,
+    /// Cliff slope angle in degrees above which snow sheds via wind/avalanche (default `48.0`).
+    pub max_slope_deg: f32,
+    /// Hemisphere controlling whether North (`North`) or South (`South`) slopes are shaded.
+    pub hemisphere: Hemisphere,
+}
+
+impl Default for SnowlineConfig {
+    fn default() -> Self {
+        Self {
+            snowline_m: 1800.0,
+            transition_m: 250.0,
+            aspect_shift_m: 220.0,
+            max_slope_deg: 48.0,
+            hemisphere: Hemisphere::North,
+        }
+    }
+}
+
+/// Topoclimatic snowpack field & summary telemetry produced by [`compute_snowline`].
+#[derive(Debug, Clone)]
+pub struct SnowlineField {
+    pub width: usize,
+    pub height: usize,
+    /// Continuous snow cover in `[0.0, 1.0]` per cell.
+    pub snow: Vec<f32>,
+    /// Percentage of cells with significant snow cover (`>= 0.5`).
+    pub snow_cover_pct: f32,
+    /// Mean snow cover across the terrain (`[0.0, 1.0]`).
+    pub mean_snow: f32,
+    /// Mean effective aspect-shifted snowline elevation in meters.
+    pub effective_snowline_m: f32,
+}
+
+/// Computes topoclimatic snowline & continuous `[0.0, 1.0]` snow cover fusing elevation lapse-rate,
+/// aspect solar-shading snowline depression (hemisphere-aware), and steep cliff avalanche shedding.
+#[inline(never)]
+pub fn compute_snowline(hf: &HeightField, cfg: SnowlineConfig) -> SnowlineField {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    if w < 2 || h < 2 {
+        return SnowlineField {
+            width: w,
+            height: h,
+            snow: vec![0.0; n],
+            snow_cover_pct: 0.0,
+            mean_snow: 0.0,
+            effective_snowline_m: cfg.snowline_m,
+        };
+    }
+
+    let cell_m = hf.cell_size_m().max(0.25);
+    let sea = hf.scale.sea_level_m;
+    let base_line = cfg.snowline_m;
+    let trans = cfg.transition_m.max(10.0);
+    let shift = cfg.aspect_shift_m.clamp(0.0, 1500.0);
+    let max_slope = cfg.max_slope_deg.clamp(15.0, 85.0);
+    let hemi_sign = match cfg.hemisphere {
+        Hemisphere::North => 1.0f32,
+        Hemisphere::South => -1.0f32,
+    };
+
+    let heights = hf.combined_heights();
+    let lake = &hf.lake[..n];
+    let mut snow = vec![0.0f32; n];
+    let mut snow_sum = 0.0f64;
+    let mut line_sum = 0.0f64;
+    let mut covered = 0usize;
+
+    let smooth = |e0: f32, e1: f32, x: f32| -> f32 {
+        let t = ((x - e0) / (e1 - e0).max(1e-6)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+
+    for y in 0..h {
+        let ym = y.saturating_sub(1);
+        let yp = (y + 1).min(h - 1);
+        let dy_m = ((yp - ym).max(1) as f32) * cell_m;
+        let ru = &heights[ym * w..(ym + 1) * w];
+        let rc = &heights[y * w..(y + 1) * w];
+        let rd = &heights[yp * w..(yp + 1) * w];
+        let lk = &lake[y * w..(y + 1) * w];
+        let out = &mut snow[y * w..(y + 1) * w];
+
+        for x in 0..w {
+            let z = rc[x];
+            if !z.is_finite() || z <= sea || lk[x] > 0.25 {
+                line_sum += base_line as f64;
+                continue;
+            }
+            let xm = x.saturating_sub(1);
+            let xp = (x + 1).min(w - 1);
+            let dx_m = ((xp - xm).max(1) as f32) * cell_m;
+            let gx = (rc[xp] - rc[xm]) / dx_m;
+            let gy = (rd[x] - ru[x]) / dy_m;
+            let grad = gx.hypot(gy);
+            let slope_deg = grad.atan().to_degrees();
+
+            // Compass: -y = North, +y = South; downslope vector = (-gx, -gy) => northness = gy / grad
+            let northness = if grad > 1e-5 { gy / grad } else { 0.0 };
+            let aspect_weight = (slope_deg / 12.0).clamp(0.0, 1.0);
+            let shadedness = hemi_sign * northness * aspect_weight;
+            let eff_line = base_line - shadedness * shift;
+            line_sum += eff_line as f64;
+
+            let elev_f = smooth(eff_line - 0.5 * trans, eff_line + 0.5 * trans, z);
+            let slope_f = 1.0 - smooth(max_slope - 10.0, max_slope + 8.0, slope_deg);
+            let val = (elev_f * slope_f).clamp(0.0, 1.0);
+            out[x] = val;
+            snow_sum += val as f64;
+            if val >= 0.5 {
+                covered += 1;
+            }
+        }
+    }
+
+    SnowlineField {
+        width: w,
+        height: h,
+        snow,
+        snow_cover_pct: (covered as f32 * 100.0) / n as f32,
+        mean_snow: (snow_sum / n as f64) as f32,
+        effective_snowline_m: (line_sum / n as f64) as f32,
+    }
+}
+
+/// Procedural selector computing a `[0.0, 1.0]` topoclimatic snowpack mask plus snowline metrics.
+#[inline(never)]
+pub fn mask_snowline(hf: &HeightField, cfg: SnowlineConfig) -> (MaskField, SnowlineField) {
+    let field = compute_snowline(hf, cfg);
+    let mask = MaskField {
+        width: field.width,
+        height: field.height,
+        values: field.snow.clone(),
+    };
+    (mask, field)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7874,5 +8038,73 @@ mod tests {
                 assert_eq!(v, 0.0);
             }
         }
+    }
+
+    #[test]
+    fn snowline_ranks_shaded_gentle_above_sunny_gentle_above_steep_cliff_and_low_valley() {
+        let scale = WorldScale {
+            world_size_m: 1280.0, // 65x65 => cell_m = 20m
+            max_elevation_m: 2600.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        // Symmetric E-W ridge along y = 32 (apex 2200m, gentle 20° slopes N and S -> tan 20° = 0.364 => 7.28m/cell)
+        let mut ridge = HeightField::new(65, 65, scale);
+        for y in 0..65 {
+            let dy = (y as isize - 32).abs() as f32;
+            let z = 2200.0 - dy * 7.28;
+            for x in 0..65 {
+                let i = ridge.idx(x, y);
+                ridge.bedrock[i] = z;
+            }
+        }
+
+        // At dy = 20 (y = 12 North-facing shaded, y = 52 South-facing sunny): z = 2054.4m (near snowline 2050m)
+        let cfg_n = SnowlineConfig {
+            snowline_m: 2050.0,
+            transition_m: 260.0,
+            aspect_shift_m: 200.0,
+            max_slope_deg: 48.0,
+            hemisphere: Hemisphere::North,
+        };
+        let (m_n, sf_n) = mask_snowline(&ridge, cfg_n);
+        let north_shaded = m_n.values[12 * 65 + 32];
+        let south_sunny = m_n.values[52 * 65 + 32];
+        assert!(
+            north_shaded > south_sunny + 0.35,
+            "Northern hemisphere shaded North slope ({north_shaded:.3}) must retain more snow than sunny South slope ({south_sunny:.3})"
+        );
+        assert!(sf_n.snow_cover_pct > 20.0 && sf_n.mean_snow > 0.2);
+
+        // Southern hemisphere flips aspect preference: South slope shaded > North slope sunny
+        let (m_s, _) = mask_snowline(
+            &ridge,
+            SnowlineConfig {
+                hemisphere: Hemisphere::South,
+                ..cfg_n
+            },
+        );
+        assert!(m_s.values[52 * 65 + 32] > m_s.values[12 * 65 + 32] + 0.35);
+
+        // Steep 62° high-elevation cliff (33x33 => cell_m = 40m; tan 62° * 40m = 75.2m/cell) sheds snow despite high elevation
+        let mut cliff = HeightField::new(33, 33, scale);
+        for y in 0..33 {
+            for x in 0..33 {
+                let i = cliff.idx(x, y);
+                cliff.bedrock[i] = 1100.0 + (y as f32) * 75.2; // center y=16 => 2303m, 62° slope
+            }
+        }
+        let sf_cliff = compute_snowline(&cliff, cfg_n);
+        let cliff_val = sf_cliff.snow[16 * 33 + 16];
+        assert!(
+            north_shaded > cliff_val + 0.5 && cliff_val < 0.05,
+            "steep 62° cliff ({cliff_val:.3}) must shed snow vs gentle shaded slope ({north_shaded:.3})"
+        );
+
+        // Low valley (1100m flat) has zero snow
+        let mut valley = HeightField::new(33, 33, scale);
+        valley.bedrock.fill(1100.0);
+        let sf_val = compute_snowline(&valley, cfg_n);
+        assert_eq!(sf_val.snow[16 * 33 + 16], 0.0);
     }
 }

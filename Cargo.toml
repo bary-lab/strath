@@ -1,6 +1,6 @@
 [package]
 name = "strath"
-version = "3.5.32"
+version = "3.5.33"
 edition = "2024"
 rust-version = "1.87"
 description = "AI-native pure Rust GPU hydraulic erosion terrain & open-world generator"

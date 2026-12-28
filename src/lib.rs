@@ -21,3 +21,5 @@ pub mod tectonics;
 pub mod tiling;
 pub mod volumetric;
 pub mod wasm_api;
+
+pub use dsl::{StrathError, format_pipeline_dsl};

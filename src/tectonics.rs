@@ -2749,6 +2749,286 @@ pub fn apply_atoll(hf: &mut HeightField, cfg: AtollConfig) {
     }
 }
 
+/// Configuration for glacial terminal & lateral moraine deposition (`moraine`).
+#[derive(Debug, Clone, Copy)]
+pub struct MoraineConfig {
+    /// Center X (`0..=1` normalized UV or meters if `> 1.0`; default `0.5`).
+    pub x: f32,
+    /// Center Y (`0..=1` normalized UV or meters if `> 1.0`; default `0.5`).
+    pub y: f32,
+    /// Glacier downstream exit azimuth in degrees (`0=N, 90=E, 180=S, 270=W`; default `0.0`).
+    pub azimuth_deg: f32,
+    /// Terminal moraine arc radius in meters (default `320.0`).
+    pub radius_m: f32,
+    /// Characteristic moraine ridge width in meters (default `70.0`).
+    pub width_m: f32,
+    /// Peak moraine crest height in meters (default `55.0`).
+    pub height_m: f32,
+    /// Cross-sectional asymmetry in `[0.0, 1.0]` (higher = steeper ice-contact inner face vs gentler distal outwash; default `0.65`).
+    pub asymmetry: f32,
+    /// Lateral moraine flank strength in `[0.0, 1.0]` extending upstream (default `0.55`).
+    pub lateral: f32,
+    pub seed: u32,
+}
+
+impl Default for MoraineConfig {
+    fn default() -> Self {
+        Self {
+            x: 0.5,
+            y: 0.5,
+            azimuth_deg: 0.0,
+            radius_m: 320.0,
+            width_m: 70.0,
+            height_m: 55.0,
+            asymmetry: 0.65,
+            lateral: 0.55,
+            seed: 42,
+        }
+    }
+}
+
+/// Deposits an asymmetric arc-shaped glacial terminal moraine with optional upstream lateral
+/// moraine arms into loose glacial till (`sediment`), naturally connecting with `cirque` & `glacial_carve`.
+#[inline(never)]
+pub fn apply_moraine(hf: &mut HeightField, cfg: MoraineConfig) {
+    let w = hf.width;
+    let h = hf.height;
+    if w < 3 || h < 3 || !cfg.radius_m.is_finite() || cfg.radius_m <= 1.0 || cfg.height_m <= 0.1 {
+        return;
+    }
+
+    let world = hf.scale.world_size_m.max(1.0);
+    let cell_m = hf.cell_size_m().max(0.25);
+    let to_m = |v: f32| if (0.0..=1.0).contains(&v) { v * world } else { v };
+    let cx = to_m(cfg.x);
+    let cy = to_m(cfg.y);
+    let radius = cfg.radius_m.clamp(cell_m * 2.0, world * 0.46);
+    let width = cfg.width_m.clamp(cell_m * 1.5, radius * 0.9);
+    let height = cfg.height_m.clamp(0.5, 600.0);
+    let asym = cfg.asymmetry.clamp(0.0, 1.0);
+    let lat_k = cfg.lateral.clamp(0.0, 1.0);
+
+    // Compass downstream vector: 0° = N (-y), 90° = E (+x)
+    let az = cfg.azimuth_deg.to_radians();
+    let fx = az.sin();
+    let fy = -az.cos();
+    let px = -fy;
+    let py = fx;
+
+    let w_in = width * (0.58 - 0.34 * asym).max(0.18);
+    let w_out = width * (0.58 + 0.62 * asym);
+    let ph1 = ((cfg.seed.wrapping_mul(1_664_525) & 0xFFFF) as f32 / 65_535.0) * std::f32::consts::TAU;
+    let ph2 = ((cfg.seed.wrapping_mul(2_269_547) & 0xFFFF) as f32 / 65_535.0) * std::f32::consts::TAU;
+    let max_reach = radius * 1.85 + w_out * 2.2;
+
+    let n = w * h;
+    let sed = &mut hf.sediment[..n];
+    let dep_f = &mut hf.deposition[..n];
+    let glac = &mut hf.glacial[..n];
+    let hard = &mut hf.hardness[..n];
+
+    for y in 0..h {
+        let dy = y as f32 * cell_m - cy;
+        if dy.abs() > max_reach {
+            continue;
+        }
+        let row_off = y * w;
+        let s_row = &mut sed[row_off..row_off + w];
+        let d_row = &mut dep_f[row_off..row_off + w];
+        let g_row = &mut glac[row_off..row_off + w];
+        let h_row = &mut hard[row_off..row_off + w];
+        for (x, (((sv, dv), gv), hv)) in s_row
+            .iter_mut()
+            .zip(d_row)
+            .zip(g_row)
+            .zip(h_row)
+            .enumerate()
+        {
+            let dx = x as f32 * cell_m - cx;
+            if dx.abs() > max_reach {
+                continue;
+            }
+            let along = dx * fx + dy * fy;
+            let perp = dx * px + dy * py;
+
+            let (dr, env, phase_ang) = if along >= 0.0 {
+                let r = along.hypot(perp);
+                let ang = perp.atan2(along);
+                let r_arc = radius * (1.0 + 0.035 * (3.0 * ang + ph1).sin());
+                (r - r_arc, 1.0, ang)
+            } else {
+                let back = -along;
+                if lat_k <= 1e-3 || back > radius * 1.55 {
+                    continue;
+                }
+                let taper = (1.0 - smoothstep(0.0, radius * 1.55, back)) * lat_k;
+                let r_lat = radius * (1.0 + 0.025 * (back / radius * 3.5 + ph1).sin());
+                (perp.abs() - r_lat, taper, back / radius)
+            };
+
+            let w_side = if dr < 0.0 { w_in } else { w_out };
+            let t = dr / w_side;
+            if t.abs() > 3.2 {
+                continue;
+            }
+            let prof = (-2.2 * t * t).exp();
+            let hummock = 0.90 + 0.10 * (5.0 * phase_ang + ph2).cos();
+            let dep = height * prof * env * hummock;
+            if dep <= 1e-4 {
+                continue;
+            }
+
+            *sv += dep;
+            *dv += dep;
+            *gv += dep * 0.5;
+            *hv = (*hv - 0.18 * prof * env).clamp(0.12, 0.98);
+        }
+    }
+}
+
+/// Configuration for endorheic evaporite salt flat / playa crust flattening (`salt_flat`).
+#[derive(Debug, Clone, Copy)]
+pub struct SaltFlatConfig {
+    /// Basin fill/crust elevation in meters (`None` = auto 20th percentile elevation).
+    pub level_m: Option<f32>,
+    /// Interior flattening strength in `[0.0, 1.0]` (default `0.96`).
+    pub flatness: f32,
+    /// Evaporite polygon cell diameter in meters (default `45.0`).
+    pub polygon_scale_m: f32,
+    /// Polygonal salt pressure-ridge micro-relief height in meters (`0.0` = mirror flat; default `0.35`).
+    pub ridge_height_m: f32,
+    /// Vertical shoreline transition blend band above `level_m` in meters (default `25.0`).
+    pub blend_m: f32,
+    pub seed: u32,
+}
+
+impl Default for SaltFlatConfig {
+    fn default() -> Self {
+        Self {
+            level_m: None,
+            flatness: 0.96,
+            polygon_scale_m: 45.0,
+            ridge_height_m: 0.35,
+            blend_m: 25.0,
+            seed: 42,
+        }
+    }
+}
+
+#[inline]
+fn cell_hash_2d(ix: i32, iy: i32, seed: u32) -> (f32, f32) {
+    let mut h = (ix as u32).wrapping_mul(374_761_393)
+        ^ (iy as u32).wrapping_mul(668_265_263)
+        ^ seed.wrapping_mul(2_246_822_519);
+    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+    let hx = ((h ^ (h >> 16)) & 0xFFFF) as f32 / 65_535.0;
+    let h2 = h.wrapping_mul(2_654_435_761);
+    let hy = ((h2 ^ (h2 >> 16)) & 0xFFFF) as f32 / 65_535.0;
+    (0.15 + 0.70 * hx, 0.15 + 0.70 * hy)
+}
+
+/// Flattens endorheic basins below `level_m` into an evaporite salt flat / dry playa with optional
+/// Voronoi polygonal pressure-ridge salt crusts, leaving external high terrain completely untouched.
+#[inline(never)]
+pub fn apply_salt_flat(hf: &mut HeightField, cfg: SaltFlatConfig) {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    if w < 2 || h < 2 {
+        return;
+    }
+
+    let heights = hf.combined_heights();
+    let level = match cfg.level_m {
+        Some(v) if v.is_finite() => v,
+        _ => {
+            let mut vals: Vec<f32> = heights.iter().copied().filter(|z| z.is_finite()).collect();
+            if vals.is_empty() {
+                return;
+            }
+            crate::parallel::sort_f32_asc(&mut vals);
+            vals[(vals.len() - 1) / 5]
+        }
+    };
+
+    let flat = cfg.flatness.clamp(0.0, 1.0);
+    let blend = cfg.blend_m.max(0.5);
+    let poly_scale = cfg.polygon_scale_m.max(hf.cell_size_m().max(0.5));
+    let ridge_h = cfg.ridge_height_m.clamp(0.0, 5.0);
+    let cell_m = hf.cell_size_m().max(0.25);
+
+    let bed = &mut hf.bedrock[..n];
+    let sed = &mut hf.sediment[..n];
+    let lake = &mut hf.lake[..n];
+    let hard = &mut hf.hardness[..n];
+
+    for y in 0..h {
+        let py = y as f32 * cell_m;
+        let row_off = y * w;
+        let h_row = &heights[row_off..row_off + w];
+        let b_row = &mut bed[row_off..row_off + w];
+        let s_row = &mut sed[row_off..row_off + w];
+        let l_row = &mut lake[row_off..row_off + w];
+        let hd_row = &mut hard[row_off..row_off + w];
+        for (x, ((((&z, bv), sv), lv), hdv)) in h_row
+            .iter()
+            .zip(b_row)
+            .zip(s_row)
+            .zip(l_row)
+            .zip(hd_row)
+            .enumerate()
+        {
+            if !z.is_finite() || z >= level + blend {
+                continue;
+            }
+            let t = 1.0 - smoothstep(level, level + blend, z);
+            if t <= 1e-5 {
+                continue;
+            }
+
+            let mut target_z = z + (level - z) * flat * t;
+            if ridge_h > 1e-5 {
+                let gx = (x as f32 * cell_m) / poly_scale;
+                let gy = py / poly_scale;
+                let cx = gx.floor() as i32;
+                let cy = gy.floor() as i32;
+                let mut d1 = f32::INFINITY;
+                let mut d2 = f32::INFINITY;
+                for oy in -1..=1 {
+                    for ox in -1..=1 {
+                        let (rx, ry) = cell_hash_2d(cx + ox, cy + oy, cfg.seed);
+                        let dx = (cx + ox) as f32 + rx - gx;
+                        let dy = (cy + oy) as f32 + ry - gy;
+                        let d = dx.hypot(dy);
+                        if d < d1 {
+                            d2 = d1;
+                            d1 = d;
+                        } else if d < d2 {
+                            d2 = d;
+                        }
+                    }
+                }
+                let edge = 1.0 - smoothstep(0.0, 0.16, (d2 - d1).max(0.0));
+                target_z += ridge_h * edge * t;
+            }
+
+            let delta = target_z - z;
+            if delta >= 0.0 {
+                *sv += delta;
+            } else {
+                let cut = -delta;
+                let from_sed = (*sv).min(cut);
+                *sv -= from_sed;
+                *bv -= cut - from_sed;
+            }
+            if z <= level {
+                *lv = 0.0;
+                *hdv = (*hdv + 0.15 * t).clamp(0.15, 0.95);
+            }
+        }
+    }
+}
+
 #[inline]
 pub fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
@@ -3715,5 +3995,138 @@ mod tests {
             .map(|x| closed.elevation(x, 32))
             .fold(f32::NEG_INFINITY, f32::max);
         assert!(closed_east > 8.0, "closed atoll East rim expected > 8m, got {closed_east:.2}m");
+    }
+
+    #[test]
+    fn moraine_deposits_asymmetric_terminal_arc_and_is_deterministic() {
+        let scale = WorldScale {
+            world_size_m: 1600.0, // 81x81 => cell_m = 20m
+            max_elevation_m: 1200.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let mut a = HeightField::new(81, 81, scale);
+        a.bedrock.fill(400.0);
+        let mut b = a.clone();
+
+        // Downstream exit faces North (0° = -y): crest at y = 40 - 320/20 = 24
+        let cfg = MoraineConfig {
+            x: 0.5,
+            y: 0.5,
+            azimuth_deg: 0.0,
+            radius_m: 320.0,
+            width_m: 80.0,
+            height_m: 60.0,
+            asymmetry: 0.75,
+            lateral: 0.6,
+            seed: 94,
+        };
+        apply_moraine(&mut a, cfg);
+        apply_moraine(&mut b, cfg);
+
+        assert_eq!(a.count_non_finite(), 0);
+        assert_eq!(a.sediment, b.sediment);
+        assert_eq!(a.bedrock, b.bedrock);
+
+        // Crest along North terminal arc (x=40, y=20..=28) rises strongly via sediment till
+        let mut peak_y = 24usize;
+        let mut peak_z = f32::NEG_INFINITY;
+        for y in 20..=28 {
+            let z = a.elevation(40, y);
+            if z > peak_z {
+                peak_z = z;
+                peak_y = y;
+            }
+        }
+        assert!(peak_z > 440.0, "moraine terminal crest expected > 440m, got {peak_z:.1}m");
+        assert!(a.sediment[a.idx(40, peak_y)] > 40.0);
+
+        // Asymmetric cross-section: proximal inner slope (y > peak_y) steeper than distal outer slope (y < peak_y)
+        let inner_drop = a.elevation(40, peak_y) - a.elevation(40, peak_y + 2);
+        let outer_drop = a.elevation(40, peak_y) - a.elevation(40, peak_y - 2);
+        assert!(
+            inner_drop > outer_drop + 4.0,
+            "proximal inner drop ({inner_drop:.2}m) must exceed distal outwash drop ({outer_drop:.2}m)"
+        );
+    }
+
+    #[test]
+    fn salt_flat_flattens_basin_interior_and_preserves_external_high_terrain() {
+        let scale = WorldScale {
+            world_size_m: 1280.0, // 65x65 => cell_m = 20m
+            max_elevation_m: 800.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let mut hf = HeightField::new(65, 65, scale);
+        for y in 0..65 {
+            for x in 0..65 {
+                let r = ((x as f32 - 32.0).hypot(y as f32 - 32.0)) * 20.0;
+                let ripple = 14.0 * (x as f32 * 0.4).sin() * (y as f32 * 0.35).cos();
+                let i = hf.idx(x, y);
+                hf.bedrock[i] = if r < 260.0 {
+                    160.0 + ripple
+                } else {
+                    160.0 + (r - 260.0) * 1.2
+                };
+            }
+        }
+        let before_rim = hf.elevation(2, 2);
+
+        apply_salt_flat(
+            &mut hf,
+            SaltFlatConfig {
+                level_m: Some(190.0),
+                flatness: 0.99,
+                polygon_scale_m: 50.0,
+                ridge_height_m: 0.0,
+                blend_m: 20.0,
+                seed: 95,
+            },
+        );
+        assert_eq!(hf.count_non_finite(), 0);
+        // External high terrain (r >> 260, z >> 210) must be strictly untouched
+        assert!((hf.elevation(2, 2) - before_rim).abs() < 1e-4);
+
+        // Basin interior (26..=38, 26..=38) must converge to near-zero std dev around level_m = 190m
+        let mut sum = 0.0f64;
+        let mut sq = 0.0f64;
+        let mut cnt = 0usize;
+        for y in 26..=38 {
+            for x in 26..=38 {
+                let z = hf.elevation(x, y) as f64;
+                sum += z;
+                sq += z * z;
+                cnt += 1;
+            }
+        }
+        let mean = sum / cnt as f64;
+        let std = (sq / cnt as f64 - mean * mean).max(0.0).sqrt();
+        assert!((mean - 190.0).abs() < 1.0, "playa mean expected ~190m, got {mean:.2}m");
+        assert!(std < 0.6, "playa interior std expected < 0.6m, got {std:.3}m");
+
+        // With polygonal salt ridges enabled, micro-relief stays strictly bounded by ridge_height_m
+        let mut poly = hf.clone();
+        apply_salt_flat(
+            &mut poly,
+            SaltFlatConfig {
+                level_m: Some(190.0),
+                flatness: 1.0,
+                polygon_scale_m: 60.0,
+                ridge_height_m: 0.45,
+                blend_m: 20.0,
+                seed: 95,
+            },
+        );
+        let mut p_min = f32::INFINITY;
+        let mut p_max = f32::NEG_INFINITY;
+        for y in 26..=38 {
+            for x in 26..=38 {
+                let z = poly.elevation(x, y);
+                p_min = p_min.min(z);
+                p_max = p_max.max(z);
+            }
+        }
+        assert!(p_max - p_min > 0.05 && p_max - p_min <= 0.50);
     }
 }
