@@ -582,3 +582,16 @@
   - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
   - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**151/151**（120 单元测试 + 31 集成测试）全绿，正式突破 **150+ 双模式测试里程碑**！
   - 双档 `release-lite` 体积：`lite` = **848.8 KiB (`869,120 B`, 较 `v3.5.19` 直降 `-32.4 KiB`, 远低于 `<= 868 KiB` 目标)**、`full` = **2.29 MiB (`2,404,544 B`, 较 `v3.5.19` 直降 `-32.4 KiB`, `<= 2.64 MiB`)**。
+
+## `v3.5.21` — Yokoyama 正/负地形开阔度 (`mask_openness`) & 差异风化盖岩台地 (`mesa_strata`，68 算子 · 155/155 测试)
+- **Yokoyama et al. (2002) 正/负地形开阔度 ([`src/mask.rs`](./src/mask.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs), [`src/wasm_api.rs`](./src/wasm_api.rs))**：
+  - 新增第 67 个 DSL 算子 `mask_openness`（`OpennessMode`、`OpennessConfig`、`OpennessField`、`compute_openness`、`mask_openness`）：沿 8/16 方位精确计算平均天顶角（正开阔度 $\Phi_L$）与平均天底角（负开阔度 $\Psi_L$），支持 `positive` / `negative` / `diff`（RRIM 凹凸对比）三种模式并透传 `mean_pos_deg`/`mean_neg_deg` 至 `wasm_api`。
+  - 解析单元测试验证水平无限平面 $\Phi_L \equiv 90.0^\circ$ 且 $\Psi_L \equiv 90.0^\circ$（误差 `< 1e-3`），凸起山脊顶严格满足 $\Phi_L > 90^\circ > \Psi_L$，凹陷 V 形谷底严格满足 $\Psi_L > 90^\circ > \Phi_L$。
+- **差异风化沉积岩层台地/单面山盖岩算子 ([`src/tectonics.rs`](./src/tectonics.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs))**：
+  - 新增第 68 个 DSL 算子 `mesa_strata`（`MesaStrataConfig`、`apply_mesa_strata`）：采用 $C^\infty$ 单调阶梯传递函数将连续斜坡塑造成交替的硬质砂岩垂直悬崖与平坦台面（同步按岩性抗侵蚀性写入 `hardness` 层），支持 `dip_x`/`dip_y` 地层倾角生成倾斜单面山 Cuesta 地貌与 `mask=<name>` 局部调制；MCP `strath_list` 精确暴露 **68 算子**。
+  - 解析单元测试验证对均匀线性斜坡施加 `mesa_strata` 后坡度直方图形成清晰双峰分布（平缓台面 `< 12°` 与垂直崖壁 `> 35°` 均远多于中间过渡带）且零 `NaN`。
+- **全栈三目标验证、安全审计与体积核验**：
+  - `#![forbid(unsafe_code)]`：`0` `unsafe`、`0` 生产 `.unwrap()/.expect()`。
+  - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
+  - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**155/155**（123 单元测试 + 32 集成测试）全绿！
+  - 双档 `release-lite` 体积：`lite` = **865.0 KiB (`885,712 B`, `<= 900 KiB`)**、`full` = **2.29 MiB (`2,404,576 B`, 仅增 `+32 B`, `<= 2.64 MiB`)**。

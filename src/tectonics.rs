@@ -1387,6 +1387,131 @@ pub fn apply_sand_dunes(hf: &mut HeightField, cfg: SandDunesConfig) {
     }
 }
 
+/// Configuration for Differential-Weathering Mesa & Canyon Caprock Strata (`mesa_strata`).
+#[derive(Debug, Clone, Copy)]
+pub struct MesaStrataConfig {
+    /// Number of alternating sandstone-caprock / shale-slope strata bands across relief (default `5`).
+    pub layers: u32,
+    /// Caprock bench & vertical cliff prominence in `[0.05, 1.0]` (default `0.75`).
+    pub caprock: f32,
+    /// Cliff-wall sigmoid steepness (`>= 1.0`, default `4.0`).
+    pub sharpness: f32,
+    /// Geological bedding dip slope along +X in m/m (`0.0` = horizontal mesa, non-zero = tilted cuesta).
+    pub dip_x: f32,
+    /// Geological bedding dip slope along +Y in m/m.
+    pub dip_y: f32,
+    /// Deterministic bedding-plane undulation seed (`0` = pure geometric strata, default `42`).
+    pub seed: u32,
+}
+
+impl Default for MesaStrataConfig {
+    fn default() -> Self {
+        Self {
+            layers: 5,
+            caprock: 0.75,
+            sharpness: 4.0,
+            dip_x: 0.0,
+            dip_y: 0.0,
+            seed: 42,
+        }
+    }
+}
+
+/// Applies Grand Canyon / Monument Valley differential-weathering sedimentary rock strata:
+/// transforms continuous slopes into alternating flat resistant caprock benches, crisp vertical
+/// sandstone cliffs, and soft shale talus aprons (updating `bedrock` and `hardness` layers),
+/// with optional stratigraphic dip `(dip_x, dip_y)` for asymmetrical cuesta escarpments.
+#[inline(never)]
+pub fn apply_mesa_strata(hf: &mut HeightField, cfg: MesaStrataConfig) {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    if w < 2 || h < 2 {
+        return;
+    }
+
+    let (lo, hi) = hf.elevation_range();
+    let span = hi - lo;
+    if span < 1.0 {
+        return;
+    }
+
+    let layers = cfg.layers.clamp(1, 32) as f32;
+    let cap = cfg.caprock.clamp(0.05, 1.0);
+    let ks = cfg.sharpness.clamp(1.0, 16.0) * 2.4;
+    let dip_x = cfg.dip_x.clamp(-0.5, 0.5);
+    let dip_y = cfg.dip_y.clamp(-0.5, 0.5);
+    let world = hf.scale.world_size_m.max(1.0);
+    let cell_m = hf.cell_size_m().max(0.25);
+    let cx = world * 0.5;
+    let cy = world * 0.5;
+    let inv_w = 1.0 / (w - 1).max(1) as f32;
+    let inv_h = 1.0 / (h - 1).max(1) as f32;
+
+    // Exact C-infinity monotonic caprock transfer on [0, 1]: flat bench [0..0.5], steep cliff around 0.62
+    let c0 = 0.62f32;
+    let t_lo = (-ks * c0).tanh();
+    let t_hi = (ks * (1.0 - c0)).tanh();
+    let inv_t = 1.0 / (t_hi - t_lo).max(1e-5);
+    let bed_amp = if cfg.seed == 0 {
+        0.0
+    } else {
+        (span / layers) * 0.06
+    };
+    let bed_p = FractalParams {
+        freq: 1.8,
+        octaves: 3,
+        lacunarity: 2.0,
+        gain: 0.45,
+        seed: cfg.seed.wrapping_add(911),
+        tileable: hf.scale.tileable,
+    };
+
+    let heights = hf.combined_heights();
+    let mut new_h = vec![0.0f32; n];
+    let mut new_hard = vec![0.5f32; n];
+
+    for y in 0..h {
+        let wy = y as f32 * cell_m;
+        let vn = y as f32 * inv_h;
+        for x in 0..w {
+            let i = y * w + x;
+            let z = heights[i];
+            if !z.is_finite() {
+                new_h[i] = lo;
+                new_hard[i] = hf.hardness[i];
+                continue;
+            }
+            let wx = x as f32 * cell_m;
+            let dip_off = dip_x * (wx - cx) + dip_y * (wy - cy);
+            let bed_off = if bed_amp > 0.0 {
+                fbm(x as f32 * inv_w, vn, bed_p) * bed_amp
+            } else {
+                0.0
+            };
+            let z_s = z - dip_off + bed_off;
+            let s = ((z_s - lo) / span) * layers;
+            let k = s.floor();
+            let f = (s - k).clamp(0.0, 1.0);
+            let stepped = (((ks * (f - c0)).tanh() - t_lo) * inv_t).clamp(0.0, 1.0);
+            let f_out = f * (1.0 - cap) + stepped * cap;
+
+            // Derivative of stepped curve encodes rock resistance: cliffs = hard caprock, benches = softer shale
+            let sech = 1.0 / (ks * (f - c0)).cosh();
+            let cliff_fac = (sech * sech).clamp(0.0, 1.0);
+            new_hard[i] = (0.28 + 0.64 * cliff_fac).clamp(0.15, 0.96);
+
+            let z_s_new = lo + ((k + f_out) / layers) * span;
+            new_h[i] = z_s_new + dip_off - bed_off;
+        }
+    }
+
+    for ((bed, &nh), &oh) in hf.bedrock.iter_mut().zip(new_h.iter()).zip(heights.iter()) {
+        *bed += nh - oh;
+    }
+    hf.hardness.copy_from_slice(&new_hard);
+}
+
 #[inline]
 pub fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
@@ -1640,6 +1765,65 @@ mod tests {
         assert!(
             e_slip > e_stoss * 1.8,
             "reversed east-wind leeward slip ({e_slip:.3}) must flip direction and exceed stoss ({e_stoss:.3}) by >1.8x"
+        );
+    }
+
+    #[test]
+    fn mesa_strata_turns_uniform_ramp_into_bimodal_bench_and_cliff_slopes() {
+        // Uniform linear ramp at ~21.8° slope (0.40 m/m): 100% cells start in [20°, 24°]
+        let scale = WorldScale {
+            world_size_m: 1280.0, // 129x129 => cell_m = 10m
+            max_elevation_m: 800.0,
+            sea_level_m: -50.0,
+            tileable: false,
+        };
+        let mut hf = HeightField::new(129, 129, scale);
+        for y in 0..129 {
+            for x in 0..129 {
+                let i = hf.idx(x, y);
+                hf.bedrock[i] = 40.0 + (x as f32) * 4.0; // 40m -> 552m (0.40 m/m => 21.80°)
+            }
+        }
+
+        apply_mesa_strata(
+            &mut hf,
+            MesaStrataConfig {
+                layers: 5,
+                caprock: 0.78,
+                sharpness: 4.0,
+                dip_x: 0.0,
+                dip_y: 0.0,
+                seed: 0,
+            },
+        );
+        assert_eq!(hf.count_non_finite(), 0);
+
+        let mut flat_bench = 0usize; // < 12°
+        let mut mid_band = 0usize; // 18°..26° (original ramp slope band)
+        let mut steep_cliff = 0usize; // > 35°
+        let mut total = 0usize;
+        for x in 8..120 {
+            let deg = hf.slope_rad(x, 64).to_degrees();
+            total += 1;
+            if deg < 12.0 {
+                flat_bench += 1;
+            } else if (18.0..=26.0).contains(&deg) {
+                mid_band += 1;
+            } else if deg > 35.0 {
+                steep_cliff += 1;
+            }
+        }
+        assert!(
+            flat_bench > total / 3,
+            "expected prominent flat caprock benches (<12°), got {flat_bench}/{total}"
+        );
+        assert!(
+            steep_cliff > total / 10,
+            "expected prominent vertical sandstone cliffs (>35°), got {steep_cliff}/{total}"
+        );
+        assert!(
+            mid_band < flat_bench && mid_band < steep_cliff,
+            "expected bimodal slope distribution with trough in mid band: flat={flat_bench}, mid={mid_band}, cliff={steep_cliff}"
         );
     }
 }

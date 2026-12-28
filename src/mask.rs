@@ -3076,6 +3076,207 @@ pub fn mask_svf(hf: &HeightField, cfg: SvfConfig) -> (MaskField, SvfField) {
     (mask, field)
 }
 
+/// Output mode for Yokoyama et al. (2002) Topographic Openness (`mask_openness`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpennessMode {
+    /// Positive openness $\Phi_L$ (mean zenith angle: highlights ridges, crater rims & convex crests).
+    Positive,
+    /// Negative openness $\Psi_L$ (mean nadir angle: highlights gullies, faults & incised canyons).
+    Negative,
+    /// Differential openness $\Phi_L - \Psi_L$ (convexity vs concavity RRIM contrast).
+    Diff,
+}
+
+impl OpennessMode {
+    pub fn from_str_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "positive" | "pos" | "phi" => Some(Self::Positive),
+            "negative" | "neg" | "psi" => Some(Self::Negative),
+            "diff" | "delta" | "both" => Some(Self::Diff),
+            _ => None,
+        }
+    }
+}
+
+/// Configuration for Yokoyama et al. (2002) Positive & Negative Topographic Openness (`mask_openness`).
+#[derive(Debug, Clone, Copy)]
+pub struct OpennessConfig {
+    /// Output mask mode (`Positive`, `Negative`, or `Diff`).
+    pub mode: OpennessMode,
+    /// Maximum horizon lookup radius $L$ in meters (default `200.0`).
+    pub radius_m: f32,
+    /// Number of compass azimuth directions (`4..=32`, default `8`).
+    pub azimuths: usize,
+}
+
+impl Default for OpennessConfig {
+    fn default() -> Self {
+        Self {
+            mode: OpennessMode::Positive,
+            radius_m: 200.0,
+            azimuths: 8,
+        }
+    }
+}
+
+/// Yokoyama et al. (2002) Positive ($\Phi_L$) and Negative ($\Psi_L$) Topographic Openness field.
+#[derive(Debug, Clone)]
+pub struct OpennessField {
+    pub width: usize,
+    pub height: usize,
+    /// Positive openness $\Phi_L = 90^\circ - \overline{\beta}_{D,L}$ in degrees per cell.
+    pub pos_deg: Vec<f32>,
+    /// Negative openness $\Psi_L = 90^\circ + \overline{\delta}_{D,L}$ in degrees per cell.
+    pub neg_deg: Vec<f32>,
+    /// Spatial mean positive openness in degrees (`90.0°` on flat plane).
+    pub mean_pos_deg: f32,
+    /// Spatial mean negative openness in degrees (`90.0°` on flat plane).
+    pub mean_neg_deg: f32,
+}
+
+/// Computes Yokoyama et al. (2002) Positive ($\Phi_L$, mean zenith angle) and Negative ($\Psi_L$,
+/// mean nadir angle) Topographic Openness across `azimuths` directions up to `radius_m`.
+#[inline(never)]
+pub fn compute_openness(hf: &HeightField, cfg: OpennessConfig) -> OpennessField {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    if w < 2 || h < 2 {
+        return OpennessField {
+            width: w,
+            height: h,
+            pos_deg: vec![90.0; n],
+            neg_deg: vec![90.0; n],
+            mean_pos_deg: 90.0,
+            mean_neg_deg: 90.0,
+        };
+    }
+
+    let n_az = cfg.azimuths.clamp(4, 32);
+    let cell_m = hf.cell_size_m().max(0.25);
+    let radius_m = cfg.radius_m.clamp(cell_m, hf.scale.world_size_m.max(cell_m));
+    let max_cells = (radius_m / cell_m).max(1.0);
+
+    let dirs: Vec<[f32; 2]> = (0..n_az)
+        .map(|k| {
+            let ang = (k as f32 / n_az as f32) * std::f32::consts::TAU;
+            [ang.cos(), ang.sin()]
+        })
+        .collect();
+    let mut steps: Vec<f32> = Vec::with_capacity(28);
+    let mut s = 1.0f32;
+    while s <= max_cells {
+        steps.push(s);
+        s += (s * 0.28).max(1.0);
+    }
+    if steps.last().copied().unwrap_or(0.0) < max_cells {
+        steps.push(max_cells);
+    }
+
+    let raw_h = hf.combined_heights();
+    let heights: Vec<f32> = raw_h
+        .iter()
+        .map(|&z| if z.is_finite() { z } else { 0.0 })
+        .collect();
+
+    let mut pairs = vec![[90.0f32; 2]; n];
+    let max_xf = (w - 1) as f32;
+    let max_yf = (h - 1) as f32;
+    let dirs_ref = &dirs;
+    let steps_ref = &steps;
+
+    par_for_each_row_mut(&mut pairs, w, |y, row| {
+        for (x, dst) in row.iter_mut().enumerate() {
+            let h0 = heights[y * w + x];
+            let mut phi_sum = 0.0f32;
+            let mut psi_sum = 0.0f32;
+            let mut valid = 0u32;
+
+            for &[dx, dy] in dirs_ref {
+                let mut max_tan = f32::NEG_INFINITY;
+                let mut min_tan = f32::INFINITY;
+                for &sc in steps_ref {
+                    let fx = x as f32 + dx * sc;
+                    let fy = y as f32 + dy * sc;
+                    if fx < 0.0 || fy < 0.0 || fx > max_xf || fy > max_yf {
+                        break;
+                    }
+                    let x0 = (fx.floor() as usize).min(w - 1);
+                    let y0 = (fy.floor() as usize).min(h - 1);
+                    let x1 = (x0 + 1).min(w - 1);
+                    let y1 = (y0 + 1).min(h - 1);
+                    let tx = fx - x0 as f32;
+                    let ty = fy - y0 as f32;
+                    let hs = heights[y0 * w + x0] * (1.0 - tx) * (1.0 - ty)
+                        + heights[y0 * w + x1] * tx * (1.0 - ty)
+                        + heights[y1 * w + x0] * (1.0 - tx) * ty
+                        + heights[y1 * w + x1] * tx * ty;
+                    let t = (hs - h0) / (sc * cell_m);
+                    if t > max_tan {
+                        max_tan = t;
+                    }
+                    if t < min_tan {
+                        min_tan = t;
+                    }
+                }
+                if max_tan.is_finite() && min_tan.is_finite() {
+                    phi_sum += 90.0 - max_tan.atan().to_degrees();
+                    psi_sum += 90.0 + min_tan.atan().to_degrees();
+                    valid += 1;
+                }
+            }
+            if valid > 0 {
+                let inv = 1.0 / valid as f32;
+                *dst = [phi_sum * inv, psi_sum * inv];
+            } else {
+                *dst = [90.0, 90.0];
+            }
+        }
+    });
+
+    let mut pos_deg = Vec::with_capacity(n);
+    let mut neg_deg = Vec::with_capacity(n);
+    let mut pos_sum = 0.0f64;
+    let mut neg_sum = 0.0f64;
+    for [p, q] in pairs {
+        pos_deg.push(p);
+        neg_deg.push(q);
+        pos_sum += p as f64;
+        neg_sum += q as f64;
+    }
+
+    OpennessField {
+        width: w,
+        height: h,
+        pos_deg,
+        neg_deg,
+        mean_pos_deg: (pos_sum / n as f64) as f32,
+        mean_neg_deg: (neg_sum / n as f64) as f32,
+    }
+}
+
+/// Procedural selector computing a normalized `[0.0, 1.0]` Yokoyama (2002) Topographic Openness
+/// mask (`Positive`, `Negative`, or `Diff`) plus physical mean zenith/nadir angle metrics.
+pub fn mask_openness(hf: &HeightField, cfg: OpennessConfig) -> (MaskField, OpennessField) {
+    let field = compute_openness(hf, cfg);
+    let values: Vec<f32> = field
+        .pos_deg
+        .iter()
+        .zip(field.neg_deg.iter())
+        .map(|(&p, &q)| match cfg.mode {
+            OpennessMode::Positive => ((p - 45.0) / 90.0).clamp(0.0, 1.0),
+            OpennessMode::Negative => ((q - 45.0) / 90.0).clamp(0.0, 1.0),
+            OpennessMode::Diff => (0.5 + (p - q) / 120.0).clamp(0.0, 1.0),
+        })
+        .collect();
+    let mask = MaskField {
+        width: field.width,
+        height: field.height,
+        values,
+    };
+    (mask, field)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4123,5 +4324,61 @@ mod tests {
         let n = s16.svf[27 * 65 + 32];
         let s = s16.svf[37 * 65 + 32];
         assert!((e - w).abs() < 1e-3 && (n - s).abs() < 1e-3 && (e - n).abs() < 1e-3);
+    }
+
+    #[test]
+    fn yokoyama_openness_is_90_on_flat_and_separates_convex_ridge_vs_concave_valley() {
+        let scale = WorldScale {
+            world_size_m: 1280.0, // 65x65 => cell_m = 20m
+            max_elevation_m: 800.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        // 1. Flat horizontal plane => Phi_L == 90.0° and Psi_L == 90.0° (error < 1e-3)
+        let mut flat = HeightField::new(65, 65, scale);
+        flat.bedrock.fill(200.0);
+        let f_op = compute_openness(&flat, OpennessConfig::default());
+        assert!((f_op.pos_deg[32 * 65 + 32] - 90.0).abs() < 1e-3);
+        assert!((f_op.neg_deg[32 * 65 + 32] - 90.0).abs() < 1e-3);
+        assert!((f_op.mean_pos_deg - 90.0).abs() < 1e-3);
+        assert!((f_op.mean_neg_deg - 90.0).abs() < 1e-3);
+
+        // 2. Convex ridge crest along x = 20 & concave V-valley trough along x = 44
+        let mut terrain = HeightField::new(65, 65, scale);
+        terrain.bedrock.fill(250.0);
+        for y in 0..65 {
+            for x in 0..65 {
+                let dx_r = (x as f32 - 20.0).abs() * 20.0;
+                let dx_v = (x as f32 - 44.0).abs() * 20.0;
+                let i = terrain.idx(x, y);
+                if dx_r < 160.0 {
+                    terrain.bedrock[i] += 120.0 * (1.0 - dx_r / 160.0);
+                }
+                if dx_v < 160.0 {
+                    terrain.bedrock[i] -= 120.0 * (1.0 - dx_v / 160.0);
+                }
+            }
+        }
+        let (m_diff, op) = mask_openness(
+            &terrain,
+            OpennessConfig {
+                mode: OpennessMode::Diff,
+                radius_m: 160.0,
+                azimuths: 8,
+            },
+        );
+        let ridge_phi = op.pos_deg[32 * 65 + 20];
+        let ridge_psi = op.neg_deg[32 * 65 + 20];
+        let val_phi = op.pos_deg[32 * 65 + 44];
+        let val_psi = op.neg_deg[32 * 65 + 44];
+        assert!(
+            ridge_phi > 95.0 && ridge_psi < 85.0,
+            "convex ridge must satisfy Phi ({ridge_phi:.2}°) > 90° > Psi ({ridge_psi:.2}°)"
+        );
+        assert!(
+            val_psi > 95.0 && val_phi < 85.0,
+            "concave valley must satisfy Psi ({val_psi:.2}°) > 90° > Phi ({val_phi:.2}°)"
+        );
+        assert!(m_diff.values[32 * 65 + 20] > 0.65 && m_diff.values[32 * 65 + 44] < 0.35);
     }
 }

@@ -35,22 +35,23 @@ use crate::level::{
 };
 use crate::mask::{
     CurvatureMode, FloodConfig, FloodField, FloodMode, GeomorphonConfig, InsolationConfig,
-    InsolationField, LandslideConfig, MaskCombineOp, MaskRegister, RusleConfig, RusleField,
-    SnowDriftConfig, SolarSeason, SvfConfig, SvfField, TpiConfig, TpiField, TpiMode, TwiConfig,
-    TwiField, ViewshedConfig, WildfireConfig, WildfireField, WindExposureConfig, WindExposureField,
-    apply_hardness_mask, mask_blur, mask_cavity, mask_combine, mask_curvature, mask_flood,
-    mask_flow, mask_height, mask_insolation_with_config, mask_landform, mask_landslide,
-    mask_slope, mask_snow_drift, mask_soil_erosion, mask_svf, mask_tpi, mask_twi, mask_viewshed,
+    InsolationField, LandslideConfig, MaskCombineOp, MaskRegister, OpennessConfig, OpennessField,
+    OpennessMode, RusleConfig, RusleField, SnowDriftConfig, SolarSeason, SvfConfig, SvfField,
+    TpiConfig, TpiField, TpiMode, TwiConfig, TwiField, ViewshedConfig, WildfireConfig,
+    WildfireField, WindExposureConfig, WindExposureField, apply_hardness_mask, mask_blur,
+    mask_cavity, mask_combine, mask_curvature, mask_flood, mask_flow, mask_height,
+    mask_insolation_with_config, mask_landform, mask_landslide, mask_openness, mask_slope,
+    mask_snow_drift, mask_soil_erosion, mask_svf, mask_tpi, mask_twi, mask_viewshed,
     mask_watershed, mask_wildfire, mask_wind_exposure,
 };
 use crate::noise::FractalParams;
 use crate::tectonics::{
-    BlendMode, CanyonMeanderConfig, KarstConfig, LochConfig, SandDunesConfig, StrataConfig,
-    StratovolcanoConfig, TectonicConfig, VolcanoConfig, apply_canyon_meander,
+    BlendMode, CanyonMeanderConfig, KarstConfig, LochConfig, MesaStrataConfig, SandDunesConfig,
+    StrataConfig, StratovolcanoConfig, TectonicConfig, VolcanoConfig, apply_canyon_meander,
     apply_canyon_river_ribbon, apply_domain_warp, apply_fbm, apply_glacial_valley,
-    apply_highland_escarpment, apply_island_archipelago, apply_karst_dissolve, apply_ridged,
-    apply_river_or_loch_basin, apply_sand_dunes, apply_strata_terrace, apply_stratovolcano,
-    apply_swiss, apply_tectonic_voronoi, apply_volcano_caldera,
+    apply_highland_escarpment, apply_island_archipelago, apply_karst_dissolve, apply_mesa_strata,
+    apply_ridged, apply_river_or_loch_basin, apply_sand_dunes, apply_strata_terrace,
+    apply_stratovolcano, apply_swiss, apply_tectonic_voronoi, apply_volcano_caldera,
 };
 use crate::volumetric::{ArchConfig, CaveConfig, OverhangCliffConfig, VolumetricFeature};
 use std::collections::HashMap;
@@ -131,6 +132,8 @@ pub struct TerrainPackage {
     pub rusle: Option<RusleField>,
     /// Optional Zakšek (2011) Sky-View Factor (`mask_svf`) physical openness metrics.
     pub svf: Option<SvfField>,
+    /// Optional Yokoyama (2002) Positive/Negative Topographic Openness (`mask_openness`) metrics.
+    pub openness: Option<OpennessField>,
     pub theme: BiomeTheme,
     pub backend_name: String,
     pub used_gpu: bool,
@@ -503,6 +506,7 @@ pub fn execute_pipeline(
     let mut wildfire: Option<WildfireField> = None;
     let mut rusle: Option<RusleField> = None;
     let mut svf: Option<SvfField> = None;
+    let mut openness: Option<OpennessField> = None;
     let mut used_gpu = false;
     let mut stage_timings_ms = Vec::new();
 
@@ -647,6 +651,7 @@ pub fn execute_pipeline(
                 | "warp"
                 | "tectonic"
                 | "strata"
+                | "mesa_strata"
                 | "volcano"
                 | "stratovolcano"
                 | "canyon"
@@ -902,6 +907,24 @@ pub fn execute_pipeline(
                 let (m, sfield) = mask_svf(&hf, cfg);
                 masks.insert(out_name, m);
                 svf = Some(sfield);
+            }
+            "mask_openness" => {
+                let out_name = arg_out(&st.args, "openness_mask");
+                let d = OpennessConfig::default();
+                let mode = match st.args.get("mode") {
+                    None => d.mode,
+                    Some(ms) => OpennessMode::from_str_name(ms).ok_or_else(|| {
+                        format!("unknown mask_openness mode `{ms}` (expected positive|negative|diff)")
+                    })?,
+                };
+                let cfg = OpennessConfig {
+                    mode,
+                    radius_m: get_f32(&st.args, "radius", d.radius_m),
+                    azimuths: get_usize(&st.args, "azimuths", d.azimuths),
+                };
+                let (m, ofield) = mask_openness(&hf, cfg);
+                masks.insert(out_name, m);
+                openness = Some(ofield);
             }
             "mask_combine" => {
                 let a_name = st
@@ -1691,6 +1714,18 @@ pub fn execute_pipeline(
                 };
                 apply_sand_dunes(&mut hf, cfg);
             }
+            "mesa_strata" => {
+                let d = MesaStrataConfig::default();
+                let cfg = MesaStrataConfig {
+                    layers: get_u32(&st.args, "layers", d.layers),
+                    caprock: get_f32(&st.args, "caprock", d.caprock),
+                    sharpness: get_f32(&st.args, "sharpness", d.sharpness),
+                    dip_x: get_f32(&st.args, "dip_x", d.dip_x),
+                    dip_y: get_f32(&st.args, "dip_y", d.dip_y),
+                    seed: stage_seed,
+                };
+                apply_mesa_strata(&mut hf, cfg);
+            }
             other => {
                 return Err(format!("unknown DSL stage `{other}`"));
             }
@@ -1744,6 +1779,7 @@ pub fn execute_pipeline(
         wildfire,
         rusle,
         svf,
+        openness,
         theme,
         backend_name: format!("{} ({})", dev.name, dev.backend),
         used_gpu,
@@ -1923,6 +1959,7 @@ pub fn inspect_pipeline(pipeline: &Pipeline, res_override: Option<usize>) -> Pip
             "mask_wildfire" => Some("fire_mask"),
             "mask_soil_erosion" => Some("rusle_mask"),
             "mask_svf" => Some("svf_mask"),
+            "mask_openness" => Some("openness_mask"),
             _ => None,
         };
         if let Some(def_out) = default_mask_out {

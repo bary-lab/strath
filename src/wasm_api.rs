@@ -101,6 +101,13 @@ pub fn generate_and_eval_json(
         ),
         None => "null".to_string(),
     };
+    let openness_json = match &pkg.openness {
+        Some(o) => format!(
+            "{{\"mean_pos_deg\":{:.3},\"mean_neg_deg\":{:.3}}}",
+            o.mean_pos_deg, o.mean_neg_deg
+        ),
+        None => "null".to_string(),
+    };
     let pads_json: Vec<String> = pkg
         .graded_pads
         .iter()
@@ -166,6 +173,7 @@ pub fn generate_and_eval_json(
             "  \"wildfire\": {},\n",
             "  \"rusle\": {},\n",
             "  \"svf\": {},\n",
+            "  \"openness\": {},\n",
             "  \"eval\": {}\n",
             "}}"
         ),
@@ -192,6 +200,7 @@ pub fn generate_and_eval_json(
         wildfire_json,
         rusle_json,
         svf_json,
+        openness_json,
         eval.to_json()
     ))
 }
@@ -735,5 +744,23 @@ world res=64 size=1280 max_h=800 sea=0 seed=70
             .and_then(JsonVal::as_array)
             .expect("stages array must exist");
         assert!(stages.len() >= 3);
+    }
+
+    #[test]
+    fn wasm_api_supports_yokoyama_openness_and_mesa_strata() {
+        let dsl = "\
+world res=64 size=1280 max_h=800 sea=0 seed=71
+| ridged freq=1.4 oct=4 amp=700 mode=replace
+| mesa_strata layers=5 caprock=0.75 sharpness=4.0 dip_x=0.04 dip_y=0.0 seed=71
+| mask_openness mode=diff radius=180 azimuths=8 out=openness_mask
+| hydro fill_lakes=false
+| biome theme=canyon
+";
+        let out = generate_and_eval_json(dsl, 64, None).unwrap();
+        let parsed = parse_json(&out).unwrap();
+        let op = parsed.get("openness").expect("openness telemetry must exist");
+        let mp = op.get("mean_pos_deg").and_then(JsonVal::as_f64).unwrap_or(0.0);
+        let mn = op.get("mean_neg_deg").and_then(JsonVal::as_f64).unwrap_or(0.0);
+        assert!(mp > 45.0 && mp < 135.0 && mn > 45.0 && mn < 135.0);
     }
 }

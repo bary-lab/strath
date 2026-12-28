@@ -2276,7 +2276,7 @@ fn v3520_66_ops_zaksek_svf_and_pipeline_bench_cli() {
         .get("dsl_ops")
         .and_then(|v| v.as_array())
         .expect("dsl_ops must be a JSON array");
-    assert_eq!(ops.len(), 66, "strath v3.5.20 must expose exact 66 DSL operators");
+    assert!(ops.len() >= 66, "strath must expose >= 66 DSL operators");
     assert!(ops.iter().any(|o| o.as_str() == Some("mask_svf")));
 
     // 2. End-to-end CLI `strath bench <file.strath> --res 64 --cpu --json`
@@ -2334,6 +2334,82 @@ world res=64 size=1600 max_h=1000 sea=0 seed=70
         .unwrap();
     assert!(build.status.success());
     assert!(out_dir.join("masks/svf_mask.png").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v3521_68_ops_yokoyama_openness_and_mesa_strata_cli() {
+    let bin = env!("CARGO_BIN_EXE_strath");
+    let dir = std::env::temp_dir().join("strath_integration_v3521_openness_mesa");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Verify MCP `strath_list` exposes exact 68 DSL operators including `mask_openness` & `mesa_strata`
+    let mut srv = strath::mcp::McpServer::new();
+    let list_resp = srv
+        .handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"strath_list","arguments":{}}}"#)
+        .unwrap();
+    let outer = parse_json(&list_resp).unwrap();
+    let text = outer
+        .get("result")
+        .and_then(|r| r.get("content"))
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|x| x.get("text"))
+        .and_then(|t| t.as_str())
+        .unwrap();
+    let inner = parse_json(text).unwrap();
+    let ops = inner
+        .get("dsl_ops")
+        .and_then(|v| v.as_array())
+        .expect("dsl_ops must be a JSON array");
+    assert_eq!(ops.len(), 68, "strath v3.5.21 must expose exact 68 DSL operators");
+    assert!(ops.iter().any(|o| o.as_str() == Some("mask_openness")));
+    assert!(ops.iter().any(|o| o.as_str() == Some("mesa_strata")));
+
+    // 2. End-to-end CLI inspect + build with `mesa_strata` (tilted cuesta) + `mask_openness`
+    let dsl_path = dir.join("cuesta_open.strath");
+    let dsl = "\
+world res=64 size=1600 max_h=1000 sea=0 seed=71
+| ridged freq=1.4 oct=4 amp=750 mode=replace
+| mask_height min=100 max=800 falloff=80 out=canyon_zone
+| mesa_strata layers=5 caprock=0.75 sharpness=4.0 dip_x=0.05 dip_y=0.0 seed=71 mask=canyon_zone
+| mask_openness mode=negative radius=200 azimuths=8 out=gully_open
+| hydro fill_lakes=false
+| biome theme=canyon
+";
+    std::fs::write(&dsl_path, dsl).unwrap();
+
+    let insp = Command::new(bin)
+        .args(["inspect", dsl_path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(insp.status.success());
+    let insp_txt = String::from_utf8_lossy(&insp.stdout);
+    assert!(insp_txt.contains("\"gully_open\"") && insp_txt.contains("\"canyon_zone\""));
+
+    let out_dir = dir.join("out");
+    let build = Command::new(bin)
+        .args([
+            "build",
+            "--dsl",
+            dsl_path.to_str().unwrap(),
+            "--res",
+            "64",
+            "--cpu",
+            "--export-masks",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "v3.5.21 build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    assert!(out_dir.join("masks/gully_open.png").exists());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
