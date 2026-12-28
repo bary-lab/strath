@@ -35,14 +35,16 @@ use crate::level::{
 };
 use crate::mask::{
     CurvatureKind, CurvatureMode, CurvatureZtConfig, CurvatureZtField, FloodConfig, FloodField,
-    FloodMode, GeomorphonConfig, InsolationConfig, InsolationField, LandslideConfig, MaskCombineOp,
-    MaskRegister, MultiViewshedConfig, MultiViewshedField, MultiViewshedMode, OpennessConfig,
-    OpennessField, OpennessMode, RusleConfig, RusleField, SnowDriftConfig, SolarSeason, SvfConfig,
-    SvfField, TpiConfig, TpiField, TpiMode, TwiConfig, TwiField, ViewshedConfig, WildfireConfig,
-    WildfireField, WindExposureConfig, WindExposureField, apply_hardness_mask, mask_blur,
-    mask_cavity, mask_combine, mask_curvature, mask_curvature_zt, mask_flood, mask_flow,
-    mask_height, mask_insolation_with_config, mask_landform, mask_landslide, mask_openness,
-    mask_slope, mask_snow_drift, mask_soil_erosion, mask_svf, mask_tpi, mask_twi, mask_viewshed,
+    FloodMode, GeomorphonConfig, HillshadeConfig, HillshadeField, HillshadeMode, InsolationConfig,
+    InsolationField, LandslideConfig, MaskCombineOp, MaskRegister, MultiViewshedConfig,
+    MultiViewshedField, MultiViewshedMode, OpennessConfig, OpennessField, OpennessMode,
+    RusleConfig, RusleField, SnowDriftConfig, SolarSeason, StreamDistanceConfig,
+    StreamDistanceField, SvfConfig, SvfField, TpiConfig, TpiField, TpiMode, TwiConfig, TwiField,
+    ViewshedConfig, WildfireConfig, WildfireField, WindExposureConfig, WindExposureField,
+    apply_hardness_mask, mask_blur, mask_cavity, mask_combine, mask_curvature, mask_curvature_zt,
+    mask_distance_to_stream, mask_flood, mask_flow, mask_height, mask_hillshade,
+    mask_insolation_with_config, mask_landform, mask_landslide, mask_openness, mask_slope,
+    mask_snow_drift, mask_soil_erosion, mask_svf, mask_tpi, mask_twi, mask_viewshed,
     mask_viewshed_multi, mask_watershed, mask_wildfire, mask_wind_exposure,
 };
 use crate::noise::FractalParams;
@@ -140,6 +142,10 @@ pub struct TerrainPackage {
     pub curvature_zt: Option<CurvatureZtField>,
     /// Optional multi-observer 3D viewshed coverage & overlap (`mask_viewshed_multi`) metrics.
     pub multi_viewshed: Option<MultiViewshedField>,
+    /// Optional exact $O(N)$ Euclidean distance-to-stream buffer (`mask_distance_to_stream`) metrics.
+    pub stream_distance: Option<StreamDistanceField>,
+    /// Optional USGS / Swiss multidirectional or single-azimuth hillshade (`mask_hillshade`) metrics.
+    pub hillshade: Option<HillshadeField>,
     pub theme: BiomeTheme,
     pub backend_name: String,
     pub used_gpu: bool,
@@ -505,6 +511,8 @@ pub fn execute_pipeline(
     let mut openness: Option<OpennessField> = None;
     let mut curvature_zt: Option<CurvatureZtField> = None;
     let mut multi_viewshed: Option<MultiViewshedField> = None;
+    let mut stream_distance: Option<StreamDistanceField> = None;
+    let mut hillshade: Option<HillshadeField> = None;
     let mut used_gpu = false;
     let mut stage_timings_ms = Vec::new();
 
@@ -981,6 +989,38 @@ pub fn execute_pipeline(
                 let (m, ofield) = mask_openness(&hf, cfg);
                 masks.insert(out_name, m);
                 openness = Some(ofield);
+            }
+            "mask_distance_to_stream" => {
+                let out_name = arg_out(&st.args, "riparian_mask");
+                let d = StreamDistanceConfig::default();
+                let cfg = StreamDistanceConfig {
+                    flow_threshold: get_f32(&st.args, "flow_threshold", d.flow_threshold),
+                    water_level_m: get_opt_f32(&st.args, "water_level"),
+                    max_dist_m: get_f32(&st.args, "max_dist", d.max_dist_m),
+                    invert: get_bool(&st.args, "invert", d.invert),
+                };
+                let (m, sfield) = mask_distance_to_stream(&hf, cfg);
+                masks.insert(out_name, m);
+                stream_distance = Some(sfield);
+            }
+            "mask_hillshade" => {
+                let out_name = arg_out(&st.args, "shade_mask");
+                let d = HillshadeConfig::default();
+                let mode = match st.args.get("mode") {
+                    None => d.mode,
+                    Some(ms) => HillshadeMode::from_str_name(ms).ok_or_else(|| {
+                        format!("unknown mask_hillshade mode `{ms}` (expected multi|single)")
+                    })?,
+                };
+                let cfg = HillshadeConfig {
+                    mode,
+                    azimuth_deg: get_f32(&st.args, "azimuth", d.azimuth_deg),
+                    altitude_deg: get_f32(&st.args, "altitude", d.altitude_deg),
+                    z_factor: get_f32(&st.args, "z_factor", d.z_factor),
+                };
+                let (m, hfield) = mask_hillshade(&hf, cfg);
+                masks.insert(out_name, m);
+                hillshade = Some(hfield);
             }
             "mask_combine" => {
                 let a_name = st
@@ -1878,6 +1918,8 @@ pub fn execute_pipeline(
         openness,
         curvature_zt,
         multi_viewshed,
+        stream_distance,
+        hillshade,
         theme,
         backend_name: format!("{} ({})", dev.name, dev.backend),
         used_gpu,
@@ -2060,6 +2102,8 @@ pub fn inspect_pipeline(pipeline: &Pipeline, res_override: Option<usize>) -> Pip
             "mask_soil_erosion" => Some("rusle_mask"),
             "mask_svf" => Some("svf_mask"),
             "mask_openness" => Some("openness_mask"),
+            "mask_distance_to_stream" => Some("riparian_mask"),
+            "mask_hillshade" => Some("shade_mask"),
             _ => None,
         };
         if let Some(def_out) = default_mask_out {

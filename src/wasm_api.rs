@@ -126,6 +126,23 @@ pub fn generate_and_eval_json(
         ),
         None => "null".to_string(),
     };
+    let sd_json = match &pkg.stream_distance {
+        Some(sd) => format!(
+            "{{\"mean_dist_m\":{:.2},\"riparian_pct\":{:.2},\"stream_cells\":{}}}",
+            sd.mean_dist_m, sd.riparian_pct, sd.stream_cells
+        ),
+        None => "null".to_string(),
+    };
+    let hs_json = match &pkg.hillshade {
+        Some(hs) => format!(
+            "{{\"mode\":\"{}\",\"mean_shade\":{:.4},\"std_shade\":{:.4},\"shadowed_pct\":{:.2}}}",
+            hs.mode.name(),
+            hs.mean_shade,
+            hs.std_shade,
+            hs.shadowed_pct
+        ),
+        None => "null".to_string(),
+    };
     let pads_json: Vec<String> = pkg
         .graded_pads
         .iter()
@@ -194,6 +211,8 @@ pub fn generate_and_eval_json(
             "  \"openness\": {},\n",
             "  \"curvature_zt\": {},\n",
             "  \"multi_viewshed\": {},\n",
+            "  \"stream_distance\": {},\n",
+            "  \"hillshade\": {},\n",
             "  \"eval\": {}\n",
             "}}"
         ),
@@ -223,6 +242,8 @@ pub fn generate_and_eval_json(
         openness_json,
         curv_zt_json,
         mv_json,
+        sd_json,
+        hs_json,
         eval.to_json()
     ))
 }
@@ -827,5 +848,30 @@ world res=64 size=2000 max_h=800 sea=0 seed=73
         let blind = mv.get("blind_spot_pct").and_then(JsonVal::as_f64).unwrap_or(0.0);
         assert!(cov > 20.0 && cov <= 100.0);
         assert!((cov + blind - 100.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn wasm_api_supports_distance_to_stream_and_multidirectional_hillshade() {
+        let dsl = "\
+world res=64 size=1600 max_h=900 sea=0 seed=74
+| ridged freq=1.5 oct=4 amp=700 mode=replace
+| hydro fill_lakes=false min_flow=40 carve=8
+| mask_distance_to_stream flow_threshold=40 max_dist=250 invert=true out=riparian_mask
+| mask_hillshade mode=multi azimuth=315 altitude=45 z_factor=1.2 out=shade_mask
+| biome theme=alpine
+";
+        let out = generate_and_eval_json(dsl, 64, None).unwrap();
+        let parsed = parse_json(&out).unwrap();
+        let sd = parsed
+            .get("stream_distance")
+            .expect("stream_distance telemetry must exist");
+        assert!(sd.get("stream_cells").and_then(JsonVal::as_f64).unwrap_or(0.0) > 5.0);
+        assert!(sd.get("riparian_pct").and_then(JsonVal::as_f64).unwrap_or(0.0) > 5.0);
+        let hs = parsed
+            .get("hillshade")
+            .expect("hillshade telemetry must exist");
+        assert_eq!(hs.get("mode").and_then(JsonVal::as_str), Some("multi"));
+        let ms = hs.get("mean_shade").and_then(JsonVal::as_f64).unwrap_or(0.0);
+        assert!(ms > 0.2 && ms < 0.95);
     }
 }

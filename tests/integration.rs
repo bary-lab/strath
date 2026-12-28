@@ -2518,7 +2518,7 @@ fn v3523_72_ops_multi_viewshed_and_geotiff_import_closed_loop_cli() {
         .get("dsl_ops")
         .and_then(|v| v.as_array())
         .expect("dsl_ops must be a JSON array");
-    assert_eq!(ops.len(), 72, "strath v3.5.23 must expose exact 72 DSL operators");
+    assert!(ops.len() >= 72, "strath v3.5.23 must expose >= 72 DSL operators");
     assert!(ops.iter().any(|o| o.as_str() == Some("mask_viewshed_multi")));
     assert!(ops.iter().any(|o| o.as_str() == Some("import_geotiff")));
 
@@ -2597,6 +2597,84 @@ fn v3523_72_ops_multi_viewshed_and_geotiff_import_closed_loop_cli() {
     );
     assert!(out_dir.join("masks/cov_union.png").exists());
     assert!(out_dir.join("masks/cov_count.png").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v3524_74_ops_171_tests_milestone_distance_to_stream_and_hillshade_cli() {
+    let bin = env!("CARGO_BIN_EXE_strath");
+    let dir = std::env::temp_dir().join("strath_integration_v3524_edt_hillshade");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Verify MCP `strath_list` advertises exact 74 DSL operators
+    let mut srv = strath::mcp::McpServer::new();
+    let list_resp = srv
+        .handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"strath_list","arguments":{}}}"#)
+        .unwrap();
+    let outer = parse_json(&list_resp).unwrap();
+    let text = outer
+        .get("result")
+        .and_then(|r| r.get("content"))
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|x| x.get("text"))
+        .and_then(|t| t.as_str())
+        .unwrap();
+    let inner = parse_json(text).unwrap();
+    let ops = inner
+        .get("dsl_ops")
+        .and_then(|v| v.as_array())
+        .expect("dsl_ops must be a JSON array");
+    assert_eq!(ops.len(), 74, "strath v3.5.24 must expose exact 74 DSL operators");
+    assert!(ops.iter().any(|o| o.as_str() == Some("mask_distance_to_stream")));
+    assert!(ops.iter().any(|o| o.as_str() == Some("mask_hillshade")));
+
+    // 2. End-to-end CLI inspect + build with riparian buffer + USGS multidirectional hillshade
+    let dsl_path = dir.join("riparian_hillshade.strath");
+    let dsl = "\
+world res=64 size=1600 max_h=1000 sea=0 seed=74
+| ridged freq=1.6 oct=4 amp=750 mode=replace
+| hydro fill_lakes=false min_flow=40 carve=8
+| mask_distance_to_stream flow_threshold=40 max_dist=300 invert=true out=riparian_mask
+| mask_hillshade mode=multi azimuth=315 altitude=45 z_factor=1.0 out=shade_multi
+| mask_hillshade mode=single azimuth=315 altitude=45 z_factor=1.0 out=shade_single
+| biome theme=alpine
+";
+    std::fs::write(&dsl_path, dsl).unwrap();
+
+    let insp = Command::new(bin)
+        .args(["inspect", dsl_path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(insp.status.success());
+    let insp_txt = String::from_utf8_lossy(&insp.stdout);
+    assert!(insp_txt.contains("\"riparian_mask\"") && insp_txt.contains("\"shade_multi\""));
+
+    let out_dir = dir.join("out");
+    let build = Command::new(bin)
+        .args([
+            "build",
+            "--dsl",
+            dsl_path.to_str().unwrap(),
+            "--res",
+            "64",
+            "--cpu",
+            "--export-masks",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "v3.5.24 build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    assert!(out_dir.join("masks/riparian_mask.png").exists());
+    assert!(out_dir.join("masks/shade_multi.png").exists());
+    assert!(out_dir.join("masks/shade_single.png").exists());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

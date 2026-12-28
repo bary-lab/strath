@@ -621,3 +621,16 @@
   - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
   - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**166/166**（132 单元测试 + 34 集成测试）全绿！
   - 双档 `release-lite` 体积：`lite` = **865.0 KiB (`885,760 B`, 仅增 `+16 B`, `<= 900 KiB`)**、`full` = **2.31 MiB (`2,421,136 B`, `<= 2.64 MiB`)**。
+
+## `v3.5.24` — 突破 170+ 测试里程碑：$O(N)$ 精确距河缓冲带 (`mask_distance_to_stream`) & USGS 多方位山影 (`mask_hillshade`，74 算子 · 171/171 测试)
+- **$O(N)$ 精确欧氏距河/距水体缓冲带遮罩 ([`src/mask.rs`](./src/mask.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs), [`src/wasm_api.rs`](./src/wasm_api.rs))**：
+  - 新增第 73 个 DSL 算子 `mask_distance_to_stream`（`StreamDistanceConfig`、`StreamDistanceField`、`compute_distance_to_stream`、`mask_distance_to_stream`）：纯 Rust 实现 $O(N)$ Felzenszwalb-Huttenlocher 可分离抛物线精确 2D 欧氏距离变换（`f64` 零漂移，支持 `flow_threshold`、显式 `water_level`、`max_dist` 与 `invert=true/false`，未运行 `hydro` 时自动基于 MFD 汇水推导河网），透传 `mean_dist_m`/`riparian_pct`/`stream_cells` 至 `wasm_api::generate_and_eval_json`。
+  - 解析单元测试验证：平地中心笔直河道全网格逐像元计算距离与解析垂直距离 $|x - L/2|$ 误差严格 `< 1e-4 m`，3-4-5 对角点距离精确等于 `100.0 m`。
+- **USGS / 瑞士风格多方位制图山体阴影 ([`src/mask.rs`](./src/mask.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs), [`src/wasm_api.rs`](./src/wasm_api.rs))**：
+  - 新增第 74 个 DSL 算子 `mask_hillshade`（`HillshadeMode`、`HillshadeConfig`、`HillshadeField`、`compute_hillshade`、`mask_hillshade`）：实现 Mark (1992) / USGS 四方位加权多向山影（`225°, 270°, 315°, 360°` 正交 $\cos^2$ 权重恒等于 `2.0`）与经典 Horn (1981) 单方位山影，并透传 `mode`/`mean_shade`/`std_shade`/`shadowed_pct` 至 `wasm_api`；MCP `strath_list` 精确暴露 **74 个 DSL 算子**。
+  - 解析单元测试验证：水平平面在单/多方位模式下任意太阳高度角均精确输出 $\sin(\text{altitude})$（误差 `< 1e-4`）；对平行主光束走向的 NW–SE 山脊（单向 `315°` 对比度 `< 1e-3` 扁平化），`mode=multi` 保持 `> 0.25` 清晰明暗对比，N–S/E–W 正交山脊亦均保持清晰立体感。
+- **全栈三目标验证、安全审计与体积核验**：
+  - `#![forbid(unsafe_code)]`：`0` `unsafe`、`0` 生产 `.unwrap()/.expect()`。
+  - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
+  - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**171/171**（136 单元测试 + 35 集成测试）全绿，正式突破 **170+ 双模式测试里程碑**！
+  - 双档 `release-lite` 体积：`lite` = **865.2 KiB (`885,952 B`, 仅增 `+192 B`, `<= 900 KiB`)**、`full` = **2.31 MiB (`2,421,232 B`, 仅增 `+96 B`, `<= 2.64 MiB`)**。

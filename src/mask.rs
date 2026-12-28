@@ -3658,6 +3658,415 @@ pub fn mask_curvature_zt(hf: &HeightField, cfg: CurvatureZtConfig) -> (MaskField
     (mask, field)
 }
 
+/// Configuration for $O(N)$ exact 2D Euclidean distance-to-stream / riparian buffer mask
+/// (`mask_distance_to_stream`).
+#[derive(Debug, Clone, Copy)]
+pub struct StreamDistanceConfig {
+    /// Upstream flow accumulation threshold (cells) defining active stream channels (default `120.0`).
+    pub flow_threshold: f32,
+    /// Optional explicit water surface elevation (m); cells at or below are treated as water seeds.
+    pub water_level_m: Option<f32>,
+    /// Maximum riparian buffer distance in meters used for `[0, 1]` normalization & `riparian_pct` (default `300.0`).
+    pub max_dist_m: f32,
+    /// When `true` (default), stream cells = `1.0` tapering linearly to `0.0` at `max_dist_m`;
+    /// when `false`, stream cells = `0.0` rising linearly to `1.0` at `max_dist_m`.
+    pub invert: bool,
+}
+
+impl Default for StreamDistanceConfig {
+    fn default() -> Self {
+        Self {
+            flow_threshold: 120.0,
+            water_level_m: None,
+            max_dist_m: 300.0,
+            invert: true,
+        }
+    }
+}
+
+/// Exact 2D Euclidean distance-to-stream field & riparian buffer metrics.
+#[derive(Debug, Clone)]
+pub struct StreamDistanceField {
+    pub width: usize,
+    pub height: usize,
+    /// Exact Euclidean distance in meters from each cell to the nearest stream/water seed.
+    pub dist_m: Vec<f32>,
+    /// Mean distance to nearest stream across the entire terrain in meters.
+    pub mean_dist_m: f32,
+    /// Percentage of cells within `cfg.max_dist_m` of a stream/water body (`0.0..=100.0`).
+    pub riparian_pct: f32,
+    /// Number of detected stream / water seed cells.
+    pub stream_cells: usize,
+}
+
+const EDT_INF: f64 = 1.0e18;
+
+/// Felzenszwalb & Huttenlocher (2012) exact $O(n)$ 1D parabolic lower-envelope squared distance transform.
+fn edt_1d(f: &[f64], d: &mut [f64], v: &mut [usize], z: &mut [f64]) {
+    let n = f.len();
+    if n == 0 {
+        return;
+    }
+    let mut k = 0usize;
+    v[0] = 0;
+    z[0] = f64::NEG_INFINITY;
+    z[1] = f64::INFINITY;
+    for q in 1..n {
+        let qf = q as f64;
+        let fq = f[q];
+        let mut s = loop {
+            let vk = v[k];
+            let vf = vk as f64;
+            let cand = ((fq + qf * qf) - (f[vk] + vf * vf)) / (2.0 * (qf - vf));
+            if cand <= z[k] && k > 0 {
+                k -= 1;
+            } else {
+                break cand;
+            }
+        };
+        if !s.is_finite() {
+            s = f64::INFINITY;
+        }
+        k += 1;
+        v[k] = q;
+        z[k] = s;
+        z[k + 1] = f64::INFINITY;
+    }
+    k = 0;
+    for (q, dst) in d.iter_mut().enumerate().take(n) {
+        let qf = q as f64;
+        while z[k + 1] < qf {
+            k += 1;
+        }
+        let vk = v[k];
+        let diff = qf - vk as f64;
+        *dst = (diff * diff + f[vk]).min(EDT_INF);
+    }
+}
+
+/// Computes exact $O(N)$ 2D Euclidean distance (meters) from every cell to the nearest active
+/// stream channel or water body via separable Felzenszwalb-Huttenlocher parabolic envelopes.
+#[inline(never)]
+pub fn compute_distance_to_stream(hf: &HeightField, cfg: StreamDistanceConfig) -> StreamDistanceField {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    let max_d = cfg.max_dist_m.max(1.0);
+    if w == 0 || h == 0 {
+        return StreamDistanceField {
+            width: w,
+            height: h,
+            dist_m: Vec::new(),
+            mean_dist_m: 0.0,
+            riparian_pct: 0.0,
+            stream_cells: 0,
+        };
+    }
+
+    let cell_m = hf.cell_size_m().max(0.25) as f64;
+    let heights = hf.combined_heights();
+    let flow_thresh = cfg.flow_threshold.max(1.0);
+    let has_hydro_flow = hf.flow.iter().any(|&v| v > 1.5);
+
+    let mut is_seed = vec![false; n];
+    let mut stream_cells = 0usize;
+    for i in 0..n {
+        let z = heights[i];
+        let by_water = hf.river_depth[i] > 0.05
+            || hf.lake[i] > 0.05
+            || cfg.water_level_m.is_some_and(|wl| z <= wl)
+            || (cfg.water_level_m.is_none() && z <= hf.scale.sea_level_m);
+        let by_flow = has_hydro_flow && hf.flow[i] >= flow_thresh;
+        if by_water || by_flow {
+            is_seed[i] = true;
+            stream_cells += 1;
+        }
+    }
+
+    // If hydrology hasn't run yet and no explicit water seeds exist, derive MFD upslope stream network
+    if stream_cells == 0 && !has_hydro_flow && cfg.water_level_m.is_none() {
+        let twi = compute_twi(hf, TwiConfig::default());
+        let thresh_m = flow_thresh * (cell_m as f32);
+        for (i, &a_m) in twi.specific_catchment_m.iter().enumerate().take(n) {
+            if a_m >= thresh_m {
+                is_seed[i] = true;
+                stream_cells += 1;
+            }
+        }
+    }
+
+    if stream_cells == 0 {
+        return StreamDistanceField {
+            width: w,
+            height: h,
+            dist_m: vec![max_d; n],
+            mean_dist_m: max_d,
+            riparian_pct: 0.0,
+            stream_cells: 0,
+        };
+    }
+
+    // Pass 1: 1D EDT along every row
+    let mut row_f = vec![EDT_INF; w];
+    let mut row_d = vec![EDT_INF; w];
+    let mut v_buf = vec![0usize; w.max(h)];
+    let mut z_buf = vec![0.0f64; w.max(h) + 1];
+    let mut pass1 = vec![EDT_INF; n];
+
+    for y in 0..h {
+        let r0 = y * w;
+        for x in 0..w {
+            row_f[x] = if is_seed[r0 + x] { 0.0 } else { EDT_INF };
+        }
+        edt_1d(&row_f, &mut row_d, &mut v_buf, &mut z_buf);
+        pass1[r0..r0 + w].copy_from_slice(&row_d);
+    }
+
+    // Pass 2: 1D EDT along every column
+    let mut col_f = vec![EDT_INF; h];
+    let mut col_d = vec![EDT_INF; h];
+    let mut dist_m = vec![0.0f32; n];
+
+    for x in 0..w {
+        for y in 0..h {
+            col_f[y] = pass1[y * w + x];
+        }
+        edt_1d(&col_f, &mut col_d, &mut v_buf, &mut z_buf);
+        for y in 0..h {
+            dist_m[y * w + x] = (col_d[y].max(0.0).sqrt() * cell_m) as f32;
+        }
+    }
+
+    let mut sum_d = 0.0f64;
+    let mut in_riparian = 0usize;
+    for &dm in &dist_m {
+        sum_d += dm as f64;
+        if dm <= max_d {
+            in_riparian += 1;
+        }
+    }
+
+    StreamDistanceField {
+        width: w,
+        height: h,
+        dist_m,
+        mean_dist_m: (sum_d / n.max(1) as f64) as f32,
+        riparian_pct: (in_riparian as f32 * 100.0) / n.max(1) as f32,
+        stream_cells,
+    }
+}
+
+/// Procedural selector computing a `[0.0, 1.0]` normalized Euclidean distance-to-stream buffer mask
+/// plus full physical `StreamDistanceField` metrics.
+pub fn mask_distance_to_stream(
+    hf: &HeightField,
+    cfg: StreamDistanceConfig,
+) -> (MaskField, StreamDistanceField) {
+    let field = compute_distance_to_stream(hf, cfg);
+    let inv_max = 1.0 / cfg.max_dist_m.max(1.0);
+    let values = field
+        .dist_m
+        .iter()
+        .map(|&d| {
+            let t = (d * inv_max).clamp(0.0, 1.0);
+            if cfg.invert { 1.0 - t } else { t }
+        })
+        .collect();
+    let mask = MaskField {
+        width: field.width,
+        height: field.height,
+        values,
+    };
+    (mask, field)
+}
+
+/// Illumination model for cartographic hillshade generation (`mask_hillshade`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HillshadeMode {
+    /// Mark (1992) / USGS / Swiss 4-azimuth directional-weighted multidirectional hillshade.
+    Multi,
+    /// Classic Horn (1981) single-azimuth Lambertian hillshade.
+    Single,
+}
+
+impl HillshadeMode {
+    pub fn from_str_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "multi" | "multidirectional" | "usgs" | "swiss" => Some(Self::Multi),
+            "single" | "classic" | "horn" => Some(Self::Single),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Multi => "multi",
+            Self::Single => "single",
+        }
+    }
+}
+
+/// Configuration for USGS / Swiss multidirectional or single-azimuth cartographic hillshade (`mask_hillshade`).
+#[derive(Debug, Clone, Copy)]
+pub struct HillshadeConfig {
+    /// Multidirectional (`Multi`, default) or classic single-azimuth (`Single`).
+    pub mode: HillshadeMode,
+    /// Primary sun compass azimuth in degrees clockwise from North (`315.0` = NW standard).
+    pub azimuth_deg: f32,
+    /// Sun elevation angle above the horizon in degrees (`0..=90`, default `45.0`).
+    pub altitude_deg: f32,
+    /// Vertical relief exaggeration factor (`>= 0.01`, default `1.0`).
+    pub z_factor: f32,
+}
+
+impl Default for HillshadeConfig {
+    fn default() -> Self {
+        Self {
+            mode: HillshadeMode::Multi,
+            azimuth_deg: 315.0,
+            altitude_deg: 45.0,
+            z_factor: 1.0,
+        }
+    }
+}
+
+/// Cartographic hillshade intensity field & summary statistics.
+#[derive(Debug, Clone)]
+pub struct HillshadeField {
+    pub width: usize,
+    pub height: usize,
+    pub mode: HillshadeMode,
+    /// Normalized `[0.0, 1.0]` cartographic hillshade reflectance per cell.
+    pub shade: Vec<f32>,
+    /// Spatial mean hillshade reflectance across the map.
+    pub mean_shade: f32,
+    /// Spatial standard deviation (relief contrast metric).
+    pub std_shade: f32,
+    /// Percentage of cells in deep shaded aspect (`shade < 0.25`).
+    pub shadowed_pct: f32,
+}
+
+/// Computes Mark (1992) / USGS 4-azimuth multidirectional or classic Horn (1981) single-azimuth
+/// cartographic hillshade using 3×3 weighted finite-difference gradients.
+#[inline(never)]
+pub fn compute_hillshade(hf: &HeightField, cfg: HillshadeConfig) -> HillshadeField {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    if w == 0 || h == 0 {
+        return HillshadeField {
+            width: w,
+            height: h,
+            mode: cfg.mode,
+            shade: Vec::new(),
+            mean_shade: 0.0,
+            std_shade: 0.0,
+            shadowed_pct: 0.0,
+        };
+    }
+
+    let cell_m = hf.cell_size_m().max(0.25) as f64;
+    let inv_8l = (cfg.z_factor.clamp(0.01, 50.0) as f64) / (8.0 * cell_m);
+    let alt_rad = (cfg.altitude_deg.clamp(0.5, 90.0) as f64).to_radians();
+    let cos_alt = alt_rad.cos();
+    let sin_alt = alt_rad.sin();
+    let az0 = (cfg.azimuth_deg as f64).to_radians();
+
+    // 4 canonical azimuths spaced by 45°: for default 315° => exact {225°, 270°, 315°, 360°}
+    let qtr = std::f64::consts::FRAC_PI_4;
+    let az_list = [az0 - 2.0 * qtr, az0 - qtr, az0, az0 + qtr];
+    let sun_vecs: [(f64, f64, f64); 4] = [
+        (cos_alt * az_list[0].sin(), -cos_alt * az_list[0].cos(), sin_alt),
+        (cos_alt * az_list[1].sin(), -cos_alt * az_list[1].cos(), sin_alt),
+        (cos_alt * az_list[2].sin(), -cos_alt * az_list[2].cos(), sin_alt),
+        (cos_alt * az_list[3].sin(), -cos_alt * az_list[3].cos(), sin_alt),
+    ];
+    let s_single = sun_vecs[2];
+    let heights = hf.combined_heights();
+    let mut shade = vec![0.0f32; n];
+
+    for y in 0..h {
+        let ym = y.saturating_sub(1);
+        let yp = (y + 1).min(h - 1);
+        for x in 0..w {
+            let xm = x.saturating_sub(1);
+            let xp = (x + 1).min(w - 1);
+            let z1 = heights[ym * w + xm] as f64;
+            let z2 = heights[ym * w + x] as f64;
+            let z3 = heights[ym * w + xp] as f64;
+            let z4 = heights[y * w + xm] as f64;
+            let z6 = heights[y * w + xp] as f64;
+            let z7 = heights[yp * w + xm] as f64;
+            let z8 = heights[yp * w + x] as f64;
+            let z9 = heights[yp * w + xp] as f64;
+
+            let dz_dx = ((z3 + 2.0 * z6 + z9) - (z1 + 2.0 * z4 + z7)) * inv_8l;
+            let dz_dy = ((z7 + 2.0 * z8 + z9) - (z1 + 2.0 * z2 + z3)) * inv_8l;
+            let inv_n = 1.0 / (1.0 + dz_dx * dz_dx + dz_dy * dz_dy).sqrt();
+            let nx = -dz_dx * inv_n;
+            let ny = -dz_dy * inv_n;
+            let nz = inv_n;
+
+            let val = match cfg.mode {
+                HillshadeMode::Single => {
+                    (nx * s_single.0 + ny * s_single.1 + nz * s_single.2).clamp(0.0, 1.0)
+                }
+                HillshadeMode::Multi => {
+                    // Downslope compass aspect clockwise from North (-Y):
+                    // sum_{k=0..4} cos^2(aspect - az_k) == 2.0 identically!
+                    let aspect = (-dz_dx).atan2(dz_dy);
+                    let mut acc = 0.0f64;
+                    for (k, &(sx, sy, sz)) in sun_vecs.iter().enumerate() {
+                        let c = (aspect - az_list[k]).cos();
+                        let wk = c * c;
+                        let hk = (nx * sx + ny * sy + nz * sz).clamp(0.0, 1.0);
+                        acc += wk * hk;
+                    }
+                    (0.5 * acc).clamp(0.0, 1.0)
+                }
+            };
+            shade[y * w + x] = if val.is_finite() { val as f32 } else { 0.0 };
+        }
+    }
+
+    let mut sum = 0.0f64;
+    let mut sum_sq = 0.0f64;
+    let mut dark = 0usize;
+    for &s in &shade {
+        let sf = s as f64;
+        sum += sf;
+        sum_sq += sf * sf;
+        if s < 0.25 {
+            dark += 1;
+        }
+    }
+    let nf = n.max(1) as f64;
+    let mean = sum / nf;
+    let var = (sum_sq / nf - mean * mean).max(0.0);
+
+    HillshadeField {
+        width: w,
+        height: h,
+        mode: cfg.mode,
+        shade,
+        mean_shade: mean as f32,
+        std_shade: var.sqrt() as f32,
+        shadowed_pct: (dark as f32 * 100.0) / n.max(1) as f32,
+    }
+}
+
+/// Procedural selector computing a `[0.0, 1.0]` cartographic hillshade mask (`Multi` or `Single`)
+/// plus full `HillshadeField` contrast statistics.
+pub fn mask_hillshade(hf: &HeightField, cfg: HillshadeConfig) -> (MaskField, HillshadeField) {
+    let field = compute_hillshade(hf, cfg);
+    let mask = MaskField {
+        width: field.width,
+        height: field.height,
+        values: field.shade.clone(),
+    };
+    (mask, field)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5000,5 +5409,168 @@ mod tests {
         assert_eq!(res.observers, 2);
         assert!((res.coverage_pct - 100.0).abs() < 1e-3);
         assert!((res.overlap_pct - 100.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn distance_to_stream_matches_analytical_perpendicular_distance_under_1e4() {
+        let scale = WorldScale {
+            world_size_m: 1280.0, // 65x65 => exact cell_m = 20.0m, centerline x = 32 (640.0m)
+            max_elevation_m: 500.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let mut hf = HeightField::new(65, 65, scale);
+        hf.bedrock.fill(100.0);
+        // Carve straight N-S river along exact centerline x = 32
+        for y in 0..65 {
+            let i = hf.idx(32, y);
+            hf.bedrock[i] = 88.0;
+            hf.river_depth[i] = 3.0;
+        }
+        let (mask, field) = mask_distance_to_stream(
+            &hf,
+            StreamDistanceConfig {
+                flow_threshold: 500.0,
+                water_level_m: None,
+                max_dist_m: 300.0,
+                invert: true,
+            },
+        );
+        assert_eq!(field.stream_cells, 65);
+        for y in 0..65 {
+            for x in 0..65 {
+                let expected_m = ((x as f32 - 32.0).abs()) * 20.0;
+                let got_m = field.dist_m[y * 65 + x];
+                assert!(
+                    (got_m - expected_m).abs() < 1e-4,
+                    "EDT mismatch at ({x},{y}): got {got_m:.6}m vs expected {expected_m:.6}m"
+                );
+            }
+        }
+        // Riparian buffer mask (invert=true): 1.0 on channel, 0.5 at 150m (dx=7.5 -> check dx=5 => 100m => 2/3), 0.0 at >= 300m
+        assert!((mask.values[32 * 65 + 32] - 1.0).abs() < 1e-5);
+        assert!((mask.values[32 * 65 + 37] - (1.0 - 100.0 / 300.0)).abs() < 1e-5);
+        assert!((mask.values[32 * 65 + 47] - 0.0).abs() < 1e-5);
+        // 31 columns out of 65 have |x - 32| <= 15 (300m): 31/65 = 47.692%
+        let exp_pct = (31.0 / 65.0) * 100.0;
+        assert!((field.riparian_pct - exp_pct).abs() < 0.05);
+    }
+
+    #[test]
+    fn distance_to_stream_supports_water_level_and_dry_fallback() {
+        let scale = WorldScale {
+            world_size_m: 640.0,
+            max_elevation_m: 400.0,
+            sea_level_m: -100.0,
+            tileable: false,
+        };
+        let mut hf = HeightField::new(33, 33, scale);
+        hf.bedrock.fill(100.0);
+        // Single central pond seed via water_level
+        let c = hf.idx(16, 16);
+        hf.bedrock[c] = 80.0;
+        let f = compute_distance_to_stream(
+            &hf,
+            StreamDistanceConfig {
+                flow_threshold: 500.0,
+                water_level_m: Some(90.0),
+                max_dist_m: 200.0,
+                invert: false,
+            },
+        );
+        assert_eq!(f.stream_cells, 1);
+        // Diagonal (19, 20) => dx=3, dy=4 => exact 5 cells * 20m = 100.0m!
+        assert!((f.dist_m[20 * 33 + 19] - 100.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn hillshade_matches_flat_plane_sin_altitude_and_multi_lights_all_ridge_orientations() {
+        let scale = WorldScale {
+            world_size_m: 1280.0, // 65x65 => cell_m = 20m
+            max_elevation_m: 800.0,
+            sea_level_m: -50.0,
+            tileable: false,
+        };
+        // 1. Horizontal flat plane => BOTH single & multi strictly output sin(altitude) (< 1e-4)
+        let mut flat = HeightField::new(65, 65, scale);
+        flat.bedrock.fill(200.0);
+        for alt in [30.0f32, 45.0, 60.0] {
+            let expected = alt.to_radians().sin();
+            for mode in [HillshadeMode::Single, HillshadeMode::Multi] {
+                let hs = compute_hillshade(
+                    &flat,
+                    HillshadeConfig {
+                        mode,
+                        azimuth_deg: 315.0,
+                        altitude_deg: alt,
+                        z_factor: 1.0,
+                    },
+                );
+                assert!(
+                    (hs.shade[32 * 65 + 32] - expected).abs() < 1e-4,
+                    "flat plane {mode:?} alt={alt}° got {:.6} vs sin={expected:.6}",
+                    hs.shade[32 * 65 + 32]
+                );
+                assert!((hs.mean_shade - expected).abs() < 1e-4);
+            }
+        }
+
+        // 2. NW-SE ridge (parallel to 315° sun beam!): flanks face SW (225°) and NE (45°)
+        // Single 315° produces ZERO flank contrast; Multi (225/270/315/360) produces crisp contrast!
+        let mut diag_ridge = HeightField::new(65, 65, scale);
+        for y in 0..65 {
+            for x in 0..65 {
+                // Distance perpendicular to NW-SE diagonal x == y
+                let d_cells = ((x as f32 - y as f32).abs()) * std::f32::consts::FRAC_1_SQRT_2;
+                let i = diag_ridge.idx(x, y);
+                diag_ridge.bedrock[i] = (400.0 - d_cells * 12.0).max(50.0);
+            }
+        }
+        let hs_single = compute_hillshade(
+            &diag_ridge,
+            HillshadeConfig {
+                mode: HillshadeMode::Single,
+                azimuth_deg: 315.0,
+                altitude_deg: 45.0,
+                z_factor: 1.0,
+            },
+        );
+        let hs_multi = compute_hillshade(
+            &diag_ridge,
+            HillshadeConfig {
+                mode: HillshadeMode::Multi,
+                azimuth_deg: 315.0,
+                altitude_deg: 45.0,
+                z_factor: 1.0,
+            },
+        );
+        // SW flank: (x=24, y=40), NE flank: (x=40, y=24)
+        let sw = 40 * 65 + 24;
+        let ne = 24 * 65 + 40;
+        let single_diff = (hs_single.shade[sw] - hs_single.shade[ne]).abs();
+        let multi_diff = (hs_multi.shade[sw] - hs_multi.shade[ne]).abs();
+        assert!(
+            single_diff < 1e-3,
+            "single 315° sun must flatten NW-SE ridge flanks (diff={single_diff:.4})"
+        );
+        assert!(
+            multi_diff > 0.25,
+            "multidirectional hillshade must preserve strong SW/NE contrast on NW-SE ridge (diff={multi_diff:.4})"
+        );
+
+        // 3. Orthogonal N-S and E-W ridges also keep strong contrast under Multi
+        let mut ns_ridge = HeightField::new(65, 65, scale);
+        let mut ew_ridge = HeightField::new(65, 65, scale);
+        for y in 0..65 {
+            for x in 0..65 {
+                let i = ns_ridge.idx(x, y);
+                ns_ridge.bedrock[i] = (400.0 - (x as f32 - 32.0).abs() * 12.0).max(50.0);
+                ew_ridge.bedrock[i] = (400.0 - (y as f32 - 32.0).abs() * 12.0).max(50.0);
+            }
+        }
+        let m_ns = compute_hillshade(&ns_ridge, HillshadeConfig::default());
+        let m_ew = compute_hillshade(&ew_ridge, HillshadeConfig::default());
+        assert!((m_ns.shade[32 * 65 + 20] - m_ns.shade[32 * 65 + 44]).abs() > 0.35);
+        assert!((m_ew.shade[20 * 65 + 32] - m_ew.shade[44 * 65 + 32]).abs() > 0.25);
     }
 }
