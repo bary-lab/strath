@@ -990,44 +990,7 @@ impl<'a> RenderScene<'a> {
             (0.25 + 0.75 * smoothstep(-0.05, 0.35, nrm.dot(sun))) * cloud_shadow
         };
 
-        // Time-of-day physical direct sun key vs cool sky hemisphere fill vs ground bounce
-        let (mut sun_col, mut sky_fill, bounce_col) = match theme {
-            BiomeTheme::Alpine => (
-                Vec3(2.15, 1.82, 1.42),
-                Vec3(0.18, 0.34, 0.68),
-                Vec3(0.07, 0.09, 0.12),
-            ),
-            BiomeTheme::Canyon => (
-                Vec3(2.25, 1.62, 1.02),
-                Vec3(0.20, 0.31, 0.56),
-                Vec3(0.28, 0.11, 0.045),
-            ),
-            BiomeTheme::Volcanic => (
-                Vec3(2.10, 1.92, 1.56),
-                Vec3(0.18, 0.40, 0.68),
-                Vec3(0.06, 0.10, 0.08),
-            ),
-            BiomeTheme::Highland => (
-                Vec3(1.95, 1.64, 1.24),
-                Vec3(0.20, 0.30, 0.48),
-                Vec3(0.07, 0.09, 0.06),
-            ),
-        };
-        match lighting {
-            LightingPreset::GoldenHour => {}
-            LightingPreset::Noon => {
-                sun_col = Vec3(2.45, 2.40, 2.32);
-                sky_fill = Vec3(0.26, 0.48, 0.82);
-            }
-            LightingPreset::Alpenglow => {
-                sun_col = Vec3(2.35, 1.02, 0.66);
-                sky_fill = Vec3(0.24, 0.17, 0.42);
-            }
-            LightingPreset::Overcast => {
-                sun_col = Vec3(0.75, 0.78, 0.84);
-                sky_fill = Vec3(0.58, 0.62, 0.68);
-            }
-        }
+        let (sun_col, sky_fill, bounce_col) = theme_lighting_colors(theme, lighting);
 
         // --- Water shading (Ocean, Turquoise Coral Lagoon, Alpine Tarn, Scottish Loch, Canyon River) ---
         if water_depth > 0.10 {
@@ -1249,37 +1212,108 @@ fn march_primary_ray(
     -1.0
 }
 
+#[inline(never)]
+fn theme_lighting_colors(theme: BiomeTheme, lighting: LightingPreset) -> (Vec3, Vec3, Vec3) {
+    let (mut sun_col, mut sky_fill, bounce_col) = match theme {
+        BiomeTheme::Alpine => (
+            Vec3(2.15, 1.82, 1.42),
+            Vec3(0.18, 0.34, 0.68),
+            Vec3(0.07, 0.09, 0.12),
+        ),
+        BiomeTheme::Canyon => (
+            Vec3(2.25, 1.62, 1.02),
+            Vec3(0.20, 0.31, 0.56),
+            Vec3(0.28, 0.11, 0.045),
+        ),
+        BiomeTheme::Volcanic => (
+            Vec3(2.10, 1.92, 1.56),
+            Vec3(0.18, 0.40, 0.68),
+            Vec3(0.06, 0.10, 0.08),
+        ),
+        BiomeTheme::Highland => (
+            Vec3(1.95, 1.64, 1.24),
+            Vec3(0.20, 0.30, 0.48),
+            Vec3(0.07, 0.09, 0.06),
+        ),
+    };
+    match lighting {
+        LightingPreset::GoldenHour => {}
+        LightingPreset::Noon => {
+            sun_col = Vec3(2.45, 2.40, 2.32);
+            sky_fill = Vec3(0.26, 0.48, 0.82);
+        }
+        LightingPreset::Alpenglow => {
+            sun_col = Vec3(2.35, 1.02, 0.66);
+            sky_fill = Vec3(0.24, 0.17, 0.42);
+        }
+        LightingPreset::Overcast => {
+            sun_col = Vec3(0.75, 0.78, 0.84);
+            sky_fill = Vec3(0.58, 0.62, 0.68);
+        }
+    }
+    (sun_col, sky_fill, bounce_col)
+}
+
+#[inline(never)]
+fn haze_color_for(theme: BiomeTheme, lighting: LightingPreset) -> Vec3 {
+    match lighting {
+        LightingPreset::Alpenglow => Vec3(0.62, 0.30, 0.32),
+        LightingPreset::Overcast => Vec3(0.46, 0.49, 0.53),
+        LightingPreset::Noon => Vec3(0.40, 0.62, 0.86),
+        LightingPreset::GoldenHour => match theme {
+            BiomeTheme::Canyon => Vec3(0.56, 0.46, 0.39),
+            BiomeTheme::Highland => Vec3(0.32, 0.40, 0.50),
+            BiomeTheme::Volcanic => Vec3(0.28, 0.50, 0.68),
+            BiomeTheme::Alpine => Vec3(0.28, 0.42, 0.64),
+        },
+    }
+}
+
+#[inline(never)]
+fn build_aerial_camera(
+    scene: &RenderScene,
+    world: f32,
+    sea: f32,
+    max_y: f32,
+    min_ground_pad: f32,
+    clamp_cam_water: bool,
+    cfg: &AerialConfig,
+) -> (Vec3, Vec3, Vec3, Vec3, f32, f32, f32) {
+    let relief = (max_y - scene.min_h.max(sea)).max(200.0);
+    let cam_x = (cfg.cam_uv[0] - 0.5) * world;
+    let cam_z = (cfg.cam_uv[1] - 0.5) * world;
+    let (cam_ground, cam_water) = scene.sample_surface(cam_x, cam_z);
+    let cam_y = if cfg.cam_alt_m > 0.0 {
+        if clamp_cam_water {
+            cfg.cam_alt_m.max(cam_water + 120.0)
+        } else {
+            cfg.cam_alt_m
+        }
+    } else {
+        let base_elev = scene.min_h.max(sea) + relief * cfg.cam_relief_ratio;
+        base_elev.max(cam_ground.max(cam_water) + min_ground_pad)
+    };
+    let cam_pos = Vec3(cam_x, cam_y, cam_z);
+    let look_x = (cfg.look_uv[0] - 0.5) * world;
+    let look_z = (cfg.look_uv[1] - 0.5) * world;
+    let (look_ground, look_water) = scene.sample_surface(look_x, look_z);
+    let look_pos = Vec3(look_x, look_ground.max(look_water) + cfg.look_alt_bias_m, look_z);
+    let forward = look_pos.sub(cam_pos).norm();
+    let right = forward.cross(Vec3(0.0, 1.0, 0.0)).norm();
+    let up = right.cross(forward).norm();
+    let aspect = cfg.width as f32 / cfg.height.max(1) as f32;
+    let tan_half_fov = (cfg.fov_deg.clamp(18.0, 90.0) * 0.5).to_radians().tan();
+    (cam_pos, forward, right, up, aspect, tan_half_fov, relief)
+}
+
 /// Renders a cinematic 3D perspective aerial photograph (`RGB8` buffer of `cfg.width * cfg.height * 3`).
 pub fn render_aerial(hf: &HeightField, biomes: &BiomeMap, cfg: AerialConfig) -> Vec<u8> {
     let scene = RenderScene::build(hf, biomes);
     let sun = sun_direction(cfg.sun_elev_deg, cfg.sun_azimuth_deg);
     let world = hf.scale.world_size_m;
     let sea = hf.scale.sea_level_m;
-    let relief = (scene.max_h - scene.min_h.max(sea)).max(200.0);
-
-    let cam_x = (cfg.cam_uv[0] - 0.5) * world;
-    let cam_z = (cfg.cam_uv[1] - 0.5) * world;
-    let (cam_ground, cam_water) = scene.sample_surface(cam_x, cam_z);
-    let cam_y = if cfg.cam_alt_m > 0.0 {
-        cfg.cam_alt_m.max(cam_water + 120.0)
-    } else {
-        let base_elev = scene.min_h.max(sea) + relief * cfg.cam_relief_ratio;
-        base_elev.max(cam_ground.max(cam_water) + 220.0)
-    };
-    let cam_pos = Vec3(cam_x, cam_y, cam_z);
-
-    let look_x = (cfg.look_uv[0] - 0.5) * world;
-    let look_z = (cfg.look_uv[1] - 0.5) * world;
-    let (look_ground, look_water) = scene.sample_surface(look_x, look_z);
-    let look_y = look_ground.max(look_water) + cfg.look_alt_bias_m;
-    let look_pos = Vec3(look_x, look_y, look_z);
-
-    let forward = look_pos.sub(cam_pos).norm();
-    let right = forward.cross(Vec3(0.0, 1.0, 0.0)).norm();
-    let up = right.cross(forward).norm();
-
-    let aspect = cfg.width as f32 / cfg.height.max(1) as f32;
-    let tan_half_fov = (cfg.fov_deg.clamp(18.0, 90.0) * 0.5).to_radians().tan();
+    let (cam_pos, forward, right, up, aspect, tan_half_fov, relief) =
+        build_aerial_camera(&scene, world, sea, scene.max_h, 220.0, true, &cfg);
     let cell = hf.cell_size_m().max(0.5);
     let max_t = world * 2.6;
     let half_w = world * 0.5;
@@ -1371,17 +1405,7 @@ pub fn render_aerial(hf: &HeightField, biomes: &BiomeMap, cfg: AerialConfig) -> 
                         * cfg.valley_mist
                         * 0.42;
 
-                    let haze_col = match cfg.lighting {
-                        LightingPreset::Alpenglow => Vec3(0.62, 0.30, 0.32),
-                        LightingPreset::Overcast => Vec3(0.46, 0.49, 0.53),
-                        LightingPreset::Noon => Vec3(0.40, 0.62, 0.86),
-                        LightingPreset::GoldenHour => match theme {
-                            BiomeTheme::Canyon => Vec3(0.56, 0.46, 0.39),
-                            BiomeTheme::Highland => Vec3(0.32, 0.40, 0.50),
-                            BiomeTheme::Volcanic => Vec3(0.28, 0.50, 0.68),
-                            BiomeTheme::Alpine => Vec3(0.28, 0.42, 0.64),
-                        },
-                    };
+                    let haze_col = haze_color_for(theme, cfg.lighting);
                     let mist_col = haze_col.lerp(Vec3(0.72, 0.76, 0.84), 0.38);
                     col = col.lerp(mist_col, valley_fog.clamp(0.0, 0.48));
                     col = col.lerp(haze_col, aerial);
@@ -1451,84 +1475,13 @@ pub fn render_volumetric(
     let sun = sun_direction(cfg.sun_elev_deg, cfg.sun_azimuth_deg);
     let world = hf.scale.world_size_m.max(1.0);
     let sea = hf.scale.sea_level_m;
-    let relief = (sdf.max_y - scene.min_h.max(sea)).max(200.0);
-
-    let cam_x = (cfg.cam_uv[0] - 0.5) * world;
-    let cam_z = (cfg.cam_uv[1] - 0.5) * world;
-    let (cam_ground, cam_water) = scene.sample_surface(cam_x, cam_z);
-    let cam_y = if cfg.cam_alt_m > 0.0 {
-        cfg.cam_alt_m
-    } else {
-        let base_elev = scene.min_h.max(sea) + relief * cfg.cam_relief_ratio;
-        base_elev.max(cam_ground.max(cam_water) + 180.0)
-    };
-    let cam_pos = Vec3(cam_x, cam_y, cam_z);
-
-    let look_x = (cfg.look_uv[0] - 0.5) * world;
-    let look_z = (cfg.look_uv[1] - 0.5) * world;
-    let (look_ground, look_water) = scene.sample_surface(look_x, look_z);
-    let look_y = look_ground.max(look_water) + cfg.look_alt_bias_m;
-    let look_pos = Vec3(look_x, look_y, look_z);
-
-    let forward = look_pos.sub(cam_pos).norm();
-    let right = forward.cross(Vec3(0.0, 1.0, 0.0)).norm();
-    let up = right.cross(forward).norm();
-
-    let aspect = cfg.width as f32 / cfg.height.max(1) as f32;
-    let tan_half_fov = (cfg.fov_deg.clamp(18.0, 90.0) * 0.5).to_radians().tan();
+    let (cam_pos, forward, right, up, aspect, tan_half_fov, relief) =
+        build_aerial_camera(&scene, world, sea, sdf.max_y, 180.0, false, &cfg);
     let max_t = world * 2.6;
     let half_w = world * 0.5;
     let theme = biomes.theme;
-
-    let (mut sun_col, mut sky_fill, bounce_col) = match theme {
-        BiomeTheme::Alpine => (
-            Vec3(2.15, 1.82, 1.42),
-            Vec3(0.18, 0.34, 0.68),
-            Vec3(0.07, 0.09, 0.12),
-        ),
-        BiomeTheme::Canyon => (
-            Vec3(2.25, 1.62, 1.02),
-            Vec3(0.20, 0.31, 0.56),
-            Vec3(0.28, 0.11, 0.045),
-        ),
-        BiomeTheme::Volcanic => (
-            Vec3(2.10, 1.92, 1.56),
-            Vec3(0.18, 0.40, 0.68),
-            Vec3(0.06, 0.10, 0.08),
-        ),
-        BiomeTheme::Highland => (
-            Vec3(1.95, 1.64, 1.24),
-            Vec3(0.20, 0.30, 0.48),
-            Vec3(0.07, 0.09, 0.06),
-        ),
-    };
-    match cfg.lighting {
-        LightingPreset::GoldenHour => {}
-        LightingPreset::Noon => {
-            sun_col = Vec3(2.45, 2.40, 2.32);
-            sky_fill = Vec3(0.26, 0.48, 0.82);
-        }
-        LightingPreset::Alpenglow => {
-            sun_col = Vec3(2.35, 1.02, 0.66);
-            sky_fill = Vec3(0.24, 0.17, 0.42);
-        }
-        LightingPreset::Overcast => {
-            sun_col = Vec3(0.75, 0.78, 0.84);
-            sky_fill = Vec3(0.58, 0.62, 0.68);
-        }
-    }
-
-    let haze_col = match cfg.lighting {
-        LightingPreset::Alpenglow => Vec3(0.62, 0.30, 0.32),
-        LightingPreset::Overcast => Vec3(0.46, 0.49, 0.53),
-        LightingPreset::Noon => Vec3(0.40, 0.62, 0.86),
-        LightingPreset::GoldenHour => match theme {
-            BiomeTheme::Canyon => Vec3(0.56, 0.46, 0.39),
-            BiomeTheme::Highland => Vec3(0.32, 0.40, 0.50),
-            BiomeTheme::Volcanic => Vec3(0.28, 0.50, 0.68),
-            BiomeTheme::Alpine => Vec3(0.28, 0.42, 0.64),
-        },
-    };
+    let (sun_col, sky_fill, bounce_col) = theme_lighting_colors(theme, cfg.lighting);
+    let haze_col = haze_color_for(theme, cfg.lighting);
 
     let aa = cfg.aa_samples.clamp(1, 2);
     let sub_offsets: &[(f32, f32)] = if aa == 2 {
@@ -1841,6 +1794,47 @@ pub fn render_diagnostic(hf: &HeightField, out_w: usize, out_h: usize) -> Vec<u8
         }
     }
     rgb
+}
+
+/// Shared 3-view preview renderer (`aerial.png`, `satellite.png`, `diagnostic.png`) used by both
+/// CLI (`strath build --render`) and MCP (`strath_render`).
+#[inline(never)]
+pub fn render_preview_bundle(
+    dir: &std::path::Path,
+    hf: &HeightField,
+    biomes: &BiomeMap,
+    volumetric_features: &[VolumetricFeature],
+    acfg: AerialConfig,
+    force_volumetric: bool,
+) -> Result<(), String> {
+    #[inline(never)]
+    fn wr_png(dir: &std::path::Path, name: &str, w: usize, h: usize, rgb: &[u8]) -> Result<(), String> {
+        let p = dir.join(name);
+        crate::io::png::write_rgb8_png(&p, w, h, rgb)
+            .map_err(|e| format!("failed to write `{}`: {e}", p.display()))
+    }
+    let aerial = if force_volumetric || !volumetric_features.is_empty() {
+        render_volumetric(hf, biomes, volumetric_features, acfg)
+    } else {
+        render_aerial(hf, biomes, acfg)
+    };
+    wr_png(dir, "aerial.png", acfg.width, acfg.height, &aerial)?;
+
+    let sat_sz = acfg.height.min(1024);
+    let sat = render_satellite(
+        hf,
+        biomes,
+        sat_sz,
+        sat_sz,
+        acfg.sun_elev_deg + 10.0,
+        acfg.sun_azimuth_deg,
+    );
+    wr_png(dir, "satellite.png", sat_sz, sat_sz, &sat)?;
+
+    let diag = render_diagnostic(hf, sat_sz, sat_sz);
+    let dw = (sat_sz / 2) * 2;
+    wr_png(dir, "diagnostic.png", dw, dw, &diag)?;
+    Ok(())
 }
 
 #[cfg(test)]

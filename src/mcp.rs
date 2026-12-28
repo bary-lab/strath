@@ -9,26 +9,14 @@
 use crate::dsl::{TerrainPackage, execute_pipeline, parse_dsl, preset_dsl, preset_names};
 use crate::eval::{evaluate_and_autofix, evaluate_terrain};
 use crate::gpu::{ComputeBackend, active_device_info};
-use crate::hydrology::compute_watersheds;
+use crate::io::export_full_bundle;
 use crate::io::geojson::{
-    export_contours_geojson, export_flood_zones_geojson, export_roads_geojson,
-    export_scatter_geojson,
+    export_flood_zones_geojson, export_roads_geojson, export_scatter_geojson,
 };
 use crate::io::html::write_html_inspector;
-use crate::io::mesh::{
-    build_rtin_lod_pyramid, write_glb, write_glb_textured, write_obj, write_usda,
-};
-use crate::io::png::write_rgb8_png;
-use crate::io::raster::{
-    export_default_splatmap, write_albedo_png, write_erosion_masks_png, write_esri_asc, write_exr,
-    write_geotiff, write_heightmap_png, write_mask_png16, write_normal_map_png, write_orm_png,
-    write_r16, write_rivers_geojson, write_scatter_csv, write_splatmaps, write_unity_raw,
-};
+use crate::io::raster::{export_default_splatmap, write_mask_png16};
 pub use crate::json::{JsonVal, escape_json_str, parse_json};
-use crate::render::{
-    AerialConfig, LightingPreset, render_aerial, render_diagnostic, render_satellite,
-    render_volumetric,
-};
+use crate::render::{AerialConfig, LightingPreset, render_preview_bundle};
 use crate::volumetric::{VolumetricMeshConfig, export_volumetric_glb, export_volumetric_obj};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -122,9 +110,9 @@ impl McpServer {
                         "{{\"engine\":\"strath {}\",\"device\":\"{} ({})\",\"gpu\":{},",
                         "\"presets\":[\"alpine\",\"canyon\",\"volcanic\",\"highland\"],",
                         "\"dsl_ops\":[\"world\",\"import_dem\",\"import_asc\",\"import_r16\",\"import_png\",\"import_geotiff\",\"import_geojson\",\"ridged\",\"swiss\",\"fbm\",\"warp\",\"tectonic\",\"fault_scarp\",\"strata\",\"mesa_strata\",\"contour_terraces\",",
-                        "\"volcano\",\"stratovolcano\",\"lava_flow\",\"impact_crater\",\"canyon\",\"canyon_river\",\"glacial_valley\",\"fjord_carve\",\"island\",\"highland\",\"karst_dissolve\",\"badlands\",\"sand_dunes\",\"loch\",\"normalize\",",
+                        "\"volcano\",\"stratovolcano\",\"lava_flow\",\"impact_crater\",\"canyon\",\"canyon_river\",\"glacial_valley\",\"fjord_carve\",\"cirque\",\"island\",\"atoll\",\"highland\",\"karst_dissolve\",\"badlands\",\"sand_dunes\",\"loch\",\"normalize\",",
                         "\"flatten_spline\",\"stamp_plateau\",\"grade_pad\",\"carve_corridor\",\"auto_road\",\"overhang_cliff\",\"carve_arch\",\"carve_cave\",",
-                        "\"mask_height\",\"mask_slope\",\"mask_aspect\",\"mask_alpine_zones\",\"mask_prominence\",\"mask_traversability\",\"mask_curvature\",\"mask_curvature_zt\",\"mask_flow\",\"mask_cavity\",\"mask_insolation\",\"mask_watershed\",\"mask_snow_drift\",\"mask_viewshed\",\"mask_viewshed_multi\",\"mask_landslide\",\"mask_landform\",\"mask_flood\",\"mask_twi\",\"mask_spi\",\"mask_vrm\",\"mask_wind_exposure\",\"mask_tpi\",\"mask_wildfire\",\"mask_soil_erosion\",\"mask_svf\",\"mask_openness\",\"mask_distance_to_stream\",\"mask_hillshade\",\"mask_suitability\",\"mask_avalanche\",\"mask_combine\",\"mask_blur\",\"apply_hardness\",",
+                        "\"mask_height\",\"mask_slope\",\"mask_aspect\",\"mask_alpine_zones\",\"mask_prominence\",\"mask_traversability\",\"mask_ridges\",\"mask_curvature\",\"mask_curvature_zt\",\"mask_flow\",\"mask_cavity\",\"mask_insolation\",\"mask_watershed\",\"mask_snow_drift\",\"mask_viewshed\",\"mask_viewshed_multi\",\"mask_landslide\",\"mask_landform\",\"mask_flood\",\"mask_twi\",\"mask_spi\",\"mask_vrm\",\"mask_wind_exposure\",\"mask_tpi\",\"mask_wildfire\",\"mask_soil_erosion\",\"mask_svf\",\"mask_openness\",\"mask_distance_to_stream\",\"mask_hillshade\",\"mask_suitability\",\"mask_avalanche\",\"mask_combine\",\"mask_blur\",\"apply_hardness\",",
                         "\"erode_sw\",\"erode_drop\",\"thermal\",\"erode_glacial\",\"glacial_carve\",\"erode_coastal\",\"coastal_erosion\",\"erode_wind\",\"hydro\",\"plunge_pools\",\"river_meander\",\"river_delta\",\"alluvial_fan\",\"braided_river\",\"biome\",\"scatter\",\"scatter_points\"]}}"
                     ),
                     env!("CARGO_PKG_VERSION"),
@@ -261,27 +249,14 @@ impl McpServer {
                     .and_then(|a| a.get("volumetric"))
                     .and_then(JsonVal::as_bool)
                     .unwrap_or(false);
-                let aerial = if force_vol || !pkg.volumetric_features.is_empty() {
-                    render_volumetric(&pkg.field, &pkg.biomes, &pkg.volumetric_features, acfg)
-                } else {
-                    render_aerial(&pkg.field, &pkg.biomes, acfg)
-                };
-                write_rgb8_png(&aerial_path, rw, rh, &aerial).map_err(|e| e.to_string())?;
-
-                let sat_sz = rh.min(1024);
-                let sat = render_satellite(
+                render_preview_bundle(
+                    dir,
                     &pkg.field,
                     &pkg.biomes,
-                    sat_sz,
-                    sat_sz,
-                    acfg.sun_elev_deg + 10.0,
-                    acfg.sun_azimuth_deg,
-                );
-                write_rgb8_png(&sat_path, sat_sz, sat_sz, &sat).map_err(|e| e.to_string())?;
-
-                let diag = render_diagnostic(&pkg.field, sat_sz, sat_sz);
-                let dw = (sat_sz / 2) * 2;
-                write_rgb8_png(&diag_path, dw, dw, &diag).map_err(|e| e.to_string())?;
+                    &pkg.volumetric_features,
+                    acfg,
+                    force_vol,
+                )?;
 
                 Ok(format!(
                     "{{\"aerial\":\"{}\",\"satellite\":\"{}\",\"diagnostic\":\"{}\"}}",
@@ -310,39 +285,12 @@ impl McpServer {
                 let dir = Path::new(out_dir);
                 io_str(std::fs::create_dir_all(dir))?;
 
-                let p_obj = dir.join("terrain_lod0.obj");
-                let p_usd = dir.join("terrain_lod0.usda");
-
-                let rasters: [std::io::Result<()>; 13] = [
-                    write_heightmap_png(&dir.join("height16.png"), &pkg.field),
-                    write_r16(&dir.join("height16.r16"), &pkg.field),
-                    write_unity_raw(&dir.join("height16_unity.raw"), &pkg.field),
-                    write_exr(&dir.join("height32.exr"), &pkg.field),
-                    write_geotiff(&dir.join("height32.tif"), &pkg.field),
-                    write_esri_asc(&dir.join("height32.asc"), &pkg.field),
-                    write_normal_map_png(&dir.join("normal.png"), &pkg.field),
-                    write_albedo_png(&dir.join("albedo.png"), &pkg.field, &pkg.biomes),
-                    write_orm_png(&dir.join("orm.png"), &pkg.field, &pkg.biomes),
-                    write_erosion_masks_png(&dir.join("erosion_masks.png"), &pkg.field, &pkg.biomes),
-                    write_splatmaps(&dir.join("splat0.png"), &dir.join("splat1.png"), &pkg.biomes),
-                    write_scatter_csv(&dir.join("scatter.csv"), &pkg.scatter),
-                    write_rivers_geojson(&dir.join("rivers.geojson"), &pkg.hydrology.rivers, &pkg.field),
-                ];
-                for r in rasters {
-                    io_str(r)?;
-                }
-                let (lo_e, hi_e) = pkg.field.elevation_range();
-                let default_ci = if (hi_e - lo_e) > 1600.0 { 100.0 } else { 50.0 };
                 let contour_ci = args
                     .and_then(|a| a.get("contour_interval_m"))
                     .and_then(JsonVal::as_f64)
-                    .map(|v| (v as f32).max(1.0))
-                    .unwrap_or(default_ci);
-                io_str(export_contours_geojson(&dir.join("contours.geojson"), &pkg.field, contour_ci))?;
-                io_str(std::fs::write(
-                    dir.join("watersheds.json"),
-                    compute_watersheds(&pkg.field, 16).to_json(),
-                ))?;
+                    .map(|v| (v as f32).max(1.0));
+                let [v0, t0, t1, t2, t3] =
+                    export_full_bundle(dir, pkg, lod_err, contour_ci, true, false)?;
                 if !pkg.roads.is_empty() {
                     io_str(export_roads_geojson(&dir.join("roads.geojson"), &pkg.roads))?;
                 }
@@ -359,20 +307,6 @@ impl McpServer {
                     &pkg.pcg_points,
                     pkg.field.scale.world_size_m,
                 ))?;
-
-                let [mesh0, mesh1, mesh2, mesh3] =
-                    build_rtin_lod_pyramid(&pkg.field, lod_err, 513, true);
-                for (lvl, m) in [&mesh0, &mesh1, &mesh2, &mesh3].iter().enumerate() {
-                    io_str(write_glb(&dir.join(format!("terrain_lod{lvl}.glb")), m))?;
-                }
-                io_str(write_glb_textured(
-                    &dir.join("terrain_pbr_lod0.glb"),
-                    &mesh0,
-                    &pkg.field,
-                    &pkg.biomes,
-                ))?;
-                io_str(write_obj(&p_obj, &mesh0))?;
-                io_str(write_usda(&p_usd, &mesh0))?;
 
                 if !pkg.masks.is_empty() {
                     let mdir = dir.join("masks");
@@ -423,12 +357,12 @@ impl McpServer {
                         "\"terrain_lod0.glb\",\"terrain_lod1.glb\",\"terrain_lod2.glb\",\"terrain_lod3.glb\",\"terrain_pbr_lod0.glb\",\"terrain_lod0.obj\",\"terrain_lod0.usda\"]}}"
                     ),
                     escape_json_str(out_dir),
-                    mesh0.vertex_count(),
-                    mesh0.triangle_count(),
-                    mesh0.triangle_count(),
-                    mesh1.triangle_count(),
-                    mesh2.triangle_count(),
-                    mesh3.triangle_count(),
+                    v0,
+                    t0,
+                    t0,
+                    t1,
+                    t2,
+                    t3,
                     pkg.masks.len(),
                     vol_tris
                 ))
@@ -461,15 +395,15 @@ impl McpServer {
 
 const TOOLS_SCHEMA_JSON: &str = concat!(
     "[",
-    "{\"name\":\"strath_list\",\"description\":\"List built-in terrain presets, concise DSL operators, and GPU/CPU compute device.\",",
+    "{\"name\":\"strath_list\",\"description\":\"List presets, DSL operators, and compute device.\",",
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},",
-    "{\"name\":\"strath_generate\",\"description\":\"Generate a physically eroded open-world terrain from a preset name or concise pipeline DSL (<1,000 tokens).\",",
+    "{\"name\":\"strath_generate\",\"description\":\"Generate terrain from preset or pipeline DSL.\",",
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"preset\":{\"type\":\"string\",\"enum\":[\"alpine\",\"canyon\",\"volcanic\",\"highland\"]},\"dsl\":{\"type\":\"string\"},\"resolution\":{\"type\":\"integer\",\"default\":512},\"seed\":{\"type\":\"integer\"},\"cpu\":{\"type\":\"boolean\",\"default\":false}}}},",
-    "{\"name\":\"strath_eval\",\"description\":\"Audit slope distribution, spikes, NaNs, tileable seams, open-world walkability & hydrology connectivity; optionally autofix defects.\",",
+    "{\"name\":\"strath_eval\",\"description\":\"Audit terrain geomorphology and walkability; optional autofix.\",",
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"autofix\":{\"type\":\"boolean\",\"default\":false}}}},",
-    "{\"name\":\"strath_render\",\"description\":\"Render cinematic 3D aerial view (automatic 3D SDF sphere-tracing when volumetric features exist, time-of-day lighting, sun angles, fog, 2-layer volumetric clouds & optional 4x RGSS SSAA), satellite orthographic map, and 4-quadrant diagnostic PNGs.\",",
+    "{\"name\":\"strath_render\",\"description\":\"Render 3D aerial (or 3D SDF volumetric), satellite, and 4-quad diagnostic PNGs.\",",
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out_dir\":{\"type\":\"string\",\"default\":\"out\"},\"width\":{\"type\":\"integer\",\"default\":960},\"height\":{\"type\":\"integer\",\"default\":540},\"aa\":{\"type\":\"integer\",\"default\":1},\"lighting\":{\"type\":\"string\",\"enum\":[\"golden_hour\",\"noon\",\"alpenglow\",\"overcast\"]},\"sun_az\":{\"type\":\"number\"},\"sun_el\":{\"type\":\"number\"},\"fog\":{\"type\":\"number\"},\"clouds\":{\"type\":\"number\"},\"volumetric\":{\"type\":\"boolean\",\"default\":false}}}},",
-    "{\"name\":\"strath_export\",\"description\":\"Export 16-bit PNG, RAW .r16, Unity .raw, Float32 EXR & GeoTIFF .tif, normals, PBR albedo/ORM/masks, 8-channel biome splatmaps, named masks, scatter CSV, river & contour GeoJSON, watertight LOD0-LOD3 .glb + embedded-PBR terrain_pbr_lod0.glb/.obj/.usda, optional 3D volumetric overhang/arch/cave .glb/.obj, and optional zero-CDN HTML5 inspector.\",",
+    "{\"name\":\"strath_export\",\"description\":\"Export heightmaps, PBR maps, splatmaps, GeoJSON, LOD0-3 GLB/OBJ/USDA, volumetric mesh, and HTML5 inspector.\",",
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"out_dir\":{\"type\":\"string\",\"default\":\"out\"},\"lod_error_m\":{\"type\":\"number\",\"default\":5.0},\"contour_interval_m\":{\"type\":\"number\",\"default\":50.0},\"volumetric_mesh\":{\"type\":\"boolean\",\"default\":false},\"html\":{\"type\":\"boolean\",\"default\":false}}}}",
     "]"
 );

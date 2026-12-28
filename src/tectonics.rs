@@ -2501,6 +2501,254 @@ pub fn apply_fjord_carve(hf: &mut HeightField, cfg: FjordCarveConfig) {
     }
 }
 
+/// Configuration for high-alpine glacial cirque / armchair amphitheater carving (`cirque`).
+#[derive(Debug, Clone, Copy)]
+pub struct CirqueConfig {
+    /// Center X (`0..=1` normalized UV or meters if `> 1.0`; default `0.5`).
+    pub x: f32,
+    /// Center Y (`0..=1` normalized UV or meters if `> 1.0`; default `0.5`).
+    pub y: f32,
+    /// Compass azimuth of the open glacier outlet mouth in degrees (`0=N, 90=E, 180=S, 270=W`; default `0.0`).
+    pub azimuth_deg: f32,
+    /// Amphitheater radius in meters (default `300.0`).
+    pub radius_m: f32,
+    /// Maximum cirque floor excavation depth in meters (default `140.0`).
+    pub depth_m: f32,
+    /// Headwall cliff steepness factor (`1.2..=4.0`, higher = steeper semicircular arête headwall; default `2.2`).
+    pub headwall: f32,
+}
+
+impl Default for CirqueConfig {
+    fn default() -> Self {
+        Self {
+            x: 0.5,
+            y: 0.5,
+            azimuth_deg: 0.0,
+            radius_m: 300.0,
+            depth_m: 140.0,
+            headwall: 2.2,
+        }
+    }
+}
+
+/// Carves a classic alpine semicircular glacial cirque with a sheer curved headwall opposite
+/// `azimuth_deg`, an overdeepened tarn basin floor, and an open glaciated threshold mouth.
+#[inline(never)]
+pub fn apply_cirque(hf: &mut HeightField, cfg: CirqueConfig) {
+    let w = hf.width;
+    let h = hf.height;
+    if w < 3 || h < 3 || !cfg.radius_m.is_finite() || cfg.radius_m <= 1.0 || cfg.depth_m <= 0.5 {
+        return;
+    }
+
+    let world = hf.scale.world_size_m.max(1.0);
+    let cell_m = hf.cell_size_m().max(0.25);
+    let to_m = |v: f32| if (0.0..=1.0).contains(&v) { v * world } else { v };
+    let cx = to_m(cfg.x);
+    let cy = to_m(cfg.y);
+    let radius = cfg.radius_m.clamp(cell_m * 2.0, world * 0.48);
+    let depth = cfg.depth_m.clamp(2.0, 1500.0);
+    let hw = cfg.headwall.clamp(1.0, 4.5);
+
+    // Compass opening vector: 0° = N (-y), 90° = E (+x)
+    let az = cfg.azimuth_deg.to_radians();
+    let ox = az.sin();
+    let oy = -az.cos();
+    let max_r = radius * 1.45;
+    let heights = hf.combined_heights();
+
+    for y in 0..h {
+        let dy = y as f32 * cell_m - cy;
+        if dy.abs() > max_r {
+            continue;
+        }
+        let row_off = y * w;
+        for x in 0..w {
+            let dx = x as f32 * cell_m - cx;
+            let r = dx.hypot(dy);
+            if r > max_r {
+                continue;
+            }
+            let u = r / radius;
+            let align = if r > 1e-4 { (dx * ox + dy * oy) / r } else { 0.0 };
+            // Open mouth factor: 0 on headwall/flanks, 1 directly out the glacial outlet
+            let mouth = smoothstep(0.15, 0.92, align);
+            let r_eff = 1.0 + 0.35 * mouth;
+            let un = u / r_eff;
+            if un >= 1.08 {
+                continue;
+            }
+
+            // Headwall uses high exponent (sheer vertical back cliff); mouth transitions gently
+            let wall_exp = (hw * 2.1) * (1.0 - mouth) + 1.25 * mouth;
+            let bowl = (1.0 - un.clamp(0.0, 1.0).powf(wall_exp)).clamp(0.0, 1.0);
+            // Gentle glacial overdeepening hollow near center, lip rises slightly toward mouth threshold
+            let tarn = 1.0 + 0.14 * (1.0 - smoothstep(0.0, 0.65, u)) * (1.0 - 0.6 * mouth);
+            let mouth_taper = 1.0 - 0.42 * mouth * smoothstep(0.35, 1.0, un);
+            let cut = (depth * bowl * tarn * mouth_taper).min(depth * 1.15);
+
+            // Subtle arête rim sharpening along the back headwall crest
+            let head_mask = smoothstep(-0.15, -0.85, align);
+            let rim_band = (1.0 - ((u - 1.02) / 0.14).abs()).clamp(0.0, 1.0);
+            let arete_lift = depth * 0.08 * head_mask * rim_band * rim_band;
+
+            let i = row_off + x;
+            if !heights[i].is_finite() {
+                continue;
+            }
+            if cut > 1e-4 {
+                let take_sed = hf.sediment[i].min(cut);
+                hf.sediment[i] -= take_sed;
+                hf.bedrock[i] -= cut - take_sed;
+                hf.glacial[i] += cut;
+                hf.wear[i] += cut;
+                let wall_band = 4.0 * bowl * (1.0 - bowl);
+                hf.hardness[i] =
+                    (hf.hardness[i] + 0.25 * wall_band * (1.0 - 0.6 * mouth)).clamp(0.15, 0.98);
+            }
+            if arete_lift > 1e-4 {
+                hf.bedrock[i] += arete_lift;
+            }
+        }
+    }
+}
+
+/// Configuration for tropical coral atoll, central lagoon & reef pass (`atoll`).
+#[derive(Debug, Clone, Copy)]
+pub struct AtollConfig {
+    /// Center X (`0..=1` normalized UV or meters if `> 1.0`; default `0.5`).
+    pub x: f32,
+    /// Center Y (`0..=1` normalized UV or meters if `> 1.0`; default `0.5`).
+    pub y: f32,
+    /// Annular reef ring radius in meters (default `600.0`).
+    pub radius_m: f32,
+    /// Coral reef rim width in meters (default `90.0`).
+    pub rim_width_m: f32,
+    /// Emergent reef motu crest height above sea level in meters (default `12.0`).
+    pub rim_height_m: f32,
+    /// Central lagoon floor depth below sea level in meters (default `35.0`).
+    pub lagoon_depth_m: f32,
+    /// Optional compass azimuth (degrees) for a navigable deep reef pass opening (`None` = closed ring).
+    pub pass_angle_deg: Option<f32>,
+    pub seed: u32,
+}
+
+impl Default for AtollConfig {
+    fn default() -> Self {
+        Self {
+            x: 0.5,
+            y: 0.5,
+            radius_m: 600.0,
+            rim_width_m: 90.0,
+            rim_height_m: 12.0,
+            lagoon_depth_m: 35.0,
+            pass_angle_deg: Some(90.0),
+            seed: 42,
+        }
+    }
+}
+
+/// Shapes a tropical coral atoll with an emergent annular coral reef ring (`+rim_height_m`),
+/// a shallow turquoise central lagoon (`-lagoon_depth_m`), a steep outer submarine fore-reef
+/// dropoff, and an optional navigable deep pass channel at `pass_angle_deg`.
+#[inline(never)]
+pub fn apply_atoll(hf: &mut HeightField, cfg: AtollConfig) {
+    let w = hf.width;
+    let h = hf.height;
+    if w < 3 || h < 3 || !cfg.radius_m.is_finite() || cfg.radius_m <= 1.0 {
+        return;
+    }
+
+    let world = hf.scale.world_size_m.max(1.0);
+    let cell_m = hf.cell_size_m().max(0.25);
+    let to_m = |v: f32| if (0.0..=1.0).contains(&v) { v * world } else { v };
+    let cx = to_m(cfg.x);
+    let cy = to_m(cfg.y);
+    let radius = cfg.radius_m.clamp(cell_m * 3.0, world * 0.45);
+    let rim_w = cfg.rim_width_m.clamp(cell_m * 1.5, radius * 0.6);
+    let rim_h = cfg.rim_height_m.clamp(0.5, 200.0);
+    let lag_d = cfg.lagoon_depth_m.clamp(1.0, 400.0);
+    let sea = hf.scale.sea_level_m;
+    let abyss_z = sea - (lag_d * 2.6).max(90.0);
+
+    let ph1 = ((cfg.seed.wrapping_mul(1_664_525) & 0xFFFF) as f32 / 65_535.0) * std::f32::consts::TAU;
+    let ph2 = ((cfg.seed.wrapping_mul(2_269_547) & 0xFFFF) as f32 / 65_535.0) * std::f32::consts::TAU;
+    let ph3 = ((cfg.seed.wrapping_mul(69_069) & 0xFFFF) as f32 / 65_535.0) * std::f32::consts::TAU;
+    let pass_half_deg = ((rim_w * 0.85) / radius).to_degrees().clamp(7.0, 22.0);
+    let outer_limit = radius * 1.95 + rim_w;
+
+    for y in 0..h {
+        let dy = y as f32 * cell_m - cy;
+        if dy.abs() > outer_limit {
+            continue;
+        }
+        let row_off = y * w;
+        for x in 0..w {
+            let dx = x as f32 * cell_m - cx;
+            let r = dx.hypot(dy);
+            if r > outer_limit {
+                continue;
+            }
+            let ang_rad = dx.atan2(-dy); // compass: 0 = N (-y), pi/2 = E (+x)
+            let ang_deg = ang_rad.to_degrees().rem_euclid(360.0);
+
+            // Subtle organic reef-ring modulation (stays cleanly circular for analytical checks)
+            let r_mod = radius
+                * (1.0
+                    + 0.045 * (3.0 * ang_rad + ph1).sin()
+                    + 0.025 * (5.0 * ang_rad + ph2).cos());
+            let d_rim = r - r_mod;
+            let hw = rim_w * 0.5;
+
+            // 1. Annular emergent reef crown (Gaussian-like bell centered on r = r_mod)
+            let rim_t = (d_rim / hw).abs();
+            let rim_profile = (-1.6 * rim_t * rim_t).exp();
+            let motu_var = 0.88 + 0.12 * (4.0 * ang_rad + ph3).sin();
+
+            // 2. Reef pass channel breach at optional pass_angle_deg
+            let pass_cut = if let Some(pa) = cfg.pass_angle_deg {
+                let mut da = (ang_deg - pa.rem_euclid(360.0)).abs();
+                if da > 180.0 {
+                    da = 360.0 - da;
+                }
+                1.0 - smoothstep(pass_half_deg * 0.45, pass_half_deg * 1.35, da)
+            } else {
+                0.0
+            };
+
+            // 3. Base radial elevation: central lagoon bowl -> reef flat -> steep outer fore-reef drop
+            let base_z = if d_rim <= 0.0 {
+                let lag_u = (r / (r_mod - hw * 0.6).max(1.0)).clamp(0.0, 1.0);
+                // Flat lagoon floor rising gently on inner sandy apron
+                let apron = smoothstep(0.62, 1.0, lag_u);
+                (sea - lag_d) + apron * (lag_d * 0.85)
+            } else {
+                let out_u = (d_rim / (radius * 0.75 + rim_w)).clamp(0.0, 1.0);
+                let drop = smoothstep(0.0, 1.0, out_u.powf(0.7));
+                (sea - lag_d * 0.15) * (1.0 - drop) + abyss_z * drop
+            };
+
+            let rim_top = sea + rim_h * motu_var;
+            let pass_floor = sea - lag_d * 0.72;
+            let eff_rim_top = rim_top * (1.0 - pass_cut) + pass_floor * pass_cut;
+            let target_z = base_z * (1.0 - rim_profile) + eff_rim_top * rim_profile;
+
+            // Smooth blend with surrounding ocean floor beyond outer fore-reef
+            let blend = 1.0 - smoothstep(radius * 1.45 + rim_w, outer_limit, r);
+            let i = row_off + x;
+            let cur_z = hf.bedrock[i] + hf.sediment[i];
+            if !cur_z.is_finite() {
+                continue;
+            }
+            let new_z = cur_z + (target_z - cur_z) * blend;
+            // Deposit coral sand on emergent motus & shallow inner lagoon apron
+            let coral_sand = (rim_profile * (1.0 - pass_cut) * 2.5 + if d_rim < 0.0 { 1.2 } else { 0.0 }) * blend;
+            hf.sediment[i] = coral_sand.max(0.0);
+            hf.bedrock[i] = new_z - hf.sediment[i];
+        }
+    }
+}
+
 #[inline]
 pub fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
@@ -3362,5 +3610,110 @@ mod tests {
         assert_eq!(a.glacial, b.glacial);
         assert!((a.elevation(2, 32) - 260.0).abs() < 1e-4);
         assert!(a.elevation_range().0 < -40.0);
+    }
+
+    #[test]
+    fn cirque_carves_steep_headwall_opposite_open_mouth_and_is_deterministic() {
+        let scale = WorldScale {
+            world_size_m: 1600.0, // 81x81 => cell_m = 20m
+            max_elevation_m: 1600.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let mut a = HeightField::new(81, 81, scale);
+        a.bedrock.fill(900.0);
+        let mut b = a.clone();
+
+        // Opening faces North (azimuth = 0°, -y); steep headwall faces South (+y)
+        let cfg = CirqueConfig {
+            x: 0.5,
+            y: 0.5,
+            azimuth_deg: 0.0,
+            radius_m: 320.0,
+            depth_m: 160.0,
+            headwall: 2.5,
+        };
+        apply_cirque(&mut a, cfg);
+        apply_cirque(&mut b, cfg);
+
+        assert_eq!(a.count_non_finite(), 0);
+        assert_eq!(a.bedrock, b.bedrock);
+        assert_eq!(a.glacial, b.glacial);
+
+        // Basin floor depressed deeply near center (x=40, y=40)
+        let floor_z = a.elevation(40, 40);
+        assert!(floor_z < 760.0, "cirque floor expected < 760m, got {floor_z:.1}m");
+        assert!(a.glacial[a.idx(40, 40)] > 100.0);
+
+        // Max slope along South headwall (y=50..=58) must strictly exceed open North mouth slope (y=22..=30)
+        let headwall_max = (50..=58)
+            .map(|y| a.slope_rad(40, y).to_degrees())
+            .fold(0.0f32, f32::max);
+        let mouth_max = (22..=30)
+            .map(|y| a.slope_rad(40, y).to_degrees())
+            .fold(0.0f32, f32::max);
+        assert!(
+            headwall_max > mouth_max + 8.0,
+            "cirque headwall ({headwall_max:.1}°) must be significantly steeper than open mouth ({mouth_max:.1}°)"
+        );
+    }
+
+    #[test]
+    fn atoll_builds_emergent_coral_rim_lagoon_and_navigable_reef_pass() {
+        let scale = WorldScale {
+            world_size_m: 2560.0, // 65x65 => cell_m = 40m
+            max_elevation_m: 400.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let mut a = HeightField::new(65, 65, scale);
+        a.bedrock.fill(-120.0);
+        let mut b = a.clone();
+
+        // Reef pass at East (90° = +x); intact opposite rim at West (270° = -x)
+        let cfg = AtollConfig {
+            x: 0.5,
+            y: 0.5,
+            radius_m: 560.0,
+            rim_width_m: 120.0,
+            rim_height_m: 14.0,
+            lagoon_depth_m: 36.0,
+            pass_angle_deg: Some(90.0),
+            seed: 93,
+        };
+        apply_atoll(&mut a, cfg);
+        apply_atoll(&mut b, cfg);
+
+        assert_eq!(a.count_non_finite(), 0);
+        assert_eq!(a.bedrock, b.bedrock);
+        assert_eq!(a.sediment, b.sediment);
+
+        // Central lagoon submerged near -lagoon_depth_m
+        let lag_z = a.elevation(32, 32);
+        assert!(lag_z < -20.0 && lag_z > -45.0, "lagoon center expected near -36m, got {lag_z:.1}m");
+
+        // Intact West rim (x = 15..22, y = 32) rises clearly above sea level
+        let west_rim_max = (15..=22)
+            .map(|x| a.elevation(x, 32))
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(west_rim_max > 8.0, "intact coral rim must emerge above sea level, got {west_rim_max:.2}m");
+
+        // East reef pass (x = 42..49, y = 32) is breached below sea level & far lower than intact rim
+        let east_pass_max = (42..=49)
+            .map(|x| a.elevation(x, 32))
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            east_pass_max < -5.0 && east_pass_max + 15.0 < west_rim_max,
+            "reef pass ({east_pass_max:.2}m) must breach below sea level vs intact rim ({west_rim_max:.2}m)"
+        );
+
+        // Closed atoll (pass_angle_deg = None) keeps East rim emergent too
+        let mut closed = HeightField::new(65, 65, scale);
+        closed.bedrock.fill(-120.0);
+        apply_atoll(&mut closed, AtollConfig { pass_angle_deg: None, ..cfg });
+        let closed_east = (42..=49)
+            .map(|x| closed.elevation(x, 32))
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(closed_east > 8.0, "closed atoll East rim expected > 8m, got {closed_east:.2}m");
     }
 }

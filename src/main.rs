@@ -17,29 +17,22 @@ use strath::gpu::{
     erode_shallow_water, erode_thermal,
 };
 use strath::hydrology::compute_watersheds;
+use strath::io::export_full_bundle;
 use strath::io::geojson::{
     export_contours_geojson, export_flood_zones_geojson, export_roads_geojson,
     export_scatter_geojson,
 };
 use strath::io::html::write_html_inspector;
-use strath::io::mesh::{
-    build_rtin_lod_mesh, build_rtin_lod_pyramid, export_terrain_usda, write_glb,
-    write_glb_textured, write_obj, write_usda,
-};
+use strath::io::mesh::{build_rtin_lod_mesh, export_terrain_usda, write_glb_textured};
 use strath::io::png::write_rgb8_png;
 use strath::io::raster::{
-    export_default_splatmap, export_splatmap, write_albedo_png, write_erosion_masks_png,
-    write_esri_asc, write_exr, write_geotiff, write_heightmap_png, write_mask_png16,
-    write_normal_map_png, write_orm_png, write_r16, write_rivers_geojson, write_scatter_csv,
-    write_splatmaps, write_unity_raw,
+    export_default_splatmap, export_splatmap, write_albedo_png, write_esri_asc,
+    write_heightmap_png, write_mask_png16, write_normal_map_png, write_orm_png,
 };
 use strath::io::tiles::{TileGridConfig, export_world_tiles};
 use strath::mcp::McpServer;
 use strath::noise::FractalParams;
-use strath::render::{
-    AerialConfig, LightingPreset, render_aerial, render_diagnostic, render_satellite,
-    render_volumetric,
-};
+use strath::render::{AerialConfig, LightingPreset, render_preview_bundle};
 use strath::tectonics::{BlendMode, apply_ridged};
 use strath::tiling::{TileExportConfig, export_tiles};
 use strath::volumetric::{
@@ -85,21 +78,23 @@ struct ParsedArgs<'a> {
 }
 
 impl<'a> ParsedArgs<'a> {
+    #[inline(never)]
     fn parse(
         subcmd: &str,
         args: &'a [String],
-        value_flags: &[&str],
-        bool_flags: &[&str],
+        value_flags: &str,
+        bool_flags: &str,
     ) -> Result<Self, String> {
+        let has_tok = |list: &str, tok: &str| !list.is_empty() && list.split(' ').any(|f| f == tok);
         let mut values = Vec::new();
         let mut flags = Vec::new();
         let mut i = 0usize;
         while i < args.len() {
             let tok = args[i].as_str();
-            if bool_flags.contains(&tok) {
+            if has_tok(bool_flags, tok) {
                 flags.push(tok);
                 i += 1;
-            } else if value_flags.contains(&tok) {
+            } else if has_tok(value_flags, tok) {
                 let val = args
                     .get(i + 1)
                     .ok_or_else(|| format!("missing value for `{tok}` in `strath {subcmd}`"))?;
@@ -255,7 +250,7 @@ fn load_dsl(parsed: &ParsedArgs<'_>, res: usize) -> Result<String, String> {
 
 #[inline(never)]
 fn cmd_info(args: &[String]) -> Result<(), String> {
-    let _ = ParsedArgs::parse("info", args, &[], &[])?;
+    let _ = ParsedArgs::parse("info", args, "", "")?;
     let dev = active_device_info(ComputeBackend::Auto);
     let tier = if cfg!(feature = "gpu") {
         "full (wgpu GPU + CPU fallback)"
@@ -276,7 +271,7 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
 
 #[inline(never)]
 fn cmd_presets(args: &[String]) -> Result<(), String> {
-    let parsed = ParsedArgs::parse("presets", args, &["--show"], &[])?;
+    let parsed = ParsedArgs::parse("presets", args, "--show", "")?;
     if let Some(name) = parsed.str_opt("--show") {
         let dsl = preset_dsl(name, 1024, None).ok_or_else(|| {
             format!(
@@ -313,40 +308,8 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     let parsed = ParsedArgs::parse(
         "build",
         args,
-        &[
-            "--preset",
-            "--dsl",
-            "--res",
-            "--seed",
-            "--out",
-            "--render-size",
-            "--aa",
-            "--lod-error",
-            "--lighting",
-            "--sun-az",
-            "--sun-el",
-            "--fog",
-            "--clouds",
-            "--contours",
-            "--variants",
-            "--tiles",
-            "--splatmap",
-            "--splatmap-sharpness",
-        ],
-        &[
-            "--cpu",
-            "--autofix",
-            "--render",
-            "--export-all",
-            "--export-masks",
-            "--export-roads",
-            "--export-asc",
-            "--textured-glb",
-            "--usda",
-            "--volumetric-mesh",
-            "--volumetric-render",
-            "--html",
-        ],
+        "--preset --dsl --res --seed --out --render-size --aa --lod-error --lighting --sun-az --sun-el --fog --clouds --contours --variants --tiles --splatmap --splatmap-sharpness",
+        "--cpu --autofix --render --export-all --export-masks --export-roads --export-asc --textured-glb --usda --volumetric-mesh --volumetric-render --html",
     )?;
 
     let res = parsed.parse_usize("--res", 512, 32, 4096)?;
@@ -462,82 +425,11 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     let mut mesh_summary = String::new();
     if do_export_all {
         let t_exp = Instant::now();
-        let writes: [(&str, std::io::Result<()>); 11] = [
-            ("height16.r16", write_r16(&dir.join("height16.r16"), &pkg.field)),
-            (
-                "height16_unity.raw",
-                write_unity_raw(&dir.join("height16_unity.raw"), &pkg.field),
-            ),
-            ("height32.exr", write_exr(&dir.join("height32.exr"), &pkg.field)),
-            (
-                "height32.tif",
-                write_geotiff(&dir.join("height32.tif"), &pkg.field),
-            ),
-            (
-                "normal.png",
-                write_normal_map_png(&dir.join("normal.png"), &pkg.field),
-            ),
-            (
-                "albedo.png",
-                write_albedo_png(&dir.join("albedo.png"), &pkg.field, &pkg.biomes),
-            ),
-            (
-                "orm.png",
-                write_orm_png(&dir.join("orm.png"), &pkg.field, &pkg.biomes),
-            ),
-            (
-                "erosion_masks.png",
-                write_erosion_masks_png(&dir.join("erosion_masks.png"), &pkg.field, &pkg.biomes),
-            ),
-            (
-                "splatmaps",
-                write_splatmaps(
-                    &dir.join("splat0.png"),
-                    &dir.join("splat1.png"),
-                    &pkg.biomes,
-                ),
-            ),
-            (
-                "scatter.csv",
-                write_scatter_csv(&dir.join("scatter.csv"), &pkg.scatter),
-            ),
-            (
-                "rivers.geojson",
-                write_rivers_geojson(
-                    &dir.join("rivers.geojson"),
-                    &pkg.hydrology.rivers,
-                    &pkg.field,
-                ),
-            ),
-        ];
-        for (label, res_io) in writes {
-            res_io.map_err(|e| format!("failed to write {label}: {e}"))?;
-        }
-
-        let [mesh0, mesh1, mesh2, mesh3] = build_rtin_lod_pyramid(&pkg.field, lod_err, 513, true);
-        for (lvl, m) in [&mesh0, &mesh1, &mesh2, &mesh3].iter().enumerate() {
-            m.verify_watertight()
-                .map_err(|e| format!("LOD{lvl} watertight check failed: {e}"))?;
-            let fname = format!("terrain_lod{lvl}.glb");
-            check_write(dir, &fname, write_glb(&dir.join(&fname), m))?;
-        }
-        check_write(dir, "terrain_pbr_lod0.glb", write_glb_textured(&dir.join("terrain_pbr_lod0.glb"), &mesh0, &pkg.field, &pkg.biomes))?;
-        check_write(dir, "terrain_lod0.obj", write_obj(&dir.join("terrain_lod0.obj"), &mesh0))?;
-        check_write(dir, "terrain_lod0.usda", write_usda(&dir.join("terrain_lod0.usda"), &mesh0))?;
-        let (lo_e, hi_e) = pkg.field.elevation_range();
-        let default_ci = if (hi_e - lo_e) > 1600.0 { 100.0 } else { 50.0 };
-        let ci = contour_interval_opt.unwrap_or(default_ci);
-        check_write(dir, "contours.geojson", export_contours_geojson(&dir.join("contours.geojson"), &pkg.field, ci))?;
-        check_write(dir, "height32.asc", write_esri_asc(&dir.join("height32.asc"), &pkg.field))?;
-        write_text_file(dir, "watersheds.json", &compute_watersheds(&pkg.field, 16).to_json())?;
-
+        let [_, t0, t1, t2, t3] =
+            export_full_bundle(dir, &pkg, lod_err, contour_interval_opt, false, true)?;
         mesh_summary = format!(
-            " | export={:.1}ms LOD0={}tris LOD1={}tris LOD2={}tris LOD3={}tris (watertight+PBR)",
-            t_exp.elapsed().as_secs_f64() * 1000.0,
-            mesh0.triangle_count(),
-            mesh1.triangle_count(),
-            mesh2.triangle_count(),
-            mesh3.triangle_count()
+            " | export={:.1}ms LOD0={t0}tris LOD1={t1}tris LOD2={t2}tris LOD3={t3}tris (watertight+PBR)",
+            t_exp.elapsed().as_secs_f64() * 1000.0
         );
     } else if do_textured_glb {
         let t_exp = Instant::now();
@@ -728,28 +620,14 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
             acfg.cloud_coverage = cl.clamp(0.0, 1.0);
         }
         acfg.aa_samples = aa_samples;
-
-        let aerial = if do_volumetric_render || !pkg.volumetric_features.is_empty() {
-            render_volumetric(&pkg.field, &pkg.biomes, &pkg.volumetric_features, acfg)
-        } else {
-            render_aerial(&pkg.field, &pkg.biomes, acfg)
-        };
-        check_write(dir, "aerial.png", write_rgb8_png(&dir.join("aerial.png"), rw, rh, &aerial))?;
-
-        let sat_sz = rh.min(1024);
-        let sat = render_satellite(
+        render_preview_bundle(
+            dir,
             &pkg.field,
             &pkg.biomes,
-            sat_sz,
-            sat_sz,
-            acfg.sun_elev_deg + 10.0,
-            acfg.sun_azimuth_deg,
-        );
-        check_write(dir, "satellite.png", write_rgb8_png(&dir.join("satellite.png"), sat_sz, sat_sz, &sat))?;
-
-        let diag = render_diagnostic(&pkg.field, sat_sz, sat_sz);
-        let dw = (sat_sz / 2) * 2;
-        check_write(dir, "diagnostic.png", write_rgb8_png(&dir.join("diagnostic.png"), dw, dw, &diag))?;
+            &pkg.volumetric_features,
+            acfg,
+            do_volumetric_render,
+        )?;
         render_summary = format!(
             " | render={:.1}ms ({rw}x{rh} {})",
             t_ren.elapsed().as_secs_f64() * 1000.0,
@@ -808,21 +686,27 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
 }
 
 #[inline(never)]
+fn parse_and_exec(
+    dsl_src: &str,
+    use_cpu: bool,
+    res: usize,
+) -> Result<strath::dsl::TerrainPackage, String> {
+    let pipe = parse_dsl(dsl_src).map_err(|e| format!("DSL parse error: {e}"))?;
+    let pref = if use_cpu {
+        ComputeBackend::Cpu
+    } else {
+        ComputeBackend::Auto
+    };
+    execute_pipeline(&pipe, pref, Some(res)).map_err(|e| format!("pipeline execution error: {e}"))
+}
+
+#[inline(never)]
 fn cmd_tile(args: &[String]) -> Result<(), String> {
     let parsed = ParsedArgs::parse(
         "tile",
         args,
-        &[
-            "--preset",
-            "--dsl",
-            "--res",
-            "--seed",
-            "--grid",
-            "--lods",
-            "--out",
-            "--lod-error",
-        ],
-        &["--cpu", "--no-glb"],
+        "--preset --dsl --res --seed --grid --lods --out --lod-error",
+        "--cpu --no-glb",
     )?;
 
     let res = parsed.parse_usize("--res", 1025, 32, 4096)?;
@@ -837,14 +721,7 @@ fn cmd_tile(args: &[String]) -> Result<(), String> {
     let (gx, gy) = parse_grid(parsed.str_opt("--grid"))?;
 
     let dsl_src = load_dsl(&parsed, res)?;
-    let pipe = parse_dsl(&dsl_src).map_err(|e| format!("DSL parse error: {e}"))?;
-    let pref = if use_cpu {
-        ComputeBackend::Cpu
-    } else {
-        ComputeBackend::Auto
-    };
-    let pkg = execute_pipeline(&pipe, pref, Some(res))
-        .map_err(|e| format!("pipeline execution error: {e}"))?;
+    let pkg = parse_and_exec(&dsl_src, use_cpu, res)?;
 
     let t_exp = Instant::now();
     let cfg = TileExportConfig {
@@ -887,21 +764,14 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
     let parsed = ParsedArgs::parse(
         "eval",
         args,
-        &["--preset", "--dsl", "--res", "--seed"],
-        &["--cpu", "--autofix"],
+        "--preset --dsl --res --seed",
+        "--cpu --autofix",
     )?;
     let res = parsed.parse_usize("--res", 512, 32, 4096)?;
     let use_cpu = parsed.has("--cpu");
     let do_autofix = parsed.has("--autofix");
     let dsl_src = load_dsl(&parsed, res)?;
-    let pipe = parse_dsl(&dsl_src).map_err(|e| format!("DSL parse error: {e}"))?;
-    let pref = if use_cpu {
-        ComputeBackend::Cpu
-    } else {
-        ComputeBackend::Auto
-    };
-    let mut pkg = execute_pipeline(&pipe, pref, Some(res))
-        .map_err(|e| format!("execution error: {e}"))?;
+    let mut pkg = parse_and_exec(&dsl_src, use_cpu, res)?;
     let rep = if do_autofix {
         evaluate_and_autofix(&mut pkg.field)
     } else {
@@ -934,7 +804,7 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
             i += 1;
         }
     }
-    let parsed = ParsedArgs::parse("diff", &flag_args, &["--res", "--out-png"], &["--cpu", "--json"])?;
+    let parsed = ParsedArgs::parse("diff", &flag_args, "--res --out-png", "--cpu --json")?;
     if positional.len() != 2 {
         return Err(
             "usage: `strath diff <before.strath> <after.strath> [--res <N>] [--cpu] [--json] [--out-png <file>]`"
@@ -945,25 +815,14 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
     let res = parsed.parse_usize("--res", 256, 32, 4096)?;
     let use_cpu = parsed.has("--cpu");
     let as_json = parsed.has("--json");
-    let pref = if use_cpu {
-        ComputeBackend::Cpu
-    } else {
-        ComputeBackend::Auto
-    };
 
     let src_before = std::fs::read_to_string(positional[0])
         .map_err(|e| format!("failed to read `{}`: {e}", positional[0]))?;
     let src_after = std::fs::read_to_string(positional[1])
         .map_err(|e| format!("failed to read `{}`: {e}", positional[1]))?;
 
-    let pipe_before =
-        parse_dsl(&src_before).map_err(|e| format!("before DSL parse error: {e}"))?;
-    let pipe_after = parse_dsl(&src_after).map_err(|e| format!("after DSL parse error: {e}"))?;
-
-    let pkg_before = execute_pipeline(&pipe_before, pref, Some(res))
-        .map_err(|e| format!("before pipeline error: {e}"))?;
-    let pkg_after = execute_pipeline(&pipe_after, pref, Some(res))
-        .map_err(|e| format!("after pipeline error: {e}"))?;
+    let pkg_before = parse_and_exec(&src_before, use_cpu, res)?;
+    let pkg_after = parse_and_exec(&src_after, use_cpu, res)?;
 
     let diff = compute_terrain_diff(&pkg_before.field, &pkg_after.field)?;
 
@@ -1020,17 +879,18 @@ fn parse_xy_pair(flag: &str, raw: &str) -> Result<[f32; 2], String> {
     Ok([x, y])
 }
 
+#[inline(never)]
 fn split_positional_and_flags<'a>(
     subcmd: &str,
     args: &'a [String],
-    value_flags: &[&str],
+    value_flags: &str,
 ) -> Result<(Option<&'a str>, Vec<String>), String> {
     let mut positional: Option<&'a str> = None;
     let mut flag_args: Vec<String> = Vec::new();
     let mut i = 0usize;
     while i < args.len() {
         let tok = args[i].as_str();
-        if value_flags.contains(&tok) {
+        if !value_flags.is_empty() && value_flags.split(' ').any(|f| f == tok) {
             flag_args.push(args[i].clone());
             if let Some(v) = args.get(i + 1) {
                 flag_args.push(v.clone());
@@ -1071,11 +931,9 @@ fn load_positional_or_flag_dsl(
 
 #[inline(never)]
 fn cmd_profile(args: &[String]) -> Result<(), String> {
-    const VFLAGS: &[&str] = &[
-        "--preset", "--dsl", "--res", "--seed", "--from", "--to", "--samples", "--format", "--out",
-    ];
+    const VFLAGS: &str = "--preset --dsl --res --seed --from --to --samples --format --out";
     let (positional, flag_args) = split_positional_and_flags("profile", args, VFLAGS)?;
-    let parsed = ParsedArgs::parse("profile", &flag_args, VFLAGS, &["--cpu"])?;
+    let parsed = ParsedArgs::parse("profile", &flag_args, VFLAGS, "--cpu")?;
 
     let from_raw = parsed
         .str_opt("--from")
@@ -1104,14 +962,7 @@ fn cmd_profile(args: &[String]) -> Result<(), String> {
         "strath profile [<file.strath> | --dsl <file> | --preset <name>] --from x0,y0 --to x1,y1 [--samples 128] [--format json|csv|svg] [--out <file>]",
     )?;
 
-    let pipe = parse_dsl(&dsl_src).map_err(|e| format!("DSL parse error: {e}"))?;
-    let pref = if parsed.has("--cpu") {
-        ComputeBackend::Cpu
-    } else {
-        ComputeBackend::Auto
-    };
-    let pkg = execute_pipeline(&pipe, pref, Some(res))
-        .map_err(|e| format!("pipeline execution error: {e}"))?;
+    let pkg = parse_and_exec(&dsl_src, parsed.has("--cpu"), res)?;
     let prof = extract_profile(&pkg.field, from_xy, to_xy, samples)?;
 
     let payload = match fmt.as_str() {
@@ -1149,20 +1000,9 @@ fn cmd_profile(args: &[String]) -> Result<(), String> {
 
 #[inline(never)]
 fn cmd_los(args: &[String]) -> Result<(), String> {
-    const VFLAGS: &[&str] = &[
-        "--preset",
-        "--dsl",
-        "--res",
-        "--seed",
-        "--from",
-        "--to",
-        "--tx-height",
-        "--rx-height",
-        "--freq-ghz",
-        "--samples",
-    ];
+    const VFLAGS: &str = "--preset --dsl --res --seed --from --to --tx-height --rx-height --freq-ghz --samples";
     let (positional, flag_args) = split_positional_and_flags("los", args, VFLAGS)?;
-    let parsed = ParsedArgs::parse("los", &flag_args, VFLAGS, &["--cpu", "--earth-curvature", "--json"])?;
+    let parsed = ParsedArgs::parse("los", &flag_args, VFLAGS, "--cpu --earth-curvature --json")?;
 
     let from_raw = parsed
         .str_opt("--from")
@@ -1188,14 +1028,7 @@ fn cmd_los(args: &[String]) -> Result<(), String> {
         "strath los [<file.strath> | --dsl <file> | --preset <name>] --from x0,y0 --to x1,y1 [--tx-height 30] [--rx-height 20] [--freq-ghz 2.4] [--earth-curvature] [--json]",
     )?;
 
-    let pipe = parse_dsl(&dsl_src).map_err(|e| format!("DSL parse error: {e}"))?;
-    let pref = if parsed.has("--cpu") {
-        ComputeBackend::Cpu
-    } else {
-        ComputeBackend::Auto
-    };
-    let pkg = execute_pipeline(&pipe, pref, Some(res))
-        .map_err(|e| format!("pipeline execution error: {e}"))?;
+    let pkg = parse_and_exec(&dsl_src, parsed.has("--cpu"), res)?;
     let rep = analyze_los_link(&pkg.field, from_xy, to_xy, cfg)?;
 
     if parsed.has("--json") {
@@ -1221,9 +1054,9 @@ fn cmd_los(args: &[String]) -> Result<(), String> {
 
 #[inline(never)]
 fn cmd_inspect(args: &[String]) -> Result<(), String> {
-    const VFLAGS: &[&str] = &["--preset", "--dsl", "--res", "--seed"];
+    const VFLAGS: &str = "--preset --dsl --res --seed";
     let (positional, flag_args) = split_positional_and_flags("inspect", args, VFLAGS)?;
-    let parsed = ParsedArgs::parse("inspect", &flag_args, VFLAGS, &["--json"])?;
+    let parsed = ParsedArgs::parse("inspect", &flag_args, VFLAGS, "--json")?;
     let res_override = match parsed.str_opt("--res") {
         Some(_) => Some(parsed.parse_usize("--res", 512, 32, 4096)?),
         None => None,
@@ -1268,16 +1101,9 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
 
 #[inline(never)]
 fn cmd_bench(args: &[String]) -> Result<(), String> {
-    const VFLAGS: &[&str] = &[
-        "--sizes", "--iters", "--droplets", "--preset", "--dsl", "--res", "--seed",
-    ];
+    const VFLAGS: &str = "--sizes --iters --droplets --preset --dsl --res --seed";
     let (positional, flag_args) = split_positional_and_flags("bench", args, VFLAGS)?;
-    let parsed = ParsedArgs::parse(
-        "bench",
-        &flag_args,
-        VFLAGS,
-        &["--cpu-compare", "--cpu", "--json"],
-    )?;
+    let parsed = ParsedArgs::parse("bench", &flag_args, VFLAGS, "--cpu-compare --cpu --json")?;
 
     // Pipeline per-operator profiling mode: `strath bench <file.strath> [--res 256] [--json]`
     if positional.is_some() || parsed.str_opt("--dsl").is_some() || parsed.str_opt("--preset").is_some() {
@@ -1340,6 +1166,19 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         dev.backend
     );
 
+    let sw_cfg = ShallowWaterConfig {
+        iterations: sw_iters,
+        ..ShallowWaterConfig::default()
+    };
+    let dr_cfg = DropletConfig {
+        droplets,
+        ..DropletConfig::default()
+    };
+    let th_cfg = ThermalConfig {
+        iterations: 60,
+        ..ThermalConfig::default()
+    };
+
     for sz in sizes {
         let t_init = Instant::now();
         let mut base = HeightField::new(sz, sz, WorldScale::default());
@@ -1349,36 +1188,15 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
 
         let mut hf_gpu = base.clone();
         let t_sw = Instant::now();
-        let sw_g = erode_shallow_water(
-            &mut hf_gpu,
-            ShallowWaterConfig {
-                iterations: sw_iters,
-                ..ShallowWaterConfig::default()
-            },
-            ComputeBackend::Auto,
-        );
+        let sw_g = erode_shallow_water(&mut hf_gpu, sw_cfg, ComputeBackend::Auto);
         let sw_ms = t_sw.elapsed().as_secs_f64() * 1000.0;
 
         let t_dr = Instant::now();
-        let dr_g = erode_droplets(
-            &mut hf_gpu,
-            DropletConfig {
-                droplets,
-                ..DropletConfig::default()
-            },
-            ComputeBackend::Auto,
-        );
+        let dr_g = erode_droplets(&mut hf_gpu, dr_cfg, ComputeBackend::Auto);
         let dr_ms = t_dr.elapsed().as_secs_f64() * 1000.0;
 
         let t_th = Instant::now();
-        let th_g = erode_thermal(
-            &mut hf_gpu,
-            ThermalConfig {
-                iterations: 60,
-                ..ThermalConfig::default()
-            },
-            ComputeBackend::Auto,
-        );
+        let th_g = erode_thermal(&mut hf_gpu, th_cfg, ComputeBackend::Auto);
         let th_ms = t_th.elapsed().as_secs_f64() * 1000.0;
 
         let t_mesh = Instant::now();
@@ -1390,18 +1208,9 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         let fused_gpu = erode_fused_sequence(
             &mut hf_fused,
             &[
-                GpuErosionOp::ShallowWater(ShallowWaterConfig {
-                    iterations: sw_iters,
-                    ..ShallowWaterConfig::default()
-                }),
-                GpuErosionOp::Droplets(DropletConfig {
-                    droplets,
-                    ..DropletConfig::default()
-                }),
-                GpuErosionOp::Thermal(ThermalConfig {
-                    iterations: 60,
-                    ..ThermalConfig::default()
-                }),
+                GpuErosionOp::ShallowWater(sw_cfg),
+                GpuErosionOp::Droplets(dr_cfg),
+                GpuErosionOp::Thermal(th_cfg),
             ],
             ComputeBackend::Auto,
         );
@@ -1422,7 +1231,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                 &mut hf_cpu,
                 ShallowWaterConfig {
                     iterations: cpu_sw_iters,
-                    ..ShallowWaterConfig::default()
+                    ..sw_cfg
                 },
                 ComputeBackend::Cpu,
             );
@@ -1430,25 +1239,11 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                 tc_sw.elapsed().as_secs_f64() * 1000.0 * (sw_iters as f64 / cpu_sw_iters.max(1) as f64);
 
             let tc_dr = Instant::now();
-            erode_droplets(
-                &mut hf_cpu,
-                DropletConfig {
-                    droplets,
-                    ..DropletConfig::default()
-                },
-                ComputeBackend::Cpu,
-            );
+            erode_droplets(&mut hf_cpu, dr_cfg, ComputeBackend::Cpu);
             let cpu_dr_ms = tc_dr.elapsed().as_secs_f64() * 1000.0;
 
             let tc_th = Instant::now();
-            erode_thermal(
-                &mut hf_cpu,
-                ThermalConfig {
-                    iterations: 60,
-                    ..ThermalConfig::default()
-                },
-                ComputeBackend::Cpu,
-            );
+            erode_thermal(&mut hf_cpu, th_cfg, ComputeBackend::Cpu);
             let cpu_th_ms = tc_th.elapsed().as_secs_f64() * 1000.0;
 
             println!(
@@ -1488,7 +1283,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "inspect" => cmd_inspect(rest),
         "bench" => cmd_bench(rest),
         "mcp" => {
-            let _ = ParsedArgs::parse("mcp", rest, &[], &[])?;
+            let _ = ParsedArgs::parse("mcp", rest, "", "")?;
             let mut srv = McpServer::new();
             srv.run_stdio().map_err(|e| format!("mcp io error: {e}"))
         }

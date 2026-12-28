@@ -40,29 +40,31 @@ use crate::mask::{
     FloodField, FloodMode, GeomorphonConfig, HillshadeConfig, HillshadeField, HillshadeMode,
     InsolationConfig, InsolationField, LandslideConfig, MaskCombineOp, MaskRegister,
     MultiViewshedConfig, MultiViewshedField, MultiViewshedMode, OpennessConfig, OpennessField,
-    OpennessMode, ProminenceConfig, ProminenceField, RusleConfig, RusleField, SnowDriftConfig,
-    SolarSeason, SpiConfig, SpiField, StreamDistanceConfig, StreamDistanceField, SuitabilityConfig,
-    SuitabilityField, SvfConfig, SvfField, TpiConfig, TpiField, TpiMode, TraversabilityConfig,
-    TraversabilityField, TwiConfig, TwiField, ViewshedConfig, VrmConfig, VrmField, WildfireConfig,
-    WildfireField, WindExposureConfig, WindExposureField, apply_hardness_mask, mask_alpine_zones,
-    mask_aspect, mask_avalanche, mask_blur, mask_cavity, mask_combine, mask_curvature,
-    mask_curvature_zt, mask_distance_to_stream, mask_flood, mask_flow, mask_height, mask_hillshade,
+    OpennessMode, ProminenceConfig, ProminenceField, RidgesConfig, RidgesField, RusleConfig,
+    RusleField, SnowDriftConfig, SolarSeason, SpiConfig, SpiField, StreamDistanceConfig,
+    StreamDistanceField, SuitabilityConfig, SuitabilityField, SvfConfig, SvfField, TpiConfig,
+    TpiField, TpiMode, TraversabilityConfig, TraversabilityField, TwiConfig, TwiField,
+    ViewshedConfig, VrmConfig, VrmField, WildfireConfig, WildfireField, WindExposureConfig,
+    WindExposureField, apply_hardness_mask, mask_alpine_zones, mask_aspect, mask_avalanche,
+    mask_blur, mask_cavity, mask_combine, mask_curvature, mask_curvature_zt,
+    mask_distance_to_stream, mask_flood, mask_flow, mask_height, mask_hillshade,
     mask_insolation_with_config, mask_landform, mask_landslide, mask_openness, mask_prominence,
-    mask_slope, mask_snow_drift, mask_soil_erosion, mask_spi, mask_suitability, mask_svf, mask_tpi,
-    mask_traversability, mask_twi, mask_viewshed, mask_viewshed_multi, mask_vrm, mask_watershed,
-    mask_wildfire, mask_wind_exposure,
+    mask_ridges, mask_slope, mask_snow_drift, mask_soil_erosion, mask_spi, mask_suitability,
+    mask_svf, mask_tpi, mask_traversability, mask_twi, mask_viewshed, mask_viewshed_multi,
+    mask_vrm, mask_watershed, mask_wildfire, mask_wind_exposure,
 };
 use crate::noise::FractalParams;
 use crate::tectonics::{
-    BadlandsConfig, BlendMode, CanyonMeanderConfig, ContourTerracesConfig, FaultScarpConfig,
-    FjordCarveConfig, ImpactCraterConfig, KarstConfig, LavaFlowConfig, LavaFlowResult, LochConfig,
-    MesaStrataConfig, SandDunesConfig, StrataConfig, StratovolcanoConfig, TectonicConfig,
-    VolcanoConfig, apply_badlands, apply_canyon_meander, apply_canyon_river_ribbon,
-    apply_contour_terraces, apply_domain_warp, apply_fault_scarp, apply_fbm, apply_fjord_carve,
-    apply_glacial_valley, apply_highland_escarpment, apply_impact_crater, apply_island_archipelago,
-    apply_karst_dissolve, apply_lava_flow, apply_mesa_strata, apply_ridged,
-    apply_river_or_loch_basin, apply_sand_dunes, apply_strata_terrace, apply_stratovolcano,
-    apply_swiss, apply_tectonic_voronoi, apply_volcano_caldera,
+    AtollConfig, BadlandsConfig, BlendMode, CanyonMeanderConfig, CirqueConfig,
+    ContourTerracesConfig, FaultScarpConfig, FjordCarveConfig, ImpactCraterConfig, KarstConfig,
+    LavaFlowConfig, LavaFlowResult, LochConfig, MesaStrataConfig, SandDunesConfig, StrataConfig,
+    StratovolcanoConfig, TectonicConfig, VolcanoConfig, apply_atoll, apply_badlands,
+    apply_canyon_meander, apply_canyon_river_ribbon, apply_cirque, apply_contour_terraces,
+    apply_domain_warp, apply_fault_scarp, apply_fbm, apply_fjord_carve, apply_glacial_valley,
+    apply_highland_escarpment, apply_impact_crater, apply_island_archipelago, apply_karst_dissolve,
+    apply_lava_flow, apply_mesa_strata, apply_ridged, apply_river_or_loch_basin, apply_sand_dunes,
+    apply_strata_terrace, apply_stratovolcano, apply_swiss, apply_tectonic_voronoi,
+    apply_volcano_caldera,
 };
 use crate::volumetric::{ArchConfig, CaveConfig, OverhangCliffConfig, VolumetricFeature};
 use std::collections::HashMap;
@@ -169,6 +171,8 @@ pub struct TerrainPackage {
     pub prominence: Option<ProminenceField>,
     /// Optional off-road vehicle / planetary rover traversability (`mask_traversability`) metrics.
     pub traversability: Option<TraversabilityField>,
+    /// Optional Hessian principal-curvature watershed ridge skeleton (`mask_ridges`) metrics.
+    pub ridges: Option<RidgesField>,
     /// Terrain-routed viscous basalt lava flows (`lava_flow`) telemetry.
     pub lava_flows: Vec<LavaFlowResult>,
     pub theme: BiomeTheme,
@@ -178,104 +182,80 @@ pub struct TerrainPackage {
     pub total_ms: f64,
 }
 
+const PRESETS_ZLIB: &[u8; 1169] = &[
+    120,218,157,86,75,114,235,54,16,204,58,167,192,5,204,2,65,128,2,23,172,242,34,39,
+    72,22,89,170,32,18,178,80,6,73,5,164,172,167,87,57,124,26,0,191,150,172,87,142,
+    55,22,73,160,49,51,221,61,131,107,231,108,77,156,238,203,215,63,73,111,126,234,178,200,
+    41,37,141,250,177,63,149,25,21,148,244,90,149,148,12,198,106,117,176,186,60,42,219,107,
+    188,212,117,249,250,215,239,255,18,103,234,55,93,147,163,211,255,148,105,146,9,210,85,67,
+    41,137,85,85,201,18,42,201,155,50,109,73,19,193,72,127,82,238,140,151,92,16,213,156,
+    203,84,2,188,233,106,93,58,125,198,114,13,176,254,106,250,62,98,177,132,5,168,221,8,
+    149,210,21,212,213,35,209,132,69,164,157,28,129,84,93,3,100,208,213,208,181,166,34,64,
+    29,144,24,35,151,179,53,71,68,133,117,71,117,177,3,206,166,51,70,142,45,254,247,148,
+    2,139,41,100,164,31,156,110,223,134,19,22,165,41,22,189,33,16,163,236,254,67,89,171,
+    111,164,214,103,124,43,56,144,76,29,86,177,140,28,116,91,251,245,28,235,219,206,53,202,
+    162,164,164,65,220,140,133,170,162,166,146,226,163,118,8,120,63,66,146,190,237,174,214,180,
+    186,76,5,138,191,58,120,39,137,25,180,67,18,124,222,212,95,199,119,175,127,19,23,75,
+    66,25,35,250,67,249,124,104,42,200,123,85,10,148,239,189,199,51,199,127,31,82,182,156,
+    90,187,238,76,170,238,210,14,229,235,31,128,168,205,165,71,190,56,223,13,70,133,154,144,
+    10,96,5,48,194,14,15,67,63,113,93,36,177,78,124,226,103,161,154,206,84,103,145,105,
+    148,116,197,79,12,226,106,218,122,202,141,18,245,211,52,151,33,40,110,157,126,70,17,136,
+    115,55,208,34,60,179,39,237,75,58,110,203,161,74,101,125,232,140,184,174,122,47,69,142,
+    100,6,31,109,230,171,117,186,33,81,114,52,214,238,173,122,135,16,6,119,9,92,132,199,
+    50,79,162,204,195,67,33,194,135,163,237,174,165,96,225,212,15,176,145,147,235,113,223,219,
+    238,172,203,44,252,14,11,56,163,190,26,7,211,53,218,199,212,32,51,123,70,249,22,30,
+    81,176,28,158,105,14,218,141,207,8,174,233,76,63,92,156,246,34,147,94,237,149,26,144,
+    73,56,185,198,39,127,134,151,72,202,41,14,248,237,122,111,77,54,91,51,45,126,109,205,
+    227,161,153,69,29,184,18,147,45,249,196,21,162,244,12,49,254,220,138,116,187,125,166,154,
+    203,201,70,41,143,64,116,99,197,173,5,82,46,163,7,82,36,130,175,149,106,111,93,187,
+    50,18,170,219,185,32,103,48,105,26,15,43,65,140,86,109,173,253,123,168,124,204,7,34,
+    31,156,57,120,129,239,60,215,208,140,26,20,57,96,101,143,115,208,3,156,67,30,248,156,
+    115,95,160,97,255,195,115,28,126,221,202,23,33,200,177,179,181,151,80,213,181,216,139,226,
+    211,68,202,167,30,131,26,102,143,73,239,49,158,200,173,199,152,252,134,199,104,240,152,92,
+    121,44,147,119,26,71,175,27,53,158,70,141,35,157,73,227,244,161,151,242,217,75,172,216,
+    180,18,4,57,121,73,62,114,71,84,207,108,15,185,182,135,239,93,147,61,208,59,103,127,
+    200,197,31,92,206,254,40,198,191,153,226,189,51,31,208,249,76,111,198,191,34,53,106,33,
+    133,198,62,25,108,212,202,210,40,209,145,182,6,3,206,108,48,84,135,61,50,24,231,65,
+    127,197,23,254,146,203,232,75,249,247,70,223,52,174,242,251,113,53,181,195,52,41,226,188,
+    98,249,157,219,62,58,139,12,59,82,253,240,76,9,82,221,162,187,70,225,32,159,140,156,
+    180,121,59,97,118,101,94,181,94,4,99,245,98,205,176,196,155,38,88,34,8,105,3,185,
+    219,69,72,47,163,9,18,54,25,33,67,199,155,16,65,234,132,200,228,132,120,55,37,119,
+    247,67,146,10,223,163,77,111,193,172,47,221,62,242,253,226,135,109,127,210,246,88,190,20,
+    171,132,196,243,129,182,50,91,22,7,26,31,205,150,255,143,129,22,205,150,66,250,179,219,
+    196,178,191,234,208,0,224,57,223,62,188,131,214,3,152,205,67,234,201,0,26,205,9,183,
+    126,99,0,121,149,47,22,227,107,143,173,70,16,93,89,76,60,178,216,218,37,145,115,92,
+    125,86,62,201,196,214,39,59,182,30,68,129,179,251,65,196,98,159,22,95,24,101,39,23,
+    163,4,122,159,27,229,4,149,5,85,56,109,141,62,98,79,168,230,102,196,240,47,236,3,
+    186,167,17,195,130,123,138,205,101,98,211,248,229,170,239,179,124,234,251,124,238,251,184,78,
+    132,182,239,91,225,210,246,67,9,214,218,230,95,105,123,59,206,124,32,190,72,105,78,159,
+    75,89,46,82,102,113,110,228,81,202,232,131,81,202,252,185,148,249,74,202,25,11,82,206,
+    17,229,164,100,118,127,55,18,124,146,38,29,165,185,204,13,246,107,105,102,137,88,148,153,
+    242,149,50,51,254,232,114,196,232,172,76,201,62,183,238,153,253,213,237,168,248,116,59,10,
+    247,143,89,148,187,199,183,35,190,186,29,253,7,116,228,11,218,
+];
+
 /// Returns the canonical concise DSL script (`~140-220` tokens) for one of the 4 flagship presets.
 pub fn preset_dsl(name: &str, resolution: usize, seed_override: Option<u32>) -> Option<String> {
+    let (idx, default_seed) = match name.to_ascii_lowercase().as_str() {
+        "alpine" | "alps" => (0usize, 42u32),
+        "canyon" | "grand_canyon" => (1, 108),
+        "volcanic" | "volcano" | "island" => (2, 307),
+        "highland" | "scottish" => (3, 519),
+        _ => return None,
+    };
     let res = resolution.clamp(64, 4096);
-    let s = |default_seed: u32| seed_override.unwrap_or(default_seed);
-    // Scale droplet count proportionally with map area so 512..4096 terrains share crisp dendritic gullies
+    let seed = seed_override.unwrap_or(default_seed);
     let drops = ((res as f64 / 512.0).powi(2) * 200_000.0).round() as u32;
     let sw_iters = if res >= 2048 { 240 } else { 280 };
-
-    match name.to_ascii_lowercase().as_str() {
-        "alpine" | "alps" => Some(format!(
-            concat!(
-                "world res={res} size=9600 max_h=3050 sea=0 tileable=false seed={seed}\n",
-                "| ridged freq=1.35 oct=8 lac=2.08 gain=0.52 sharp=2.45 amp=1850 mode=replace\n",
-                "| swiss freq=2.2 oct=7 lac=2.10 gain=0.52 warp=0.25 amp=780 mode=add\n",
-                "| tectonic plates=2 uplift=880 fault=180 warp=0.26\n",
-                "| warp freq=1.25 oct=3 strength=0.11\n",
-                "| glacial_valley depth=940 width=0.23 bend=0.14\n",
-                "| normalize min=220 max=3080\n",
-                "| erode_glacial snowline=1500 strength=0.78 iters=24\n",
-                "| erode_sw iters={sw_iters} rain=0.022 evap=0.015 kc=5.2 ks=0.42 kd=0.30\n",
-                "| erode_drop count={drops} radius=3 inertia=0.26 cap=9.2 erode=0.40\n",
-                "| ridged freq=9.5 oct=4 lac=2.18 gain=0.50 sharp=2.3 amp=125 mode=add\n",
-                "| erode_wind iters=20 azimuth=305 strength=0.30 carry=1.5\n",
-                "| thermal iters=60 talus=32 rock=56 rate=0.34\n",
-                "| hydro fill_lakes=true min_lake=6.0 max_lake=95 min_flow=520 carve=16 wf_slope=36 wf_flow=4200\n",
-                "| biome theme=alpine snowline=0.46 timberline=0.56 moisture=1.28\n",
-                "| scatter min_dist=36 max=14000\n"
-            ),
-            res = res,
-            seed = s(42),
-            sw_iters = sw_iters,
-            drops = drops,
-        )),
-        "canyon" | "grand_canyon" => Some(format!(
-            concat!(
-                "world res={res} size=9200 max_h=1950 sea=0 tileable=false seed={seed}\n",
-                "| fbm freq=1.2 oct=5 lac=2.04 gain=0.46 amp=240 mode=replace\n",
-                "| swiss freq=2.0 oct=5 lac=2.08 gain=0.48 warp=0.14 amp=200 mode=add\n",
-                "| normalize min=1480 max=1920\n",
-                "| canyon depth=940 floor=0.026 rim=0.185 meander=0.22 freq=1.15 tribs=0.74\n",
-                "| strata bands=14 terrace=0.64 tilt_x=95 tilt_y=-55 fold=60 contrast=0.88\n",
-                "| erode_sw iters={sw_iters} rain=0.016 evap=0.018 kc=4.8 ks=0.42 kd=0.28\n",
-                "| erode_drop count={drops} radius=3 inertia=0.20 cap=8.2 erode=0.38\n",
-                "| thermal iters=52 talus=31 rock=64 rate=0.30\n",
-                "| erode_wind iters=26 azimuth=290 strength=0.42 carry=1.8\n",
-                "| hydro fill_lakes=false min_lake=8.0 max_lake=20 min_flow=1800 carve=18 wf_slope=48 wf_flow=99999999\n",
-                "| canyon_river floor=0.034 meander=0.22 freq=1.15 depth=12.0\n",
-                "| biome theme=canyon snowline=1.40 timberline=0.22 moisture=0.32\n",
-                "| scatter min_dist=44 max=9000\n"
-            ),
-            res = res,
-            seed = s(108),
-            sw_iters = sw_iters,
-            drops = drops,
-        )),
-        "volcanic" | "volcano" | "island" => Some(format!(
-            concat!(
-                "world res={res} size=8600 max_h=1450 sea=0 tileable=false seed={seed}\n",
-                "| ridged freq=2.2 oct=6 lac=2.10 gain=0.50 sharp=1.95 amp=260 mode=replace\n",
-                "| volcano cx=0.45 cy=0.48 radius=0.33 height=1360 crater=0.22 depth=0.36 ribs=0.38\n",
-                "| volcano cx=0.77 cy=0.31 radius=0.14 height=520 crater=0.18 depth=0.28 ribs=0.26\n",
-                "| warp freq=1.7 oct=3 strength=0.055\n",
-                "| island sea_floor=-180 shelf=-9 radius=0.35\n",
-                "| erode_sw iters={sw_iters} rain=0.026 evap=0.013 kc=5.4 ks=0.46 kd=0.30\n",
-                "| erode_drop count={drops} radius=3 inertia=0.20 cap=11.8 erode=0.50\n",
-                "| erode_coastal band=26 strength=0.72 iters=20\n",
-                "| thermal iters=60 talus=31 rock=52 rate=0.34\n",
-                "| hydro fill_lakes=true min_lake=12.0 max_lake=420 min_flow=520 carve=10 wf_slope=45 wf_flow=99999999\n",
-                "| biome theme=volcanic snowline=1.35 timberline=0.72 moisture=1.55\n",
-                "| scatter min_dist=32 max=15000\n"
-            ),
-            res = res,
-            seed = s(307),
-            sw_iters = sw_iters,
-            drops = drops,
-        )),
-        "highland" | "scottish" => Some(format!(
-            concat!(
-                "world res={res} size=7800 max_h=1180 sea=0 tileable=false seed={seed}\n",
-                "| highland relief=1120\n",
-                "| swiss freq=2.4 oct=6 lac=2.10 gain=0.46 warp=0.12 amp=95 mode=add\n",
-                "| strata bands=8 terrace=0.26 tilt_x=45 tilt_y=30 fold=42 contrast=0.55\n",
-                "| warp freq=1.4 oct=3 strength=0.055\n",
-                "| normalize min=95 max=1160\n",
-                "| erode_sw iters={sw_iters} rain=0.028 evap=0.012 kc=4.6 ks=0.34 kd=0.34\n",
-                "| erode_drop count={drops} radius=4 inertia=0.32 cap=6.4 erode=0.25\n",
-                "| thermal iters=54 talus=30 rock=54 rate=0.32\n",
-                "| hydro fill_lakes=true min_lake=3.5 max_lake=140 min_flow=340 carve=16 wf_slope=20 wf_flow=820\n",
-                "| biome theme=highland snowline=0.96 timberline=0.40 moisture=1.78\n",
-                "| scatter min_dist=34 max=14000\n"
-            ),
-            res = res,
-            seed = s(519),
-            sw_iters = sw_iters,
-            drops = drops,
-        )),
-        _ => None,
-    }
+    let raw = miniz_oxide::inflate::decompress_to_vec_zlib(PRESETS_ZLIB).ok()?;
+    let all = String::from_utf8(raw).ok()?;
+    let tpl = all.split('\0').nth(idx)?;
+    Some(
+        tpl.replace("@R", &res.to_string())
+            .replace("@S", &seed.to_string())
+            .replace("@W", &sw_iters.to_string())
+            .replace("@D", &drops.to_string()),
+    )
 }
 
 /// Lists all built-in showcase presets.
@@ -464,25 +444,16 @@ fn parse_point_list(spec: &str, min_pts: usize, op: &str) -> Result<Vec<[f32; 2]
     let trimmed = spec.trim();
     let mut pts = Vec::new();
     if trimmed.starts_with('[') {
-        let val = crate::json::parse_json(trimmed)
-            .map_err(|e| format!("invalid {op} JSON points: {e}"))?;
-        let arr = val
-            .as_array()
-            .ok_or_else(|| format!("{op} `points` must be a JSON array of [x,y] pairs"))?;
+        let val = crate::json::parse_json(trimmed).map_err(|e| bad_enum(op, &e, "JSON [[x,y],...]"))?;
+        let arr = val.as_array().ok_or_else(|| bad_enum(op, trimmed, "[[x,y],...]"))?;
         for item in arr {
-            let pair = item
-                .as_array()
-                .ok_or_else(|| format!("each {op} point must be a [x,y] array"))?;
-            if pair.len() < 2 {
-                return Err(format!("each {op} point must contain at least 2 coordinates"));
+            let pair = item.as_array().ok_or_else(|| bad_enum(op, "point", "[x,y]"))?;
+            let x = pair.first().and_then(crate::json::JsonVal::as_f64);
+            let y = pair.get(1).and_then(crate::json::JsonVal::as_f64);
+            match (x, y) {
+                (Some(x), Some(y)) => pts.push([x as f32, y as f32]),
+                _ => return Err(bad_enum(op, "point", "[num,num]")),
             }
-            let x = pair[0]
-                .as_f64()
-                .ok_or_else(|| format!("{op} point x must be numeric"))? as f32;
-            let y = pair[1]
-                .as_f64()
-                .ok_or_else(|| format!("{op} point y must be numeric"))? as f32;
-            pts.push([x, y]);
         }
     } else {
         for pair in trimmed.split(';') {
@@ -490,17 +461,9 @@ fn parse_point_list(spec: &str, min_pts: usize, op: &str) -> Result<Vec<[f32; 2]
             if p.is_empty() {
                 continue;
             }
-            let (us, vs) = p
-                .split_once(',')
-                .ok_or_else(|| format!("invalid {op} point `{p}` (expected x,y)"))?;
-            let u = us
-                .trim()
-                .parse::<f32>()
-                .map_err(|e| format!("invalid {op} x `{us}`: {e}"))?;
-            let v = vs
-                .trim()
-                .parse::<f32>()
-                .map_err(|e| format!("invalid {op} y `{vs}`: {e}"))?;
+            let (us, vs) = p.split_once(',').ok_or_else(|| bad_enum(op, p, "x,y"))?;
+            let u = us.trim().parse::<f32>().map_err(|_| bad_enum(op, us, "number"))?;
+            let v = vs.trim().parse::<f32>().map_err(|_| bad_enum(op, vs, "number"))?;
             pts.push([u, v]);
         }
     }
@@ -557,6 +520,1492 @@ fn get_blend(args: &HashMap<String, String>, default: BlendMode) -> BlendMode {
     }
 }
 
+#[inline(never)]
+fn in_pipe_list(list: &str, item: &str) -> bool {
+    list.split('|').any(|s| s == item)
+}
+
+#[inline(never)]
+fn lookup_pipe_kv<'a>(table: &'a str, key: &str) -> Option<&'a str> {
+    for pair in table.split('|') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+        {
+            return Some(v);
+        }
+    }
+    None
+}
+
+const MASKED_STAGE_OPS: &str = concat!(
+    "import_dem|import_geojson|ridged|swiss|fbm|warp|tectonic|strata|mesa_strata|",
+    "volcano|stratovolcano|impact_crater|canyon|canyon_river|glacial_valley|fjord|",
+    "cirque|island|atoll|highland|karst_dissolve|badlands|fault_scarp|contour_terraces|",
+    "alluvial_fan|braided_river|fjord_carve|coastal_erosion|glacial_carve|river_meander|",
+    "river_delta|sand_dunes|loch|normalize|flatten_spline|stamp_plateau|auto_road"
+);
+
+const DEFAULT_MASK_OUTS: &str = concat!(
+    "mask_height=height|mask_slope=slope|mask_curvature=curvature|mask_curvature_zt=curv_mask|",
+    "mask_flow=flow|mask_cavity=cavity|mask_insolation=insolation|mask_watershed=basins|",
+    "mask_snow_drift=snow_depth|mask_viewshed=viewshed|mask_viewshed_multi=cov_mask|",
+    "mask_landslide=hazard|mask_landform=landform|mask_flood=flood_mask|flood_sim=flood_mask|",
+    "mask_twi=twi_mask|mask_wind_exposure=wind_mask|mask_tpi=tpi_mask|mask_wildfire=fire_mask|",
+    "mask_soil_erosion=rusle_mask|mask_svf=svf_mask|mask_openness=openness_mask|",
+    "mask_distance_to_stream=riparian_mask|mask_hillshade=shade_mask|mask_avalanche=avalanche_mask|",
+    "mask_spi=spi_mask|mask_vrm=vrm_mask|mask_aspect=aspect_mask|mask_alpine_zones=zone_mask|",
+    "mask_prominence=peaks_mask|mask_traversability=trav_mask|mask_ridges=ridge_mask"
+);
+
+struct FieldSnapshot {
+    bedrock: Vec<f32>,
+    sediment: Vec<f32>,
+    wear: Vec<f32>,
+    deposition: Vec<f32>,
+    glacial: Vec<f32>,
+}
+
+struct ExecState {
+    hf: HeightField,
+    theme: BiomeTheme,
+    biome_cfg: Option<BiomeConfig>,
+    hydro_res: Option<HydrologyResult>,
+    scatter_cfg: Option<ScatterConfig>,
+    scatter_mask_spec: Option<String>,
+    masks: MaskRegister,
+    pcg_points: Vec<PcgPointInstance>,
+    volumetric_features: Vec<VolumetricFeature>,
+    roads: Vec<RoutedRoad>,
+    graded_pads: Vec<GradePadResult>,
+    corridors: Vec<CorridorResult>,
+    flood: Option<FloodField>,
+    twi: Option<TwiField>,
+    insolation: Option<InsolationField>,
+    wind_exposure: Option<WindExposureField>,
+    tpi: Option<TpiField>,
+    wildfire: Option<WildfireField>,
+    rusle: Option<RusleField>,
+    svf: Option<SvfField>,
+    openness: Option<OpennessField>,
+    curvature_zt: Option<CurvatureZtField>,
+    multi_viewshed: Option<MultiViewshedField>,
+    stream_distance: Option<StreamDistanceField>,
+    hillshade: Option<HillshadeField>,
+    suitability: Option<SuitabilityField>,
+    avalanche: Option<AvalancheField>,
+    spi: Option<SpiField>,
+    vrm: Option<VrmField>,
+    aspect: Option<AspectField>,
+    alpine_zones: Option<AlpineZonesField>,
+    prominence: Option<ProminenceField>,
+    traversability: Option<TraversabilityField>,
+    ridges: Option<RidgesField>,
+    lava_flows: Vec<LavaFlowResult>,
+}
+
+impl ExecState {
+    #[inline(never)]
+    fn new(hf: HeightField) -> Box<Self> {
+        Box::new(Self {
+            hf,
+            theme: BiomeTheme::Alpine,
+            biome_cfg: None,
+            hydro_res: None,
+            scatter_cfg: None,
+            scatter_mask_spec: None,
+            masks: MaskRegister::new(),
+            pcg_points: Vec::new(),
+            volumetric_features: Vec::new(),
+            roads: Vec::new(),
+            graded_pads: Vec::new(),
+            corridors: Vec::new(),
+            flood: None,
+            twi: None,
+            insolation: None,
+            wind_exposure: None,
+            tpi: None,
+            wildfire: None,
+            rusle: None,
+            svf: None,
+            openness: None,
+            curvature_zt: None,
+            multi_viewshed: None,
+            stream_distance: None,
+            hillshade: None,
+            suitability: None,
+            avalanche: None,
+            spi: None,
+            vrm: None,
+            aspect: None,
+            alpine_zones: None,
+            prominence: None,
+            traversability: None,
+            ridges: None,
+            lava_flows: Vec::new(),
+        })
+    }
+}
+
+#[inline(never)]
+fn resolve_mask(reg: &MaskRegister, spec: &str) -> Result<Vec<f32>, String> {
+    let (invert, name) = match spec.strip_prefix('!') {
+        Some(n) => (true, n),
+        None => (false, spec),
+    };
+    let mf = reg
+        .get(name)
+        .ok_or_else(|| format!("unknown mask `{name}` (define it with mask_* first)"))?;
+    if invert {
+        Ok(mf.values.iter().map(|&v| (1.0 - v).clamp(0.0, 1.0)).collect())
+    } else {
+        Ok(mf.values.clone())
+    }
+}
+
+#[inline(never)]
+fn take_snapshot(hf: &HeightField) -> FieldSnapshot {
+    FieldSnapshot {
+        bedrock: hf.bedrock.clone(),
+        sediment: hf.sediment.clone(),
+        wear: hf.wear.clone(),
+        deposition: hf.deposition.clone(),
+        glacial: hf.glacial.clone(),
+    }
+}
+
+#[inline(never)]
+fn blend_snapshot(hf: &mut HeightField, snap: FieldSnapshot, w_mask: &[f32]) {
+    for (i, &mv) in w_mask.iter().enumerate().take(hf.len()) {
+        let m = mv.clamp(0.0, 1.0);
+        hf.bedrock[i] = snap.bedrock[i] + (hf.bedrock[i] - snap.bedrock[i]) * m;
+        hf.sediment[i] = (snap.sediment[i] + (hf.sediment[i] - snap.sediment[i]) * m).max(0.0);
+        hf.wear[i] = (snap.wear[i] + (hf.wear[i] - snap.wear[i]) * m).max(0.0);
+        hf.deposition[i] =
+            (snap.deposition[i] + (hf.deposition[i] - snap.deposition[i]) * m).max(0.0);
+        hf.glacial[i] = (snap.glacial[i] + (hf.glacial[i] - snap.glacial[i]) * m).max(0.0);
+    }
+}
+
+#[inline(never)]
+fn flush_gpu_ops(
+    hf: &mut HeightField,
+    pending: &mut Vec<GpuErosionOp>,
+    backend_pref: ComputeBackend,
+    used_gpu: &mut bool,
+    timings: &mut Vec<(String, f64)>,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let tf = StageTimer::now();
+    let count = pending.len();
+    let g = erode_fused_sequence(hf, pending, backend_pref);
+    *used_gpu |= g;
+    timings.push((format!("gpu_fused({count}ops)"), tf.elapsed_ms()));
+    pending.clear();
+}
+
+#[inline(never)]
+fn parse_gpu_op(st: &Stage, stage_seed: u32) -> Option<GpuErosionOp> {
+    match st.op.as_str() {
+        "erode_sw" => Some(GpuErosionOp::ShallowWater(ShallowWaterConfig {
+            iterations: get_u32(&st.args, "iters", 220),
+            dt: get_f32(&st.args, "dt", 0.035),
+            rain_rate: get_f32(&st.args, "rain", 0.018),
+            evaporation: get_f32(&st.args, "evap", 0.016),
+            capacity: get_f32(&st.args, "kc", 4.2),
+            erosion_rate: get_f32(&st.args, "ks", 0.36),
+            deposition_rate: get_f32(&st.args, "kd", 0.30),
+            ..ShallowWaterConfig::default()
+        })),
+        "erode_drop" => Some(GpuErosionOp::Droplets(DropletConfig {
+            droplets: get_u32(&st.args, "count", 200_000),
+            max_lifetime: get_u32(&st.args, "life", 72),
+            radius: get_usize(&st.args, "radius", 3),
+            inertia: get_f32(&st.args, "inertia", 0.28),
+            capacity: get_f32(&st.args, "cap", 6.8),
+            erode_speed: get_f32(&st.args, "erode", 0.28),
+            deposit_speed: get_f32(&st.args, "deposit", 0.28),
+            seed: stage_seed as u64,
+            ..DropletConfig::default()
+        })),
+        "thermal" => Some(GpuErosionOp::Thermal(ThermalConfig {
+            iterations: get_u32(&st.args, "iters", 75),
+            talus_angle_deg: get_f32(&st.args, "talus", 33.0),
+            bedrock_angle_deg: get_f32(&st.args, "rock", 52.0),
+            rate: get_f32(&st.args, "rate", 0.35),
+        })),
+        "erode_glacial" => Some(GpuErosionOp::Glacial(GlacialConfig {
+            snowline_m: get_f32(&st.args, "snowline", 1600.0),
+            strength: get_f32(&st.args, "strength", 0.8),
+            iterations: get_u32(&st.args, "iters", 25),
+        })),
+        "erode_coastal" => Some(GpuErosionOp::Coastal(CoastalConfig {
+            wave_band_m: get_f32(&st.args, "band", 32.0),
+            strength: get_f32(&st.args, "strength", 0.7),
+            iterations: get_u32(&st.args, "iters", 20),
+        })),
+        "erode_wind" => Some(GpuErosionOp::Wind(WindConfig {
+            iterations: get_u32(&st.args, "iters", 30),
+            azimuth_deg: get_f32(&st.args, "azimuth", 315.0),
+            strength: get_f32(&st.args, "strength", 0.38),
+            carry_cells: get_f32(&st.args, "carry", 1.6),
+        })),
+        _ => None,
+    }
+}
+
+#[inline(never)]
+fn exec_mask_stage(s: &mut ExecState, st: &Stage) -> Result<bool, String> {
+    let hf = &mut s.hf;
+    let masks = &mut s.masks;
+    match st.op.as_str() {
+        "mask_height" => {
+            let out_name = arg_out(&st.args, "height");
+            let lo = get_f32(&st.args, "min", 0.0);
+            let hi = get_f32(&st.args, "max", hf.scale.max_elevation_m);
+            let falloff = get_f32(&st.args, "falloff", 100.0);
+            masks.insert(out_name, mask_height(hf, lo, hi, falloff));
+        }
+        "mask_slope" => {
+            let out_name = arg_out(&st.args, "slope");
+            let lo = get_opt_f32(&st.args, "min_deg")
+                .or_else(|| get_opt_f32(&st.args, "min"))
+                .unwrap_or(20.0);
+            let hi = get_opt_f32(&st.args, "max_deg")
+                .or_else(|| get_opt_f32(&st.args, "max"))
+                .unwrap_or(90.0);
+            let falloff = get_f32(&st.args, "falloff", 6.0);
+            masks.insert(out_name, mask_slope(hf, lo, hi, falloff));
+        }
+        "mask_curvature" => {
+            let out_name = arg_out(&st.args, "curvature");
+            if let Some(ks) = get_arg(&st.args, "kind") {
+                let kind = CurvatureKind::from_str_name(ks)
+                    .ok_or_else(|| bad_enum("mask_curvature kind", ks, "profile|plan|mean|gaussian"))?;
+                let (m, cfield) = mask_curvature_zt(
+                    hf,
+                    CurvatureZtConfig {
+                        kind,
+                        gain: get_f32(&st.args, "gain", 1.0),
+                    },
+                );
+                masks.insert(out_name, m);
+                s.curvature_zt = Some(cfield);
+            } else {
+                let mode = get_arg(&st.args, "mode")
+                    .and_then(CurvatureMode::from_str_name)
+                    .unwrap_or(CurvatureMode::Convex);
+                masks.insert(out_name, mask_curvature(hf, mode, get_f32(&st.args, "strength", 1.5)));
+            }
+        }
+        "mask_curvature_zt" => {
+            let out_name = arg_out(&st.args, "curv_mask");
+            let d = CurvatureZtConfig::default();
+            let kind = match get_arg(&st.args, "kind") {
+                None => d.kind,
+                Some(ks) => CurvatureKind::from_str_name(ks)
+                    .ok_or_else(|| bad_enum("mask_curvature_zt kind", ks, "profile|plan|mean|gaussian"))?,
+            };
+            let (m, cfield) = mask_curvature_zt(
+                hf,
+                CurvatureZtConfig {
+                    kind,
+                    gain: get_f32(&st.args, "gain", d.gain),
+                },
+            );
+            masks.insert(out_name, m);
+            s.curvature_zt = Some(cfield);
+        }
+        "mask_flow" => {
+            let out_name = arg_out(&st.args, "flow");
+            let threshold = get_f32(&st.args, "threshold", 80.0);
+            let falloff = get_f32(&st.args, "falloff", threshold * 0.5);
+            masks.insert(out_name, mask_flow(hf, threshold, falloff));
+        }
+        "mask_cavity" => {
+            let out_name = arg_out(&st.args, "cavity");
+            let radius = get_usize(&st.args, "radius", 5);
+            let strength = get_f32(&st.args, "strength", 1.2);
+            masks.insert(out_name, mask_cavity(hf, radius, strength));
+        }
+        "mask_insolation" => {
+            let out_name = arg_out(&st.args, "insolation");
+            let lat = get_opt_f32(&st.args, "lat")
+                .or_else(|| get_opt_f32(&st.args, "latitude"))
+                .unwrap_or(45.0);
+            let decl = if let Some(d) = get_opt_f32(&st.args, "declination") {
+                d
+            } else if let Some(season_s) = get_arg(&st.args, "season") {
+                SolarSeason::from_str_name(season_s)
+                    .ok_or_else(|| bad_enum("mask_insolation season", season_s, "summer|equinox|winter"))?
+                    .declination_deg()
+            } else {
+                0.0
+            };
+            let samples = get_usize(&st.args, "samples", 13).clamp(3, 49);
+            let cfg = InsolationConfig {
+                latitude_deg: lat,
+                declination_deg: decl,
+                samples,
+            };
+            let (m, ifield) = mask_insolation_with_config(hf, cfg);
+            masks.insert(out_name, m);
+            s.insolation = Some(ifield);
+        }
+        "mask_watershed" => {
+            let out_name = arg_out(&st.args, "basins");
+            let top_k = get_usize(&st.args, "top", 8).clamp(1, 64);
+            masks.insert(out_name, mask_watershed(hf, top_k));
+        }
+        "mask_snow_drift" => {
+            let out_name = arg_out(&st.args, "snow_depth");
+            let d = SnowDriftConfig::default();
+            let cfg = SnowDriftConfig {
+                snowline_m: get_f32(&st.args, "snowline", d.snowline_m),
+                max_slope_deg: get_f32(&st.args, "max_slope", d.max_slope_deg),
+                wind_azimuth_deg: get_f32(&st.args, "azimuth", d.wind_azimuth_deg),
+                iterations: get_u32(&st.args, "iters", d.iterations),
+                drift_strength: get_f32(&st.args, "drift", d.drift_strength),
+            };
+            masks.insert(out_name, mask_snow_drift(hf, cfg));
+        }
+        "mask_viewshed" => {
+            let out_name = arg_out(&st.args, "viewshed");
+            let d = ViewshedConfig::default();
+            let cfg = ViewshedConfig {
+                observer_uv: [
+                    get_f32(&st.args, "x", d.observer_uv[0]),
+                    get_f32(&st.args, "y", d.observer_uv[1]),
+                ],
+                observer_height_m: get_f32(&st.args, "height", d.observer_height_m),
+                target_height_m: get_f32(&st.args, "target_h", d.target_height_m),
+                radius_m: get_f32(&st.args, "radius", d.radius_m),
+            };
+            masks.insert(out_name, mask_viewshed(hf, cfg));
+        }
+        "mask_viewshed_multi" => {
+            let out_name = arg_out(&st.args, "cov_mask");
+            let d = MultiViewshedConfig::default();
+            let observers_uv = match get_arg(&st.args, "points") {
+                Some(ps) => parse_point_list(ps, 1, "mask_viewshed_multi")?,
+                None => d.observers_uv,
+            };
+            let mode = match get_arg(&st.args, "mode") {
+                None => d.mode,
+                Some(ms) => MultiViewshedMode::from_str_name(ms)
+                    .ok_or_else(|| bad_enum("mask_viewshed_multi mode", ms, "union|count"))?,
+            };
+            let target_height_m = get_opt_f32(&st.args, "target_height")
+                .or_else(|| get_opt_f32(&st.args, "target_h"))
+                .unwrap_or(d.target_height_m);
+            let cfg = MultiViewshedConfig {
+                observers_uv,
+                observer_height_m: get_f32(&st.args, "height", d.observer_height_m),
+                target_height_m,
+                radius_m: get_f32(&st.args, "radius", d.radius_m),
+                mode,
+            };
+            let (m, mv_field) = mask_viewshed_multi(hf, &cfg)?;
+            masks.insert(out_name, m);
+            s.multi_viewshed = Some(mv_field);
+        }
+        "mask_landslide" => {
+            let out_name = arg_out(&st.args, "hazard");
+            let d = LandslideConfig::default();
+            let cfg = LandslideConfig {
+                cohesion_kpa: get_f32(&st.args, "cohesion", d.cohesion_kpa),
+                friction_deg: get_f32(&st.args, "friction_deg", d.friction_deg),
+                wetness: get_f32(&st.args, "wetness", d.wetness),
+                soil_unit_weight: get_f32(&st.args, "soil_weight", d.soil_unit_weight),
+                min_depth_m: get_f32(&st.args, "min_depth", d.min_depth_m),
+            };
+            masks.insert(out_name, mask_landslide(hf, cfg));
+        }
+        "mask_landform" => {
+            let out_name = arg_out(&st.args, "landform");
+            let class_spec = get_arg(&st.args, "class").unwrap_or("ridge");
+            let d = GeomorphonConfig::default();
+            let cfg = GeomorphonConfig {
+                lookup_m: get_f32(&st.args, "radius", get_f32(&st.args, "lookup", d.lookup_m)),
+                flatness_deg: get_f32(&st.args, "flatness", d.flatness_deg),
+            };
+            masks.insert(out_name, mask_landform(hf, class_spec, cfg)?);
+        }
+        "mask_flood" | "flood_sim" => {
+            let out_name = arg_out(&st.args, "flood_mask");
+            let mode_str = get_arg(&st.args, "mode").unwrap_or("lake");
+            let mode = FloodMode::from_str_name(mode_str)
+                .ok_or_else(|| bad_enum("mask_flood mode", mode_str, "surge|lake|pluvial"))?;
+            let cfg = FloodConfig {
+                mode,
+                level_m: get_f32(&st.args, "level", hf.scale.sea_level_m + 20.0),
+                max_depth_m: get_opt_f32(&st.args, "max_depth"),
+            };
+            let (m, ffield) = mask_flood(hf, cfg);
+            masks.insert(out_name, m);
+            s.flood = Some(ffield);
+        }
+        "mask_twi" => {
+            let out_name = arg_out(&st.args, "twi_mask");
+            let d = TwiConfig::default();
+            let cfg = TwiConfig {
+                min_slope: get_f32(&st.args, "min_slope", d.min_slope),
+                min_twi: get_opt_f32(&st.args, "min_twi"),
+                max_twi: get_opt_f32(&st.args, "max_twi"),
+                wetland_threshold: get_f32(&st.args, "wetland", d.wetland_threshold),
+            };
+            let (m, tfield) = mask_twi(hf, cfg);
+            masks.insert(out_name, m);
+            s.twi = Some(tfield);
+        }
+        "mask_wind_exposure" => {
+            let out_name = arg_out(&st.args, "wind_mask");
+            let d = WindExposureConfig::default();
+            let cfg = WindExposureConfig {
+                azimuth_deg: get_f32(&st.args, "azimuth", d.azimuth_deg),
+                sector_deg: get_f32(&st.args, "sector", d.sector_deg),
+                max_dist_m: get_f32(&st.args, "max_dist", d.max_dist_m),
+            };
+            let (m, wfield) = mask_wind_exposure(hf, cfg);
+            masks.insert(out_name, m);
+            s.wind_exposure = Some(wfield);
+        }
+        "mask_tpi" => {
+            let out_name = arg_out(&st.args, "tpi_mask");
+            let d = TpiConfig::default();
+            let mode = match get_arg(&st.args, "mode") {
+                None => d.mode,
+                Some(ms) => TpiMode::from_str_name(ms)
+                    .ok_or_else(|| bad_enum("mask_tpi mode", ms, "both|ridge|valley"))?,
+            };
+            let cfg = TpiConfig {
+                radius_m: get_f32(&st.args, "radius", d.radius_m),
+                inner_radius_m: get_f32(&st.args, "inner_radius", d.inner_radius_m),
+                mode,
+            };
+            let (m, tfield) = mask_tpi(hf, cfg);
+            masks.insert(out_name, m);
+            s.tpi = Some(tfield);
+        }
+        "mask_wildfire" => {
+            let out_name = arg_out(&st.args, "fire_mask");
+            let d = WildfireConfig::default();
+            let cfg = WildfireConfig {
+                azimuth_deg: get_f32(&st.args, "azimuth", d.azimuth_deg),
+                wind_speed_ms: get_f32(&st.args, "wind_speed", d.wind_speed_ms),
+                dryness: get_f32(&st.args, "dryness", d.dryness),
+            };
+            let (m, wfield) = mask_wildfire(hf, cfg);
+            masks.insert(out_name, m);
+            s.wildfire = Some(wfield);
+        }
+        "mask_soil_erosion" => {
+            let out_name = arg_out(&st.args, "rusle_mask");
+            let d = RusleConfig::default();
+            let cfg = RusleConfig {
+                r_factor: get_f32(&st.args, "r", d.r_factor),
+                k_factor: get_f32(&st.args, "k", d.k_factor),
+                c_factor: get_f32(&st.args, "c", d.c_factor),
+                p_factor: get_f32(&st.args, "p", d.p_factor),
+                severe_threshold: get_f32(&st.args, "severe", d.severe_threshold),
+            };
+            let (m, rfield) = mask_soil_erosion(hf, cfg);
+            masks.insert(out_name, m);
+            s.rusle = Some(rfield);
+        }
+        "mask_svf" => {
+            let out_name = arg_out(&st.args, "svf_mask");
+            let d = SvfConfig::default();
+            let cfg = SvfConfig {
+                azimuths: get_usize(&st.args, "azimuths", d.azimuths),
+                radius_m: get_f32(&st.args, "radius", d.radius_m),
+                enclosed_threshold: get_f32(&st.args, "enclosed", d.enclosed_threshold),
+            };
+            let (m, sfield) = mask_svf(hf, cfg);
+            masks.insert(out_name, m);
+            s.svf = Some(sfield);
+        }
+        "mask_openness" => {
+            let out_name = arg_out(&st.args, "openness_mask");
+            let d = OpennessConfig::default();
+            let mode = match get_arg(&st.args, "mode") {
+                None => d.mode,
+                Some(ms) => OpennessMode::from_str_name(ms)
+                    .ok_or_else(|| bad_enum("mask_openness mode", ms, "positive|negative|diff"))?,
+            };
+            let cfg = OpennessConfig {
+                mode,
+                radius_m: get_f32(&st.args, "radius", d.radius_m),
+                azimuths: get_usize(&st.args, "azimuths", d.azimuths),
+            };
+            let (m, ofield) = mask_openness(hf, cfg);
+            masks.insert(out_name, m);
+            s.openness = Some(ofield);
+        }
+        "mask_distance_to_stream" => {
+            let out_name = arg_out(&st.args, "riparian_mask");
+            let d = StreamDistanceConfig::default();
+            let cfg = StreamDistanceConfig {
+                flow_threshold: get_f32(&st.args, "flow_threshold", d.flow_threshold),
+                water_level_m: get_opt_f32(&st.args, "water_level"),
+                max_dist_m: get_f32(&st.args, "max_dist", d.max_dist_m),
+                invert: get_bool(&st.args, "invert", d.invert),
+            };
+            let (m, sfield) = mask_distance_to_stream(hf, cfg);
+            masks.insert(out_name, m);
+            s.stream_distance = Some(sfield);
+        }
+        "mask_hillshade" => {
+            let out_name = arg_out(&st.args, "shade_mask");
+            let d = HillshadeConfig::default();
+            let mode = match get_arg(&st.args, "mode") {
+                None => d.mode,
+                Some(ms) => HillshadeMode::from_str_name(ms)
+                    .ok_or_else(|| bad_enum("mask_hillshade mode", ms, "multi|single"))?,
+            };
+            let cfg = HillshadeConfig {
+                mode,
+                azimuth_deg: get_f32(&st.args, "azimuth", d.azimuth_deg),
+                altitude_deg: get_f32(&st.args, "altitude", d.altitude_deg),
+                z_factor: get_f32(&st.args, "z_factor", d.z_factor),
+            };
+            let (m, hfield) = mask_hillshade(hf, cfg);
+            masks.insert(out_name, m);
+            s.hillshade = Some(hfield);
+        }
+        "mask_suitability" => {
+            let out_name = arg_out(&st.args, "site_mask");
+            let w_spec = req_arg(&st.args, "weights", "mask_suitability")?;
+            let mut weights = Vec::new();
+            for entry in w_spec.split([',', ';']) {
+                let e = entry.trim();
+                if e.is_empty() {
+                    continue;
+                }
+                let (mname, wval) = e
+                    .split_once(':')
+                    .ok_or_else(|| bad_enum("mask_suitability weight", e, "name:weight"))?;
+                let wf = wval
+                    .trim()
+                    .parse::<f32>()
+                    .map_err(|_| bad_enum("mask_suitability weight", wval, "finite number"))?;
+                weights.push((mname.trim().to_string(), wf));
+            }
+            let exclude: Vec<String> = get_arg(&st.args, "exclude")
+                .map(|ex| {
+                    ex.split([',', ';', '|'])
+                        .map(|tok| tok.trim().to_string())
+                        .filter(|tok| !tok.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let d = SuitabilityConfig::default();
+            let cfg = SuitabilityConfig {
+                weights,
+                max_slope_deg: get_f32(&st.args, "max_slope", d.max_slope_deg),
+                exclude,
+                exclude_thresh: get_f32(&st.args, "exclude_thresh", d.exclude_thresh),
+                suitable_threshold: get_f32(&st.args, "threshold", d.suitable_threshold),
+                top_k: get_usize(&st.args, "top_k", d.top_k),
+                min_sep_m: get_f32(&st.args, "min_sep", d.min_sep_m),
+            };
+            let (m, sfield) = mask_suitability(hf, masks, &cfg)?;
+            masks.insert(out_name, m);
+            s.suitability = Some(sfield);
+        }
+        "mask_avalanche" => {
+            let out_name = arg_out(&st.args, "avalanche_mask");
+            let d = AvalancheConfig::default();
+            let cfg = AvalancheConfig {
+                snowline_m: get_f32(&st.args, "snowline", d.snowline_m),
+                min_slope_deg: get_f32(&st.args, "min_slope", d.min_slope_deg),
+                max_slope_deg: get_f32(&st.args, "max_slope", d.max_slope_deg),
+                peak_slope_deg: get_f32(&st.args, "peak_slope", d.peak_slope_deg),
+                alpha_deg: get_f32(&st.args, "alpha", d.alpha_deg),
+            };
+            let (m, afield) = mask_avalanche(hf, cfg);
+            masks.insert(out_name, m);
+            s.avalanche = Some(afield);
+        }
+        "mask_spi" => {
+            let out_name = arg_out(&st.args, "spi_mask");
+            let d = SpiConfig::default();
+            let cfg = SpiConfig {
+                min_log_spi: get_opt_f32(&st.args, "min_spi"),
+                max_log_spi: get_opt_f32(&st.args, "max_spi"),
+                high_threshold: get_f32(&st.args, "high_thresh", d.high_threshold),
+            };
+            let (m, sfield) = mask_spi(hf, cfg);
+            masks.insert(out_name, m);
+            s.spi = Some(sfield);
+        }
+        "mask_vrm" => {
+            let out_name = arg_out(&st.args, "vrm_mask");
+            let d = VrmConfig::default();
+            let cfg = VrmConfig {
+                radius_m: get_f32(&st.args, "radius", d.radius_m),
+                rugged_threshold: get_f32(&st.args, "threshold", d.rugged_threshold),
+                gain: get_f32(&st.args, "gain", d.gain),
+            };
+            let (m, vfield) = mask_vrm(hf, cfg);
+            masks.insert(out_name, m);
+            s.vrm = Some(vfield);
+        }
+        "mask_aspect" => {
+            let out_name = arg_out(&st.args, "aspect_mask");
+            let d = AspectConfig::default();
+            let cfg = AspectConfig {
+                azimuth_deg: get_f32(&st.args, "azimuth", d.azimuth_deg),
+                tolerance_deg: get_f32(&st.args, "tolerance", d.tolerance_deg),
+                min_slope_deg: get_f32(&st.args, "min_slope", d.min_slope_deg),
+            };
+            let (m, afield) = mask_aspect(hf, cfg);
+            masks.insert(out_name, m);
+            s.aspect = Some(afield);
+        }
+        "mask_alpine_zones" => {
+            let out_name = arg_out(&st.args, "zone_mask");
+            let d = AlpineZonesConfig::default();
+            let zone = match get_arg(&st.args, "zone") {
+                None => d.zone,
+                Some(z) => AlpineZone::from_str_name(z)
+                    .ok_or_else(|| bad_enum("mask_alpine_zones zone", z, "all|lowland|montane|subalpine|alpine|nival"))?,
+            };
+            let cfg = AlpineZonesConfig {
+                treeline_m: get_f32(&st.args, "treeline", d.treeline_m),
+                snowline_m: get_f32(&st.args, "snowline", d.snowline_m),
+                aspect_shift_m: get_f32(&st.args, "aspect_shift", d.aspect_shift_m),
+                latitude_deg: get_f32(&st.args, "latitude", get_f32(&st.args, "lat", d.latitude_deg)),
+                zone,
+            };
+            let (m, zfield) = mask_alpine_zones(hf, cfg);
+            masks.insert(out_name, m);
+            s.alpine_zones = Some(zfield);
+        }
+        "mask_prominence" => {
+            let out_name = arg_out(&st.args, "peaks_mask");
+            let d = ProminenceConfig::default();
+            let cfg = ProminenceConfig {
+                min_prominence_m: get_f32(&st.args, "min_prominence", d.min_prominence_m),
+                top_k: get_usize(&st.args, "top_k", d.top_k),
+                marker_radius_m: get_f32(&st.args, "radius", d.marker_radius_m),
+            };
+            let (m, pfield) = mask_prominence(hf, cfg);
+            masks.insert(out_name, m);
+            s.prominence = Some(pfield);
+        }
+        "mask_traversability" => {
+            let out_name = arg_out(&st.args, "trav_mask");
+            let d = TraversabilityConfig::default();
+            let cfg = TraversabilityConfig {
+                max_slope_deg: get_f32(&st.args, "max_slope", d.max_slope_deg),
+                vrm_weight: get_f32(&st.args, "vrm_weight", d.vrm_weight),
+                max_water_depth_m: get_f32(&st.args, "max_water", d.max_water_depth_m),
+                mud_weight: get_f32(&st.args, "mud_weight", d.mud_weight),
+            };
+            let (m, tfield) = mask_traversability(hf, cfg);
+            masks.insert(out_name, m);
+            s.traversability = Some(tfield);
+        }
+        "mask_ridges" => {
+            let out_name = arg_out(&st.args, "ridge_mask");
+            let d = RidgesConfig::default();
+            let cfg = RidgesConfig {
+                strength: get_f32(&st.args, "strength", d.strength),
+                min_elev_m: get_opt_f32(&st.args, "min_elev"),
+            };
+            let (m, rfield) = mask_ridges(hf, cfg);
+            masks.insert(out_name, m);
+            s.ridges = Some(rfield);
+        }
+        "mask_combine" => {
+            let a_name = req_arg(&st.args, "a", "mask_combine")?;
+            let op_str = req_arg(&st.args, "op", "mask_combine")?;
+            let op = MaskCombineOp::from_str_name(op_str)
+                .ok_or_else(|| bad_enum("mask_combine op", op_str, "mul|add|sub|min|max|invert"))?;
+            let out_name = arg_out(&st.args, a_name);
+            let a_mask = masks
+                .get(a_name)
+                .ok_or_else(|| bad_enum("mask", a_name, "defined mask"))?;
+            let b_mask = match get_arg(&st.args, "b") {
+                Some(bn) => Some(masks.get(bn).ok_or_else(|| bad_enum("mask", bn, "defined mask"))?),
+                None => None,
+            };
+            let combined = mask_combine(a_mask, b_mask, op)?;
+            masks.insert(out_name, combined);
+        }
+        "mask_blur" => {
+            let src_name = get_arg(&st.args, "src")
+                .or_else(|| get_arg(&st.args, "mask"))
+                .ok_or_else(|| "mask_blur requires `src=<mask>`".to_string())?;
+            let out_name = arg_out(&st.args, src_name);
+            let radius = get_usize(&st.args, "radius", 3);
+            let src = masks
+                .get(src_name)
+                .ok_or_else(|| bad_enum("mask", src_name, "defined mask"))?;
+            masks.insert(out_name, mask_blur(src, radius));
+        }
+        "apply_hardness" => {
+            let mspec = req_arg(&st.args, "mask", "apply_hardness")?;
+            let vals = resolve_mask(masks, mspec)?;
+            let mf = crate::mask::MaskField {
+                width: hf.width,
+                height: hf.height,
+                values: vals,
+            };
+            apply_hardness_mask(hf, &mf, get_f32(&st.args, "min", 0.15), get_f32(&st.args, "max", 0.92));
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+#[inline(never)]
+fn exec_import_meta_stage(
+    s: &mut ExecState,
+    st: &Stage,
+    stage_seed: u32,
+    stage_mask_spec: Option<&str>,
+) -> Result<bool, String> {
+    let hf = &mut s.hf;
+    match st.op.as_str() {
+        "world" => {}
+        "import_dem" | "load_dem" => {
+            let path_str = req_arg(&st.args, "path", "import_dem")?;
+            let format = match get_arg(&st.args, "format") {
+                Some(v) if v.eq_ignore_ascii_case("png") => DemFormat::Png,
+                Some(v) if v.eq_ignore_ascii_case("r16") || v.eq_ignore_ascii_case("raw") => DemFormat::Raw16,
+                Some(v) if v.eq_ignore_ascii_case("asc") || v.eq_ignore_ascii_case("ascii") || v.eq_ignore_ascii_case("esri") => DemFormat::EsriAscii,
+                Some(v) if v.eq_ignore_ascii_case("tif") || v.eq_ignore_ascii_case("tiff") || v.eq_ignore_ascii_case("geotiff") => DemFormat::GeoTiff,
+                _ => DemFormat::Auto,
+            };
+            let cfg = build_dem_cfg(&st.args, format, get_bool(&st.args, "be", false));
+            import_dem_file(hf, std::path::Path::new(path_str), &cfg)?;
+        }
+        "import_asc" => {
+            let path_str = req_arg(&st.args, "path", "import_asc")?;
+            let cfg = build_dem_cfg(&st.args, DemFormat::EsriAscii, false);
+            let _ = import_esri_asc_file(hf, std::path::Path::new(path_str), &cfg, get_bool(&st.args, "sync_scale", false))?;
+        }
+        "import_r16" => {
+            let path_str = req_arg(&st.args, "path", "import_r16")?;
+            let big_endian = match get_arg(&st.args, "endian") {
+                Some(v) if v.eq_ignore_ascii_case("be") || v.eq_ignore_ascii_case("big") => true,
+                Some(v) if v.eq_ignore_ascii_case("le") || v.eq_ignore_ascii_case("little") => false,
+                None => get_bool(&st.args, "be", false),
+                Some(other) => return Err(bad_enum("import_r16 endian", other, "le|be")),
+            };
+            let cfg = build_dem_cfg(&st.args, DemFormat::Raw16, big_endian);
+            let _ = import_r16_file(hf, std::path::Path::new(path_str), &cfg)?;
+        }
+        "import_png" => {
+            let path_str = req_arg(&st.args, "path", "import_png")?;
+            let cfg = build_dem_cfg(&st.args, DemFormat::Png, false);
+            let _ = import_png_file(hf, std::path::Path::new(path_str), &cfg)?;
+        }
+        "import_geotiff" => {
+            let path_str = req_arg(&st.args, "path", "import_geotiff")?;
+            let cfg = build_dem_cfg(&st.args, DemFormat::GeoTiff, false);
+            let _ = import_geotiff_file(hf, std::path::Path::new(path_str), &cfg, get_bool(&st.args, "sync_scale", false))?;
+        }
+        "import_geojson" => {
+            let path_str = req_arg(&st.args, "path", "import_geojson")?;
+            let mode = match get_arg(&st.args, "mode") {
+                None => GeoJsonMode::Road,
+                Some(v) if v.eq_ignore_ascii_case("road") || v.eq_ignore_ascii_case("path") || v.eq_ignore_ascii_case("spline") => GeoJsonMode::Road,
+                Some(v) if v.eq_ignore_ascii_case("river") || v.eq_ignore_ascii_case("stream") || v.eq_ignore_ascii_case("channel") => GeoJsonMode::River,
+                Some(v) if v.eq_ignore_ascii_case("plateau") || v.eq_ignore_ascii_case("pad") || v.eq_ignore_ascii_case("polygon") => GeoJsonMode::Plateau,
+                Some(other) => return Err(bad_enum("import_geojson mode", other, "road|river|plateau")),
+            };
+            let coord_space = match get_arg(&st.args, "coords") {
+                None => GeoCoordSpace::Auto,
+                Some(v) if v.eq_ignore_ascii_case("auto") => GeoCoordSpace::Auto,
+                Some(v) if v.eq_ignore_ascii_case("uv") || v.eq_ignore_ascii_case("norm") => GeoCoordSpace::Uv,
+                Some(v) if v.eq_ignore_ascii_case("metric") || v.eq_ignore_ascii_case("meters") => GeoCoordSpace::Metric,
+                Some(v) if v.eq_ignore_ascii_case("bbox") || v.eq_ignore_ascii_case("lonlat") || v.eq_ignore_ascii_case("geo") => GeoCoordSpace::BboxFit,
+                Some(other) => return Err(bad_enum("import_geojson coords", other, "auto|uv|metric|bbox")),
+            };
+            let defaults = GeoJsonImportConfig::default();
+            let cfg = GeoJsonImportConfig {
+                mode,
+                coords: coord_space,
+                width_m: get_f32(&st.args, "width", defaults.width_m),
+                depth_m: get_f32(&st.args, "depth", defaults.depth_m),
+                falloff_m: get_f32(&st.args, "falloff", defaults.falloff_m),
+                elevation_m: get_opt_f32(&st.args, "elev"),
+                max_grade: get_f32(&st.args, "max_grade", defaults.max_grade),
+                cut_slope: get_f32(&st.args, "cut_slope", defaults.cut_slope),
+                fill_slope: get_f32(&st.args, "fill_slope", defaults.fill_slope),
+            };
+            import_geojson_file(hf, std::path::Path::new(path_str), &cfg)?;
+        }
+        "biome" => {
+            if let Some(tname) = get_arg(&st.args, "theme").or_else(|| get_arg(&st.args, "preset"))
+                && let Some(t) = BiomeTheme::from_name(tname)
+            {
+                s.theme = t;
+            }
+            let mut b = BiomeConfig::for_theme(s.theme);
+            b.snowline = get_f32(&st.args, "snowline", b.snowline);
+            b.timberline = get_f32(&st.args, "timberline", b.timberline);
+            b.moisture = get_f32(&st.args, "moisture", b.moisture);
+            b.latitude_deg = get_opt_f32(&st.args, "lat")
+                .or_else(|| get_opt_f32(&st.args, "latitude"))
+                .unwrap_or(b.latitude_deg);
+            b.seed = stage_seed;
+            s.biome_cfg = Some(b);
+        }
+        "scatter" => {
+            s.scatter_cfg = Some(ScatterConfig {
+                min_distance_m: get_f32(&st.args, "min_dist", 32.0),
+                max_instances: get_usize(&st.args, "max", 12_000),
+                max_slope_deg: get_f32(&st.args, "max_slope", 33.0),
+                seed: stage_seed as u64,
+            });
+            s.scatter_mask_spec = stage_mask_spec.map(str::to_string);
+        }
+        "scatter_points" => {
+            let d = PcgScatterConfig::default();
+            let mask_vec = match get_arg(&st.args, "mask") {
+                Some(mspec) => Some(resolve_mask(&s.masks, mspec)?),
+                None => None,
+            };
+            let cfg = PcgScatterConfig {
+                min_dist_m: get_f32(&st.args, "min_dist", d.min_dist_m),
+                threshold: get_f32(&st.args, "threshold", d.threshold),
+                max_slope_deg: get_f32(&st.args, "max_slope", d.max_slope_deg),
+                max_count: get_usize(&st.args, "max_count", get_usize(&st.args, "max", d.max_count)),
+                tag: get_arg(&st.args, "tag").map(str::to_string).unwrap_or(d.tag),
+                seed: stage_seed as u64,
+            };
+            let pts = scatter_pcg_points(&s.hf, mask_vec.as_deref(), &cfg)?;
+            s.pcg_points.extend(pts);
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+#[inline(never)]
+fn exec_terrain_stage(s: &mut ExecState, st: &Stage, stage_seed: u32) -> Result<bool, String> {
+    let hf = &mut s.hf;
+    match st.op.as_str() {
+        "ridged" => {
+            let p = parse_fractal(&st.args, 1.8, 7, 2.12, 0.52, stage_seed, hf.scale.tileable);
+            let default_amp = hf.scale.max_elevation_m * 0.8;
+            apply_ridged(
+                hf,
+                p,
+                get_f32(&st.args, "sharp", 2.3),
+                get_f32(&st.args, "amp", default_amp),
+                get_blend(&st.args, BlendMode::Replace),
+            );
+        }
+        "swiss" => {
+            let p = parse_fractal(&st.args, 2.4, 6, 2.1, 0.5, stage_seed, hf.scale.tileable);
+            apply_swiss(
+                hf,
+                p,
+                get_f32(&st.args, "warp", 0.22),
+                get_f32(&st.args, "amp", 650.0),
+                get_blend(&st.args, BlendMode::Add),
+            );
+        }
+        "fbm" => {
+            let p = parse_fractal(&st.args, 1.6, 5, 2.05, 0.5, stage_seed, hf.scale.tileable);
+            apply_fbm(
+                hf,
+                p,
+                get_f32(&st.args, "amp", 600.0),
+                get_blend(&st.args, BlendMode::Add),
+            );
+        }
+        "warp" => {
+            let p = parse_fractal(&st.args, 1.5, 3, 2.05, 0.5, stage_seed, hf.scale.tileable);
+            apply_domain_warp(hf, p, get_f32(&st.args, "strength", 0.12));
+        }
+        "tectonic" => {
+            apply_tectonic_voronoi(
+                hf,
+                TectonicConfig {
+                    plates: get_u32(&st.args, "plates", 5),
+                    uplift_m: get_f32(&st.args, "uplift", 950.0),
+                    fault_m: get_f32(&st.args, "fault", 280.0),
+                    boundary_warp: get_f32(&st.args, "warp", 0.16),
+                    seed: stage_seed,
+                },
+            );
+        }
+        "strata" => {
+            apply_strata_terrace(
+                hf,
+                StrataConfig {
+                    bands: get_f32(&st.args, "bands", 14.0),
+                    terrace_strength: get_f32(&st.args, "terrace", 0.55),
+                    tilt_x_m: get_f32(&st.args, "tilt_x", 110.0),
+                    tilt_y_m: get_f32(&st.args, "tilt_y", -70.0),
+                    fold_amp_m: get_f32(&st.args, "fold", 85.0),
+                    hardness_contrast: get_f32(&st.args, "contrast", 0.8),
+                    seed: stage_seed,
+                },
+            );
+        }
+        "volcano" => {
+            let use_strato = "caldera_ratio|caldera_depth|breach_angle|gullies|x|y"
+                .split('|')
+                .any(|k| get_arg(&st.args, k).is_some())
+                || get_opt_f32(&st.args, "radius").is_some_and(|r| r > 1.0);
+            if use_strato {
+                apply_stratovolcano(hf, parse_stratovolcano(&st.args, stage_seed));
+            } else {
+                apply_volcano_caldera(
+                    hf,
+                    VolcanoConfig {
+                        cx: get_f32(&st.args, "cx", 0.48),
+                        cy: get_f32(&st.args, "cy", 0.50),
+                        radius: get_f32(&st.args, "radius", 0.36),
+                        height_m: get_f32(&st.args, "height", 1750.0),
+                        crater_ratio: get_f32(&st.args, "crater", 0.24),
+                        crater_depth: get_f32(&st.args, "depth", 0.44),
+                        flank_ridges: get_f32(&st.args, "ribs", 0.24),
+                        seed: stage_seed,
+                    },
+                );
+            }
+        }
+        "stratovolcano" => {
+            apply_stratovolcano(hf, parse_stratovolcano(&st.args, stage_seed));
+        }
+        "canyon" => {
+            apply_canyon_meander(
+                hf,
+                CanyonMeanderConfig {
+                    depth_m: get_f32(&st.args, "depth", 1180.0),
+                    floor_width: get_f32(&st.args, "floor", 0.022),
+                    rim_width: get_f32(&st.args, "rim", 0.17),
+                    meander_amp: get_f32(&st.args, "meander", 0.21),
+                    meander_freq: get_f32(&st.args, "freq", 1.5),
+                    tributaries: get_f32(&st.args, "tribs", 0.68),
+                    seed: stage_seed,
+                },
+            );
+        }
+        "canyon_river" => {
+            apply_canyon_river_ribbon(
+                hf,
+                CanyonMeanderConfig {
+                    floor_width: get_f32(&st.args, "floor", 0.026),
+                    meander_amp: get_f32(&st.args, "meander", 0.22),
+                    meander_freq: get_f32(&st.args, "freq", 1.15),
+                    seed: stage_seed,
+                    ..CanyonMeanderConfig::default()
+                },
+                get_f32(&st.args, "depth", 9.0),
+            );
+        }
+        "glacial_valley" | "fjord" => {
+            apply_glacial_valley(
+                hf,
+                get_f32(&st.args, "depth", 900.0),
+                get_f32(&st.args, "width", 0.22),
+                get_f32(&st.args, "bend", 0.14),
+                stage_seed,
+            );
+        }
+        "island" => {
+            apply_island_archipelago(
+                hf,
+                get_f32(&st.args, "sea_floor", -220.0),
+                get_f32(&st.args, "shelf", -12.0),
+                get_f32(&st.args, "radius", 0.37),
+                stage_seed,
+            );
+        }
+        "highland" => {
+            apply_highland_escarpment(hf, get_f32(&st.args, "relief", 1300.0), stage_seed);
+        }
+        "karst_dissolve" => {
+            let d = KarstConfig::default();
+            apply_karst_dissolve(
+                hf,
+                KarstConfig {
+                    count: get_usize(&st.args, "count", d.count),
+                    radius_m: get_f32(&st.args, "radius", d.radius_m),
+                    depth_m: get_f32(&st.args, "depth", d.depth_m),
+                    steepness: get_f32(&st.args, "steepness", d.steepness),
+                    fissures: get_f32(&st.args, "fissures", d.fissures),
+                    seed: stage_seed,
+                },
+            );
+        }
+        "loch" => {
+            apply_river_or_loch_basin(
+                hf,
+                LochConfig {
+                    cx: get_f32(&st.args, "cx", 0.50),
+                    cy: get_f32(&st.args, "cy", 0.72),
+                    rx: get_f32(&st.args, "rx", 0.16),
+                    ry: get_f32(&st.args, "ry", 0.11),
+                    water_level_bias_m: get_f32(&st.args, "bias", 12.0),
+                    max_depth_m: get_f32(&st.args, "depth", 50.0),
+                    seed: stage_seed,
+                },
+            );
+        }
+        "normalize" => {
+            let default_max = hf.scale.max_elevation_m;
+            hf.normalize_to(
+                get_f32(&st.args, "min", 0.0),
+                get_f32(&st.args, "max", default_max),
+            );
+        }
+        "flatten_spline" => {
+            let pts_spec = req_arg(&st.args, "points", "flatten_spline")?;
+            let points = parse_point_list(pts_spec, 2, "flatten_spline")?;
+            let cfg = SplineFlattenConfig {
+                points,
+                width_m: get_f32(&st.args, "width", 28.0),
+                falloff_m: get_f32(&st.args, "falloff", 75.0),
+                elevation_m: get_opt_f32(&st.args, "elev"),
+                max_grade: get_f32(&st.args, "max_grade", 0.14),
+                cut_slope: get_f32(&st.args, "cut_slope", 0.85),
+                fill_slope: get_f32(&st.args, "fill_slope", 0.55),
+            };
+            apply_flatten_spline(hf, &cfg)?;
+        }
+        "grade_pad" => {
+            let shape = if let (Some(w_m), Some(l_m)) = (
+                get_opt_f32(&st.args, "width"),
+                get_opt_f32(&st.args, "length"),
+            ) {
+                PadShape::Rect {
+                    width_m: w_m,
+                    length_m: l_m,
+                    angle_deg: get_f32(&st.args, "angle", 0.0),
+                }
+            } else {
+                PadShape::Circle {
+                    radius_m: get_f32(&st.args, "radius", 150.0),
+                }
+            };
+            let elevation = match get_arg(&st.args, "elev").map(str::trim) {
+                None => PadElevation::Balanced,
+                Some(v) if v.eq_ignore_ascii_case("balanced") || v.eq_ignore_ascii_case("auto") => {
+                    PadElevation::Balanced
+                }
+                Some(v) => {
+                    let z = v
+                        .parse::<f32>()
+                        .map_err(|_| bad_enum("grade_pad elev", v, "balanced or finite meters"))?;
+                    PadElevation::Fixed(z)
+                }
+            };
+            let d = GradePadConfig::default();
+            let cfg = GradePadConfig {
+                x: get_opt_f32(&st.args, "x")
+                    .or_else(|| get_opt_f32(&st.args, "cx"))
+                    .unwrap_or(d.x),
+                y: get_opt_f32(&st.args, "y")
+                    .or_else(|| get_opt_f32(&st.args, "cy"))
+                    .unwrap_or(d.y),
+                shape,
+                elevation,
+                cut_slope_hv: get_f32(&st.args, "cut_slope", d.cut_slope_hv),
+                fill_slope_hv: get_f32(&st.args, "fill_slope", d.fill_slope_hv),
+                blend_m: get_f32(&st.args, "blend", d.blend_m),
+            };
+            let res = apply_grade_pad(hf, &cfg)?;
+            s.graded_pads.push(res);
+        }
+        "carve_corridor" => {
+            let d = CorridorConfig::default();
+            let width_m = get_f32(&st.args, "width", d.width_m);
+            let depth_m = get_f32(&st.args, "depth", d.depth_m);
+            let bank_slope_hv = get_f32(&st.args, "bank_slope", d.bank_slope_hv);
+            let mode = match get_arg(&st.args, "mode") {
+                None => d.mode,
+                Some(ms) => CorridorMode::from_str_name(ms)
+                    .ok_or_else(|| bad_enum("carve_corridor mode", ms, "carve|raise|flatten"))?,
+            };
+            let res = if let Some(path_str) = get_arg(&st.args, "path") {
+                apply_carve_corridor_geojson(
+                    hf,
+                    std::path::Path::new(path_str),
+                    width_m,
+                    depth_m,
+                    bank_slope_hv,
+                    mode,
+                )?
+            } else if let Some(pts_spec) = get_arg(&st.args, "points") {
+                let points = parse_point_list(pts_spec, 2, "carve_corridor")?;
+                apply_carve_corridor(
+                    hf,
+                    &CorridorConfig {
+                        points,
+                        width_m,
+                        depth_m,
+                        bank_slope_hv,
+                        mode,
+                    },
+                )?
+            } else {
+                return Err("carve_corridor requires `points=...` or `path=<file.geojson>`".into());
+            };
+            s.corridors.push(res);
+        }
+        "stamp_plateau" => {
+            let cfg = PlateauConfig {
+                cx: get_f32(&st.args, "cx", 0.5),
+                cy: get_f32(&st.args, "cy", 0.5),
+                radius_m: get_f32(&st.args, "radius", 160.0),
+                falloff_m: get_f32(&st.args, "falloff", 120.0),
+                elevation_m: get_opt_f32(&st.args, "elev"),
+                cut_slope: get_f32(&st.args, "cut_slope", 0.90),
+                fill_slope: get_f32(&st.args, "fill_slope", 0.55),
+                irregularity: get_f32(&st.args, "irregularity", 0.0),
+                seed: stage_seed,
+            };
+            apply_stamp_plateau(hf, &cfg);
+        }
+        "auto_road" => {
+            let parse_uv = |key: &str, default: [f32; 2]| -> Result<[f32; 2], String> {
+                match get_arg(&st.args, key) {
+                    None => Ok(default),
+                    Some(raw) => {
+                        let (a, b) = raw
+                            .split_once(',')
+                            .ok_or_else(|| bad_enum("auto_road coord", raw, "u,v"))?;
+                        let u = a
+                            .trim()
+                            .parse::<f32>()
+                            .map_err(|_| bad_enum("auto_road u", a, "number"))?;
+                        let v = b
+                            .trim()
+                            .parse::<f32>()
+                            .map_err(|_| bad_enum("auto_road v", b, "number"))?;
+                        if !u.is_finite() || !v.is_finite() {
+                            return Err(bad_enum("auto_road coord", raw, "finite u,v"));
+                        }
+                        Ok([u, v])
+                    }
+                }
+            };
+            let d = AutoRoadConfig::default();
+            let cfg = AutoRoadConfig {
+                from: parse_uv("from", d.from)?,
+                to: parse_uv("to", d.to)?,
+                max_grade: get_f32(&st.args, "max_grade", d.max_grade),
+                width_m: get_f32(&st.args, "width", d.width_m),
+                falloff_m: get_f32(&st.args, "falloff", d.falloff_m),
+                cut_slope: get_f32(&st.args, "cut_slope", d.cut_slope),
+                fill_slope: get_f32(&st.args, "fill_slope", d.fill_slope),
+            };
+            let routed = route_road(hf, &cfg)?;
+            s.roads.push(routed);
+        }
+        "overhang_cliff" => {
+            s.volumetric_features.push(VolumetricFeature::OverhangCliff(OverhangCliffConfig {
+                cx: get_f32(&st.args, "cx", 0.5),
+                cz: get_opt_f32(&st.args, "cz")
+                    .or_else(|| get_opt_f32(&st.args, "cy"))
+                    .unwrap_or(0.5),
+                radius_m: get_f32(&st.args, "radius", 140.0),
+                depth_m: get_f32(&st.args, "depth", 95.0),
+                azimuth_deg: get_f32(&st.args, "azimuth", 0.0),
+                elev_m: get_opt_f32(&st.args, "elev"),
+                notch_height_m: get_f32(&st.args, "height", 90.0),
+                roughness: get_f32(&st.args, "roughness", 0.25),
+                seed: stage_seed,
+            }));
+        }
+        "carve_arch" => {
+            s.volumetric_features.push(VolumetricFeature::Arch(ArchConfig {
+                cx: get_f32(&st.args, "cx", 0.5),
+                cz: get_opt_f32(&st.args, "cz")
+                    .or_else(|| get_opt_f32(&st.args, "cy"))
+                    .unwrap_or(0.5),
+                azimuth_deg: get_f32(&st.args, "azimuth", 0.0),
+                span_m: get_f32(&st.args, "span", 150.0),
+                height_m: get_f32(&st.args, "height", 110.0),
+                length_m: get_f32(&st.args, "length", 130.0),
+                roof_thickness_m: get_f32(&st.args, "roof", 55.0),
+                base_elev_m: get_opt_f32(&st.args, "elev"),
+                build_bridge: get_bool(&st.args, "bridge", true),
+                roughness: get_f32(&st.args, "roughness", 0.22),
+                seed: stage_seed,
+            }));
+        }
+        "carve_cave" => {
+            s.volumetric_features.push(VolumetricFeature::Cave(CaveConfig {
+                cx: get_f32(&st.args, "cx", 0.45),
+                cz: get_opt_f32(&st.args, "cz")
+                    .or_else(|| get_opt_f32(&st.args, "cy"))
+                    .unwrap_or(0.50),
+                azimuth_deg: get_f32(&st.args, "azimuth", 25.0),
+                length_m: get_f32(&st.args, "length", 320.0),
+                radius_m: get_f32(&st.args, "radius", 48.0),
+                elev_m: get_opt_f32(&st.args, "elev"),
+                bend_m: get_f32(&st.args, "bend", 65.0),
+                roughness: get_f32(&st.args, "roughness", 0.30),
+                seed: stage_seed,
+            }));
+        }
+        "hydro" => {
+            let hr = solve_hydrology(
+                hf,
+                HydrologyConfig {
+                    fill_lakes: get_bool(&st.args, "fill_lakes", true),
+                    min_lake_depth_m: get_f32(&st.args, "min_lake", 1.8),
+                    max_lake_depth_m: get_f32(&st.args, "max_lake", 150.0),
+                    min_river_flow: get_f32(&st.args, "min_flow", 150.0),
+                    carve_depth_m: get_f32(&st.args, "carve", 15.0),
+                    waterfall_slope_deg: get_f32(&st.args, "wf_slope", 24.0),
+                    min_waterfall_flow: get_f32(&st.args, "wf_flow", 90.0),
+                    mfd_exponent: get_f32(&st.args, "mfd", 1.45),
+                },
+            );
+            s.hydro_res = Some(hr);
+        }
+        "plunge_pools" => {
+            apply_plunge_pools_standalone(hf, get_f32(&st.args, "slope", 24.0));
+        }
+        "coastal_erosion" => {
+            let d = CoastalErosionConfig::default();
+            let sea_level = get_opt_f32(&st.args, "sea_level")
+                .or_else(|| get_opt_f32(&st.args, "sea"))
+                .filter(|v| v.is_finite());
+            let cfg = CoastalErosionConfig {
+                sea_level,
+                wave_energy: get_f32(&st.args, "wave_energy", d.wave_energy),
+                beach_width_m: get_f32(&st.args, "beach_width", d.beach_width_m),
+                cliff_steepness: get_f32(&st.args, "cliff_steepness", d.cliff_steepness),
+                iterations: get_u32(&st.args, "iterations", get_u32(&st.args, "iters", d.iterations)),
+            };
+            apply_coastal_erosion(hf, cfg);
+        }
+        "glacial_carve" => {
+            let d = GlacialCarveConfig::default();
+            let snowline_m = get_opt_f32(&st.args, "snowline").filter(|v| v.is_finite());
+            let cfg = GlacialCarveConfig {
+                snowline_m,
+                ice_depth: get_f32(&st.args, "ice_depth", d.ice_depth),
+                valley_width_m: get_f32(&st.args, "valley_width", d.valley_width_m),
+                depth_m: get_f32(&st.args, "depth", d.depth_m),
+                moraine: get_f32(&st.args, "moraine", d.moraine),
+                iterations: get_u32(&st.args, "iterations", get_u32(&st.args, "iters", d.iterations)),
+            };
+            apply_glacial_carve(hf, cfg);
+        }
+        "river_meander" => {
+            let d = RiverMeanderConfig::default();
+            let cfg = RiverMeanderConfig {
+                wavelength_m: get_f32(&st.args, "wavelength", d.wavelength_m),
+                amplitude_m: get_f32(&st.args, "amplitude", d.amplitude_m),
+                width_m: get_f32(&st.args, "width", d.width_m),
+                depth_m: get_f32(&st.args, "depth", d.depth_m),
+                floodplain_m: get_f32(&st.args, "floodplain", d.floodplain_m),
+                angle_deg: get_f32(&st.args, "angle", d.angle_deg),
+                seed: stage_seed,
+            };
+            apply_river_meander(hf, cfg);
+        }
+        "river_delta" => {
+            let d = RiverDeltaConfig::default();
+            let cfg = RiverDeltaConfig {
+                x: get_f32(&st.args, "x", d.x),
+                y: get_f32(&st.args, "y", d.y),
+                angle_deg: get_f32(&st.args, "angle", d.angle_deg),
+                spread_deg: get_f32(&st.args, "spread", d.spread_deg),
+                branches: get_u32(&st.args, "branches", d.branches),
+                length_m: get_f32(&st.args, "length", d.length_m),
+                depth_m: get_f32(&st.args, "depth", d.depth_m),
+                lobe_height_m: get_f32(&st.args, "lobe_height", d.lobe_height_m),
+                sea_level_m: get_f32(&st.args, "sea_level", hf.scale.sea_level_m),
+                seed: stage_seed,
+            };
+            apply_river_delta(hf, cfg);
+        }
+        "sand_dunes" => {
+            let d = SandDunesConfig::default();
+            let cfg = SandDunesConfig {
+                azimuth_deg: get_f32(&st.args, "azimuth", d.azimuth_deg),
+                wavelength_m: get_f32(&st.args, "wavelength", d.wavelength_m),
+                height_m: get_f32(&st.args, "height", d.height_m),
+                asymmetry: get_f32(&st.args, "asymmetry", d.asymmetry),
+                barchan: get_f32(&st.args, "barchan", d.barchan),
+                seed: stage_seed,
+            };
+            apply_sand_dunes(hf, cfg);
+        }
+        "mesa_strata" => {
+            let d = MesaStrataConfig::default();
+            let cfg = MesaStrataConfig {
+                layers: get_u32(&st.args, "layers", d.layers),
+                caprock: get_f32(&st.args, "caprock", d.caprock),
+                sharpness: get_f32(&st.args, "sharpness", d.sharpness),
+                dip_x: get_f32(&st.args, "dip_x", d.dip_x),
+                dip_y: get_f32(&st.args, "dip_y", d.dip_y),
+                seed: stage_seed,
+            };
+            apply_mesa_strata(hf, cfg);
+        }
+        "impact_crater" => {
+            let d = ImpactCraterConfig::default();
+            let cfg = ImpactCraterConfig {
+                x: get_f32(&st.args, "x", d.x),
+                y: get_f32(&st.args, "y", d.y),
+                radius_m: get_f32(&st.args, "radius", d.radius_m),
+                depth_m: get_f32(&st.args, "depth", d.depth_m),
+                rim_height_m: get_f32(&st.args, "rim_height", d.rim_height_m),
+                central_peak: get_f32(&st.args, "central_peak", d.central_peak),
+                ejecta: get_f32(&st.args, "ejecta", d.ejecta),
+                seed: stage_seed,
+            };
+            apply_impact_crater(hf, cfg);
+        }
+        "badlands" => {
+            let d = BadlandsConfig::default();
+            let cfg = BadlandsConfig {
+                scale_m: get_f32(&st.args, "scale", d.scale_m),
+                depth_m: get_f32(&st.args, "depth", d.depth_m),
+                sharpness: get_f32(&st.args, "sharpness", d.sharpness),
+                rills: get_f32(&st.args, "rills", d.rills),
+                seed: stage_seed,
+            };
+            apply_badlands(hf, cfg);
+        }
+        "lava_flow" => {
+            let d = LavaFlowConfig::default();
+            let cfg = LavaFlowConfig {
+                x: get_f32(&st.args, "x", d.x),
+                y: get_f32(&st.args, "y", d.y),
+                volume_m3: get_f32(&st.args, "volume", d.volume_m3),
+                thickness_m: get_f32(&st.args, "thickness", d.thickness_m),
+                viscosity: get_f32(&st.args, "viscosity", d.viscosity),
+                steps: get_u32(&st.args, "steps", d.steps),
+                seed: stage_seed,
+            };
+            let (lres, lmask) = apply_lava_flow(hf, cfg);
+            if let Some(out_name) = get_arg(&st.args, "out") {
+                s.masks.insert(out_name.to_string(), lmask);
+            }
+            s.lava_flows.push(lres);
+        }
+        "fault_scarp" => {
+            let d = FaultScarpConfig::default();
+            let cfg = FaultScarpConfig {
+                x0: get_f32(&st.args, "x0", d.x0),
+                y0: get_f32(&st.args, "y0", d.y0),
+                x1: get_f32(&st.args, "x1", d.x1),
+                y1: get_f32(&st.args, "y1", d.y1),
+                throw_m: get_f32(&st.args, "throw", d.throw_m),
+                strike_slip_m: get_f32(&st.args, "strike_slip", d.strike_slip_m),
+                width_m: get_f32(&st.args, "width", d.width_m),
+                seed: stage_seed,
+            };
+            apply_fault_scarp(hf, cfg);
+        }
+        "contour_terraces" => {
+            let d = ContourTerracesConfig::default();
+            let cfg = ContourTerracesConfig {
+                step_m: get_f32(&st.args, "step", d.step_m),
+                flatness: get_f32(&st.args, "flatness", d.flatness),
+                berm_m: get_f32(&st.args, "berm", d.berm_m),
+                min_slope_deg: get_f32(&st.args, "min_slope", d.min_slope_deg),
+                max_slope_deg: get_f32(&st.args, "max_slope", d.max_slope_deg),
+            };
+            apply_contour_terraces(hf, cfg);
+        }
+        "alluvial_fan" => {
+            let d = AlluvialFanConfig::default();
+            let cfg = AlluvialFanConfig {
+                x: get_f32(&st.args, "x", d.x),
+                y: get_f32(&st.args, "y", d.y),
+                angle_deg: get_f32(&st.args, "angle", d.angle_deg),
+                radius_m: get_f32(&st.args, "radius", d.radius_m),
+                spread_deg: get_f32(&st.args, "spread", d.spread_deg),
+                height_m: get_f32(&st.args, "height", d.height_m),
+                channels: get_u32(&st.args, "channels", d.channels),
+                seed: stage_seed,
+            };
+            apply_alluvial_fan(hf, cfg);
+        }
+        "braided_river" => {
+            let d = BraidedRiverConfig::default();
+            let cfg = BraidedRiverConfig {
+                x0: get_f32(&st.args, "x0", d.x0),
+                y0: get_f32(&st.args, "y0", d.y0),
+                x1: get_f32(&st.args, "x1", d.x1),
+                y1: get_f32(&st.args, "y1", d.y1),
+                width_m: get_f32(&st.args, "width", d.width_m),
+                strands: get_u32(&st.args, "strands", d.strands),
+                depth_m: get_f32(&st.args, "depth", d.depth_m),
+                bar_height_m: get_f32(&st.args, "bar_height", d.bar_height_m),
+                seed: stage_seed,
+            };
+            apply_braided_river(hf, cfg);
+        }
+        "fjord_carve" => {
+            let d = FjordCarveConfig::default();
+            let cfg = FjordCarveConfig {
+                x0: get_f32(&st.args, "x0", d.x0),
+                y0: get_f32(&st.args, "y0", d.y0),
+                x1: get_f32(&st.args, "x1", d.x1),
+                y1: get_f32(&st.args, "y1", d.y1),
+                width_m: get_f32(&st.args, "width", d.width_m),
+                depth_m: get_f32(&st.args, "depth", d.depth_m),
+                wall_steepness: get_f32(&st.args, "wall_steepness", d.wall_steepness),
+                sea_level_m: get_f32(&st.args, "sea_level", hf.scale.sea_level_m),
+                meanders: get_f32(&st.args, "meanders", d.meanders),
+                seed: stage_seed,
+            };
+            apply_fjord_carve(hf, cfg);
+        }
+        "cirque" => {
+            let d = CirqueConfig::default();
+            let cfg = CirqueConfig {
+                x: get_opt_f32(&st.args, "x")
+                    .or_else(|| get_opt_f32(&st.args, "cx"))
+                    .unwrap_or(d.x),
+                y: get_opt_f32(&st.args, "y")
+                    .or_else(|| get_opt_f32(&st.args, "cy"))
+                    .unwrap_or(d.y),
+                azimuth_deg: get_f32(&st.args, "azimuth", d.azimuth_deg),
+                radius_m: get_f32(&st.args, "radius", d.radius_m),
+                depth_m: get_f32(&st.args, "depth", d.depth_m),
+                headwall: get_f32(&st.args, "headwall", d.headwall),
+            };
+            apply_cirque(hf, cfg);
+        }
+        "atoll" => {
+            let d = AtollConfig::default();
+            let pass_angle_deg = match get_arg(&st.args, "pass_angle") {
+                None => d.pass_angle_deg,
+                Some(v) if v.eq_ignore_ascii_case("none") => None,
+                Some(_) => get_opt_f32(&st.args, "pass_angle"),
+            };
+            let cfg = AtollConfig {
+                x: get_opt_f32(&st.args, "x")
+                    .or_else(|| get_opt_f32(&st.args, "cx"))
+                    .unwrap_or(d.x),
+                y: get_opt_f32(&st.args, "y")
+                    .or_else(|| get_opt_f32(&st.args, "cy"))
+                    .unwrap_or(d.y),
+                radius_m: get_f32(&st.args, "radius", d.radius_m),
+                rim_width_m: get_f32(&st.args, "rim_width", d.rim_width_m),
+                rim_height_m: get_f32(&st.args, "rim_height", d.rim_height_m),
+                lagoon_depth_m: get_f32(&st.args, "lagoon_depth", d.lagoon_depth_m),
+                pass_angle_deg,
+                seed: stage_seed,
+            };
+            apply_atoll(hf, cfg);
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
 /// Executes a parsed `Pipeline` end-to-end (tectonics -> GPU/CPU erosion -> hydrology -> biomes -> scatter).
 pub fn execute_pipeline(
     pipeline: &Pipeline,
@@ -585,99 +2034,10 @@ pub fn execute_pipeline(
         res = r.clamp(32, 4096);
     }
 
-    let mut hf = HeightField::new(res, res, scale);
-    let mut theme = BiomeTheme::Alpine;
-    let mut biome_cfg: Option<BiomeConfig> = None;
-    let mut hydro_res: Option<HydrologyResult> = None;
-    let mut scatter_cfg: Option<ScatterConfig> = None;
-    let mut scatter_mask_spec: Option<String> = None;
-    let mut masks = MaskRegister::new();
-    let mut pcg_points: Vec<PcgPointInstance> = Vec::new();
-    let mut volumetric_features: Vec<VolumetricFeature> = Vec::new();
-    let mut roads: Vec<RoutedRoad> = Vec::new();
-    let mut graded_pads: Vec<GradePadResult> = Vec::new();
-    let mut corridors: Vec<CorridorResult> = Vec::new();
-    let mut flood: Option<FloodField> = None;
-    let mut twi: Option<TwiField> = None;
-    let mut insolation: Option<InsolationField> = None;
-    let mut wind_exposure: Option<WindExposureField> = None;
-    let mut tpi: Option<TpiField> = None;
-    let mut wildfire: Option<WildfireField> = None;
-    let mut rusle: Option<RusleField> = None;
-    let mut svf: Option<SvfField> = None;
-    let mut openness: Option<OpennessField> = None;
-    let mut curvature_zt: Option<CurvatureZtField> = None;
-    let mut multi_viewshed: Option<MultiViewshedField> = None;
-    let mut stream_distance: Option<StreamDistanceField> = None;
-    let mut hillshade: Option<HillshadeField> = None;
-    let mut suitability: Option<SuitabilityField> = None;
-    let mut avalanche: Option<AvalancheField> = None;
-    let mut spi: Option<SpiField> = None;
-    let mut vrm: Option<VrmField> = None;
-    let mut aspect: Option<AspectField> = None;
-    let mut alpine_zones: Option<AlpineZonesField> = None;
-    let mut prominence: Option<ProminenceField> = None;
-    let mut traversability: Option<TraversabilityField> = None;
-    let mut lava_flows: Vec<LavaFlowResult> = Vec::new();
+    let mut state = ExecState::new(HeightField::new(res, res, scale));
     let mut used_gpu = false;
     let mut stage_timings_ms = Vec::new();
-
-    let resolve_mask = |reg: &MaskRegister, spec: &str| -> Result<Vec<f32>, String> {
-        let (invert, name) = match spec.strip_prefix('!') {
-            Some(n) => (true, n),
-            None => (false, spec),
-        };
-        let mf = reg
-            .get(name)
-            .ok_or_else(|| format!("unknown mask `{name}` (define it with mask_* first)"))?;
-        if invert {
-            Ok(mf.values.iter().map(|&v| (1.0 - v).clamp(0.0, 1.0)).collect())
-        } else {
-            Ok(mf.values.clone())
-        }
-    };
-
-    struct FieldSnapshot {
-        bedrock: Vec<f32>,
-        sediment: Vec<f32>,
-        wear: Vec<f32>,
-        deposition: Vec<f32>,
-        glacial: Vec<f32>,
-    }
-    let take_snapshot = |hf: &HeightField| FieldSnapshot {
-        bedrock: hf.bedrock.clone(),
-        sediment: hf.sediment.clone(),
-        wear: hf.wear.clone(),
-        deposition: hf.deposition.clone(),
-        glacial: hf.glacial.clone(),
-    };
-    let blend_snapshot = |hf: &mut HeightField, snap: FieldSnapshot, w_mask: &[f32]| {
-        for (i, &mv) in w_mask.iter().enumerate().take(hf.len()) {
-            let m = mv.clamp(0.0, 1.0);
-            hf.bedrock[i] = snap.bedrock[i] + (hf.bedrock[i] - snap.bedrock[i]) * m;
-            hf.sediment[i] = (snap.sediment[i] + (hf.sediment[i] - snap.sediment[i]) * m).max(0.0);
-            hf.wear[i] = (snap.wear[i] + (hf.wear[i] - snap.wear[i]) * m).max(0.0);
-            hf.deposition[i] =
-                (snap.deposition[i] + (hf.deposition[i] - snap.deposition[i]) * m).max(0.0);
-            hf.glacial[i] = (snap.glacial[i] + (hf.glacial[i] - snap.glacial[i]) * m).max(0.0);
-        }
-    };
-
     let mut pending_gpu_ops: Vec<GpuErosionOp> = Vec::new();
-    let flush_gpu_ops = |hf: &mut HeightField,
-                         pending: &mut Vec<GpuErosionOp>,
-                         used_gpu: &mut bool,
-                         timings: &mut Vec<(String, f64)>| {
-        if pending.is_empty() {
-            return;
-        }
-        let tf = StageTimer::now();
-        let count = pending.len();
-        let g = erode_fused_sequence(hf, pending, backend_pref);
-        *used_gpu |= g;
-        timings.push((format!("gpu_fused({count}ops)"), tf.elapsed_ms()));
-        pending.clear();
-    };
 
     for (stage_idx, st) in pipeline.stages.iter().enumerate() {
         let stage_seed = get_u32(
@@ -685,115 +2045,29 @@ pub fn execute_pipeline(
             "seed",
             base_seed.wrapping_add((stage_idx as u32).wrapping_mul(131)),
         );
-        let stage_mask_spec = st.args.get("mask").cloned();
+        let stage_mask_spec = get_arg(&st.args, "mask");
 
-        // Coalesce consecutive unmasked GPU-accelerable erosion ops into a single zero-roundtrip VRAM session
-        let parsed_gpu_op = match st.op.as_str() {
-            "erode_sw" => Some(GpuErosionOp::ShallowWater(ShallowWaterConfig {
-                iterations: get_u32(&st.args, "iters", 220),
-                dt: get_f32(&st.args, "dt", 0.035),
-                rain_rate: get_f32(&st.args, "rain", 0.018),
-                evaporation: get_f32(&st.args, "evap", 0.016),
-                capacity: get_f32(&st.args, "kc", 4.2),
-                erosion_rate: get_f32(&st.args, "ks", 0.36),
-                deposition_rate: get_f32(&st.args, "kd", 0.30),
-                ..ShallowWaterConfig::default()
-            })),
-            "erode_drop" => Some(GpuErosionOp::Droplets(DropletConfig {
-                droplets: get_u32(&st.args, "count", 200_000),
-                max_lifetime: get_u32(&st.args, "life", 72),
-                radius: get_usize(&st.args, "radius", 3),
-                inertia: get_f32(&st.args, "inertia", 0.28),
-                capacity: get_f32(&st.args, "cap", 6.8),
-                erode_speed: get_f32(&st.args, "erode", 0.28),
-                deposit_speed: get_f32(&st.args, "deposit", 0.28),
-                seed: stage_seed as u64,
-                ..DropletConfig::default()
-            })),
-            "thermal" => Some(GpuErosionOp::Thermal(ThermalConfig {
-                iterations: get_u32(&st.args, "iters", 75),
-                talus_angle_deg: get_f32(&st.args, "talus", 33.0),
-                bedrock_angle_deg: get_f32(&st.args, "rock", 52.0),
-                rate: get_f32(&st.args, "rate", 0.35),
-            })),
-            "erode_glacial" => Some(GpuErosionOp::Glacial(GlacialConfig {
-                snowline_m: get_f32(&st.args, "snowline", 1600.0),
-                strength: get_f32(&st.args, "strength", 0.8),
-                iterations: get_u32(&st.args, "iters", 25),
-            })),
-            "erode_coastal" => Some(GpuErosionOp::Coastal(CoastalConfig {
-                wave_band_m: get_f32(&st.args, "band", 32.0),
-                strength: get_f32(&st.args, "strength", 0.7),
-                iterations: get_u32(&st.args, "iters", 20),
-            })),
-            "erode_wind" => Some(GpuErosionOp::Wind(WindConfig {
-                iterations: get_u32(&st.args, "iters", 30),
-                azimuth_deg: get_f32(&st.args, "azimuth", 315.0),
-                strength: get_f32(&st.args, "strength", 0.38),
-                carry_cells: get_f32(&st.args, "carry", 1.6),
-            })),
-            _ => None,
-        };
-
-        if let Some(gpu_op) = parsed_gpu_op {
-            if let Some(ref mspec) = stage_mask_spec {
-                flush_gpu_ops(&mut hf, &mut pending_gpu_ops, &mut used_gpu, &mut stage_timings_ms);
-                let mask_vals = resolve_mask(&masks, mspec)?;
-                let snap = take_snapshot(&hf);
+        if let Some(gpu_op) = parse_gpu_op(st, stage_seed) {
+            if let Some(mspec) = stage_mask_spec {
+                flush_gpu_ops(&mut state.hf, &mut pending_gpu_ops, backend_pref, &mut used_gpu, &mut stage_timings_ms);
+                let mask_vals = resolve_mask(&state.masks, mspec)?;
+                let snap = take_snapshot(&state.hf);
                 let tm = StageTimer::now();
-                let g = erode_fused_sequence(&mut hf, &[gpu_op], backend_pref);
+                let g = erode_fused_sequence(&mut state.hf, &[gpu_op], backend_pref);
                 used_gpu |= g;
-                blend_snapshot(&mut hf, snap, &mask_vals);
+                blend_snapshot(&mut state.hf, snap, &mask_vals);
                 stage_timings_ms.push((format!("{}[masked]", st.op), tm.elapsed_ms()));
             } else {
                 pending_gpu_ops.push(gpu_op);
             }
             continue;
         } else {
-            flush_gpu_ops(&mut hf, &mut pending_gpu_ops, &mut used_gpu, &mut stage_timings_ms);
+            flush_gpu_ops(&mut state.hf, &mut pending_gpu_ops, backend_pref, &mut used_gpu, &mut stage_timings_ms);
         }
 
-        let op_uses_stage_mask = matches!(
-            st.op.as_str(),
-            "import_dem"
-                | "import_geojson"
-                | "ridged"
-                | "swiss"
-                | "fbm"
-                | "warp"
-                | "tectonic"
-                | "strata"
-                | "mesa_strata"
-                | "volcano"
-                | "stratovolcano"
-                | "impact_crater"
-                | "canyon"
-                | "canyon_river"
-                | "glacial_valley"
-                | "fjord"
-                | "island"
-                | "highland"
-                | "karst_dissolve"
-                | "badlands"
-                | "fault_scarp"
-                | "contour_terraces"
-                | "alluvial_fan"
-                | "braided_river"
-                | "fjord_carve"
-                | "coastal_erosion"
-                | "glacial_carve"
-                | "river_meander"
-                | "river_delta"
-                | "sand_dunes"
-                | "loch"
-                | "normalize"
-                | "flatten_spline"
-                | "stamp_plateau"
-                | "auto_road"
-        );
-        let active_mask = if op_uses_stage_mask {
-            match stage_mask_spec.as_deref() {
-                Some(mspec) => Some((take_snapshot(&hf), resolve_mask(&masks, mspec)?)),
+        let active_mask = if in_pipe_list(MASKED_STAGE_OPS, &st.op) {
+            match stage_mask_spec {
+                Some(mspec) => Some((take_snapshot(&state.hf), resolve_mask(&state.masks, mspec)?)),
                 None => None,
             }
         } else {
@@ -801,1222 +2075,39 @@ pub fn execute_pipeline(
         };
 
         let t0 = StageTimer::now();
-        match st.op.as_str() {
-            "world" => {}
-            "mask_height" => {
-                let out_name = arg_out(&st.args, "height");
-                let lo = get_f32(&st.args, "min", 0.0);
-                let hi = get_f32(&st.args, "max", hf.scale.max_elevation_m);
-                let falloff = get_f32(&st.args, "falloff", 100.0);
-                masks.insert(out_name, mask_height(&hf, lo, hi, falloff));
-            }
-            "mask_slope" => {
-                let out_name = arg_out(&st.args, "slope");
-                let lo = get_opt_f32(&st.args, "min_deg")
-                    .or_else(|| get_opt_f32(&st.args, "min"))
-                    .unwrap_or(20.0);
-                let hi = get_opt_f32(&st.args, "max_deg")
-                    .or_else(|| get_opt_f32(&st.args, "max"))
-                    .unwrap_or(90.0);
-                let falloff = get_f32(&st.args, "falloff", 6.0);
-                masks.insert(out_name, mask_slope(&hf, lo, hi, falloff));
-            }
-            "mask_curvature" => {
-                let out_name = arg_out(&st.args, "curvature");
-                if let Some(ks) = get_arg(&st.args, "kind") {
-                    let kind = CurvatureKind::from_str_name(ks)
-                        .ok_or_else(|| bad_enum("mask_curvature kind", ks, "profile|plan|mean|gaussian"))?;
-                    let (m, cfield) = mask_curvature_zt(
-                        &hf,
-                        CurvatureZtConfig {
-                            kind,
-                            gain: get_f32(&st.args, "gain", 1.0),
-                        },
-                    );
-                    masks.insert(out_name, m);
-                    curvature_zt = Some(cfield);
-                } else {
-                    let mode = get_arg(&st.args, "mode")
-                        .and_then(CurvatureMode::from_str_name)
-                        .unwrap_or(CurvatureMode::Convex);
-                    masks.insert(out_name, mask_curvature(&hf, mode, get_f32(&st.args, "strength", 1.5)));
-                }
-            }
-            "mask_curvature_zt" => {
-                let out_name = arg_out(&st.args, "curv_mask");
-                let d = CurvatureZtConfig::default();
-                let kind = match get_arg(&st.args, "kind") {
-                    None => d.kind,
-                    Some(ks) => CurvatureKind::from_str_name(ks)
-                        .ok_or_else(|| bad_enum("mask_curvature_zt kind", ks, "profile|plan|mean|gaussian"))?,
-                };
-                let (m, cfield) = mask_curvature_zt(
-                    &hf,
-                    CurvatureZtConfig {
-                        kind,
-                        gain: get_f32(&st.args, "gain", d.gain),
-                    },
-                );
-                masks.insert(out_name, m);
-                curvature_zt = Some(cfield);
-            }
-            "mask_flow" => {
-                let out_name = arg_out(&st.args, "flow");
-                let threshold = get_f32(&st.args, "threshold", 80.0);
-                let falloff = get_f32(&st.args, "falloff", threshold * 0.5);
-                masks.insert(out_name, mask_flow(&hf, threshold, falloff));
-            }
-            "mask_cavity" => {
-                let out_name = arg_out(&st.args, "cavity");
-                let radius = get_usize(&st.args, "radius", 5);
-                let strength = get_f32(&st.args, "strength", 1.2);
-                masks.insert(out_name, mask_cavity(&hf, radius, strength));
-            }
-            "mask_insolation" => {
-                let out_name = arg_out(&st.args, "insolation");
-                let lat = get_opt_f32(&st.args, "lat")
-                    .or_else(|| get_opt_f32(&st.args, "latitude"))
-                    .unwrap_or(45.0);
-                let decl = if let Some(d) = get_opt_f32(&st.args, "declination") {
-                    d
-                } else if let Some(season_s) = get_arg(&st.args, "season") {
-                    SolarSeason::from_str_name(season_s)
-                        .ok_or_else(|| bad_enum("mask_insolation season", season_s, "summer|equinox|winter"))?
-                        .declination_deg()
-                } else {
-                    0.0
-                };
-                let samples = get_usize(&st.args, "samples", 13).clamp(3, 49);
-                let cfg = InsolationConfig {
-                    latitude_deg: lat,
-                    declination_deg: decl,
-                    samples,
-                };
-                let (m, ifield) = mask_insolation_with_config(&hf, cfg);
-                masks.insert(out_name, m);
-                insolation = Some(ifield);
-            }
-            "mask_watershed" => {
-                let out_name = arg_out(&st.args, "basins");
-                let top_k = get_usize(&st.args, "top", 8).clamp(1, 64);
-                masks.insert(out_name, mask_watershed(&hf, top_k));
-            }
-            "mask_snow_drift" => {
-                let out_name = arg_out(&st.args, "snow_depth");
-                let d = SnowDriftConfig::default();
-                let cfg = SnowDriftConfig {
-                    snowline_m: get_f32(&st.args, "snowline", d.snowline_m),
-                    max_slope_deg: get_f32(&st.args, "max_slope", d.max_slope_deg),
-                    wind_azimuth_deg: get_f32(&st.args, "azimuth", d.wind_azimuth_deg),
-                    iterations: get_u32(&st.args, "iters", d.iterations),
-                    drift_strength: get_f32(&st.args, "drift", d.drift_strength),
-                };
-                masks.insert(out_name, mask_snow_drift(&hf, cfg));
-            }
-            "mask_viewshed" => {
-                let out_name = arg_out(&st.args, "viewshed");
-                let d = ViewshedConfig::default();
-                let cfg = ViewshedConfig {
-                    observer_uv: [
-                        get_f32(&st.args, "x", d.observer_uv[0]),
-                        get_f32(&st.args, "y", d.observer_uv[1]),
-                    ],
-                    observer_height_m: get_f32(&st.args, "height", d.observer_height_m),
-                    target_height_m: get_f32(&st.args, "target_h", d.target_height_m),
-                    radius_m: get_f32(&st.args, "radius", d.radius_m),
-                };
-                masks.insert(out_name, mask_viewshed(&hf, cfg));
-            }
-            "mask_viewshed_multi" => {
-                let out_name = arg_out(&st.args, "cov_mask");
-                let d = MultiViewshedConfig::default();
-                let observers_uv = match get_arg(&st.args, "points") {
-                    Some(ps) => parse_point_list(ps, 1, "mask_viewshed_multi")?,
-                    None => d.observers_uv,
-                };
-                let mode = match get_arg(&st.args, "mode") {
-                    None => d.mode,
-                    Some(ms) => MultiViewshedMode::from_str_name(ms)
-                        .ok_or_else(|| bad_enum("mask_viewshed_multi mode", ms, "union|count"))?,
-                };
-                let target_height_m = get_opt_f32(&st.args, "target_height")
-                    .or_else(|| get_opt_f32(&st.args, "target_h"))
-                    .unwrap_or(d.target_height_m);
-                let cfg = MultiViewshedConfig {
-                    observers_uv,
-                    observer_height_m: get_f32(&st.args, "height", d.observer_height_m),
-                    target_height_m,
-                    radius_m: get_f32(&st.args, "radius", d.radius_m),
-                    mode,
-                };
-                let (m, mv_field) = mask_viewshed_multi(&hf, &cfg)?;
-                masks.insert(out_name, m);
-                multi_viewshed = Some(mv_field);
-            }
-            "mask_landslide" => {
-                let out_name = arg_out(&st.args, "hazard");
-                let d = LandslideConfig::default();
-                let cfg = LandslideConfig {
-                    cohesion_kpa: get_f32(&st.args, "cohesion", d.cohesion_kpa),
-                    friction_deg: get_f32(&st.args, "friction_deg", d.friction_deg),
-                    wetness: get_f32(&st.args, "wetness", d.wetness),
-                    soil_unit_weight: get_f32(&st.args, "soil_weight", d.soil_unit_weight),
-                    min_depth_m: get_f32(&st.args, "min_depth", d.min_depth_m),
-                };
-                masks.insert(out_name, mask_landslide(&hf, cfg));
-            }
-            "mask_landform" => {
-                let out_name = arg_out(&st.args, "landform");
-                let class_spec = get_arg(&st.args, "class").unwrap_or("ridge");
-                let d = GeomorphonConfig::default();
-                let cfg = GeomorphonConfig {
-                    lookup_m: get_f32(&st.args, "radius", get_f32(&st.args, "lookup", d.lookup_m)),
-                    flatness_deg: get_f32(&st.args, "flatness", d.flatness_deg),
-                };
-                masks.insert(out_name, mask_landform(&hf, class_spec, cfg)?);
-            }
-            "mask_flood" | "flood_sim" => {
-                let out_name = arg_out(&st.args, "flood_mask");
-                let mode_str = get_arg(&st.args, "mode").unwrap_or("lake");
-                let mode = FloodMode::from_str_name(mode_str)
-                    .ok_or_else(|| bad_enum("mask_flood mode", mode_str, "surge|lake|pluvial"))?;
-                let cfg = FloodConfig {
-                    mode,
-                    level_m: get_f32(&st.args, "level", hf.scale.sea_level_m + 20.0),
-                    max_depth_m: get_opt_f32(&st.args, "max_depth"),
-                };
-                let (m, ffield) = mask_flood(&hf, cfg);
-                masks.insert(out_name, m);
-                flood = Some(ffield);
-            }
-            "mask_twi" => {
-                let out_name = arg_out(&st.args, "twi_mask");
-                let d = TwiConfig::default();
-                let cfg = TwiConfig {
-                    min_slope: get_f32(&st.args, "min_slope", d.min_slope),
-                    min_twi: get_opt_f32(&st.args, "min_twi"),
-                    max_twi: get_opt_f32(&st.args, "max_twi"),
-                    wetland_threshold: get_f32(&st.args, "wetland", d.wetland_threshold),
-                };
-                let (m, tfield) = mask_twi(&hf, cfg);
-                masks.insert(out_name, m);
-                twi = Some(tfield);
-            }
-            "mask_wind_exposure" => {
-                let out_name = arg_out(&st.args, "wind_mask");
-                let d = WindExposureConfig::default();
-                let cfg = WindExposureConfig {
-                    azimuth_deg: get_f32(&st.args, "azimuth", d.azimuth_deg),
-                    sector_deg: get_f32(&st.args, "sector", d.sector_deg),
-                    max_dist_m: get_f32(&st.args, "max_dist", d.max_dist_m),
-                };
-                let (m, wfield) = mask_wind_exposure(&hf, cfg);
-                masks.insert(out_name, m);
-                wind_exposure = Some(wfield);
-            }
-            "mask_tpi" => {
-                let out_name = arg_out(&st.args, "tpi_mask");
-                let d = TpiConfig::default();
-                let mode = match get_arg(&st.args, "mode") {
-                    None => d.mode,
-                    Some(ms) => TpiMode::from_str_name(ms)
-                        .ok_or_else(|| bad_enum("mask_tpi mode", ms, "both|ridge|valley"))?,
-                };
-                let cfg = TpiConfig {
-                    radius_m: get_f32(&st.args, "radius", d.radius_m),
-                    inner_radius_m: get_f32(&st.args, "inner_radius", d.inner_radius_m),
-                    mode,
-                };
-                let (m, tfield) = mask_tpi(&hf, cfg);
-                masks.insert(out_name, m);
-                tpi = Some(tfield);
-            }
-            "mask_wildfire" => {
-                let out_name = arg_out(&st.args, "fire_mask");
-                let d = WildfireConfig::default();
-                let cfg = WildfireConfig {
-                    azimuth_deg: get_f32(&st.args, "azimuth", d.azimuth_deg),
-                    wind_speed_ms: get_f32(&st.args, "wind_speed", d.wind_speed_ms),
-                    dryness: get_f32(&st.args, "dryness", d.dryness),
-                };
-                let (m, wfield) = mask_wildfire(&hf, cfg);
-                masks.insert(out_name, m);
-                wildfire = Some(wfield);
-            }
-            "mask_soil_erosion" => {
-                let out_name = arg_out(&st.args, "rusle_mask");
-                let d = RusleConfig::default();
-                let cfg = RusleConfig {
-                    r_factor: get_f32(&st.args, "r", d.r_factor),
-                    k_factor: get_f32(&st.args, "k", d.k_factor),
-                    c_factor: get_f32(&st.args, "c", d.c_factor),
-                    p_factor: get_f32(&st.args, "p", d.p_factor),
-                    severe_threshold: get_f32(&st.args, "severe", d.severe_threshold),
-                };
-                let (m, rfield) = mask_soil_erosion(&hf, cfg);
-                masks.insert(out_name, m);
-                rusle = Some(rfield);
-            }
-            "mask_svf" => {
-                let out_name = arg_out(&st.args, "svf_mask");
-                let d = SvfConfig::default();
-                let cfg = SvfConfig {
-                    azimuths: get_usize(&st.args, "azimuths", d.azimuths),
-                    radius_m: get_f32(&st.args, "radius", d.radius_m),
-                    enclosed_threshold: get_f32(&st.args, "enclosed", d.enclosed_threshold),
-                };
-                let (m, sfield) = mask_svf(&hf, cfg);
-                masks.insert(out_name, m);
-                svf = Some(sfield);
-            }
-            "mask_openness" => {
-                let out_name = arg_out(&st.args, "openness_mask");
-                let d = OpennessConfig::default();
-                let mode = match get_arg(&st.args, "mode") {
-                    None => d.mode,
-                    Some(ms) => OpennessMode::from_str_name(ms)
-                        .ok_or_else(|| bad_enum("mask_openness mode", ms, "positive|negative|diff"))?,
-                };
-                let cfg = OpennessConfig {
-                    mode,
-                    radius_m: get_f32(&st.args, "radius", d.radius_m),
-                    azimuths: get_usize(&st.args, "azimuths", d.azimuths),
-                };
-                let (m, ofield) = mask_openness(&hf, cfg);
-                masks.insert(out_name, m);
-                openness = Some(ofield);
-            }
-            "mask_distance_to_stream" => {
-                let out_name = arg_out(&st.args, "riparian_mask");
-                let d = StreamDistanceConfig::default();
-                let cfg = StreamDistanceConfig {
-                    flow_threshold: get_f32(&st.args, "flow_threshold", d.flow_threshold),
-                    water_level_m: get_opt_f32(&st.args, "water_level"),
-                    max_dist_m: get_f32(&st.args, "max_dist", d.max_dist_m),
-                    invert: get_bool(&st.args, "invert", d.invert),
-                };
-                let (m, sfield) = mask_distance_to_stream(&hf, cfg);
-                masks.insert(out_name, m);
-                stream_distance = Some(sfield);
-            }
-            "mask_hillshade" => {
-                let out_name = arg_out(&st.args, "shade_mask");
-                let d = HillshadeConfig::default();
-                let mode = match get_arg(&st.args, "mode") {
-                    None => d.mode,
-                    Some(ms) => HillshadeMode::from_str_name(ms)
-                        .ok_or_else(|| bad_enum("mask_hillshade mode", ms, "multi|single"))?,
-                };
-                let cfg = HillshadeConfig {
-                    mode,
-                    azimuth_deg: get_f32(&st.args, "azimuth", d.azimuth_deg),
-                    altitude_deg: get_f32(&st.args, "altitude", d.altitude_deg),
-                    z_factor: get_f32(&st.args, "z_factor", d.z_factor),
-                };
-                let (m, hfield) = mask_hillshade(&hf, cfg);
-                masks.insert(out_name, m);
-                hillshade = Some(hfield);
-            }
-            "mask_suitability" => {
-                let out_name = arg_out(&st.args, "site_mask");
-                let w_spec = req_arg(&st.args, "weights", "mask_suitability")?;
-                let mut weights = Vec::new();
-                for entry in w_spec.split([',', ';']) {
-                    let e = entry.trim();
-                    if e.is_empty() {
-                        continue;
-                    }
-                    let (mname, wval) = e.split_once(':').ok_or_else(|| {
-                        bad_enum("mask_suitability weight", e, "name:weight")
-                    })?;
-                    let wf = wval.trim().parse::<f32>().map_err(|_| {
-                        bad_enum("mask_suitability weight", wval, "finite number")
-                    })?;
-                    weights.push((mname.trim().to_string(), wf));
-                }
-                let exclude: Vec<String> = get_arg(&st.args, "exclude")
-                    .map(|ex| {
-                        ex.split([',', ';', '|'])
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let d = SuitabilityConfig::default();
-                let cfg = SuitabilityConfig {
-                    weights,
-                    max_slope_deg: get_f32(&st.args, "max_slope", d.max_slope_deg),
-                    exclude,
-                    exclude_thresh: get_f32(&st.args, "exclude_thresh", d.exclude_thresh),
-                    suitable_threshold: get_f32(&st.args, "threshold", d.suitable_threshold),
-                    top_k: get_usize(&st.args, "top_k", d.top_k),
-                    min_sep_m: get_f32(&st.args, "min_sep", d.min_sep_m),
-                };
-                let (m, sfield) = mask_suitability(&hf, &masks, &cfg)?;
-                masks.insert(out_name, m);
-                suitability = Some(sfield);
-            }
-            "mask_avalanche" => {
-                let out_name = arg_out(&st.args, "avalanche_mask");
-                let d = AvalancheConfig::default();
-                let cfg = AvalancheConfig {
-                    snowline_m: get_f32(&st.args, "snowline", d.snowline_m),
-                    min_slope_deg: get_f32(&st.args, "min_slope", d.min_slope_deg),
-                    max_slope_deg: get_f32(&st.args, "max_slope", d.max_slope_deg),
-                    peak_slope_deg: get_f32(&st.args, "peak_slope", d.peak_slope_deg),
-                    alpha_deg: get_f32(&st.args, "alpha", d.alpha_deg),
-                };
-                let (m, afield) = mask_avalanche(&hf, cfg);
-                masks.insert(out_name, m);
-                avalanche = Some(afield);
-            }
-            "mask_spi" => {
-                let out_name = arg_out(&st.args, "spi_mask");
-                let d = SpiConfig::default();
-                let cfg = SpiConfig {
-                    min_log_spi: get_opt_f32(&st.args, "min_spi"),
-                    max_log_spi: get_opt_f32(&st.args, "max_spi"),
-                    high_threshold: get_f32(&st.args, "high_thresh", d.high_threshold),
-                };
-                let (m, sfield) = mask_spi(&hf, cfg);
-                masks.insert(out_name, m);
-                spi = Some(sfield);
-            }
-            "mask_vrm" => {
-                let out_name = arg_out(&st.args, "vrm_mask");
-                let d = VrmConfig::default();
-                let cfg = VrmConfig {
-                    radius_m: get_f32(&st.args, "radius", d.radius_m),
-                    rugged_threshold: get_f32(&st.args, "threshold", d.rugged_threshold),
-                    gain: get_f32(&st.args, "gain", d.gain),
-                };
-                let (m, vfield) = mask_vrm(&hf, cfg);
-                masks.insert(out_name, m);
-                vrm = Some(vfield);
-            }
-            "mask_aspect" => {
-                let out_name = arg_out(&st.args, "aspect_mask");
-                let d = AspectConfig::default();
-                let cfg = AspectConfig {
-                    azimuth_deg: get_f32(&st.args, "azimuth", d.azimuth_deg),
-                    tolerance_deg: get_f32(&st.args, "tolerance", d.tolerance_deg),
-                    min_slope_deg: get_f32(&st.args, "min_slope", d.min_slope_deg),
-                };
-                let (m, afield) = mask_aspect(&hf, cfg);
-                masks.insert(out_name, m);
-                aspect = Some(afield);
-            }
-            "mask_alpine_zones" => {
-                let out_name = arg_out(&st.args, "zone_mask");
-                let d = AlpineZonesConfig::default();
-                let zone = match get_arg(&st.args, "zone") {
-                    None => d.zone,
-                    Some(s) => AlpineZone::from_str_name(s)
-                        .ok_or_else(|| bad_enum("mask_alpine_zones zone", s, "all|lowland|montane|subalpine|alpine|nival"))?,
-                };
-                let cfg = AlpineZonesConfig {
-                    treeline_m: get_f32(&st.args, "treeline", d.treeline_m),
-                    snowline_m: get_f32(&st.args, "snowline", d.snowline_m),
-                    aspect_shift_m: get_f32(&st.args, "aspect_shift", d.aspect_shift_m),
-                    latitude_deg: get_f32(&st.args, "latitude", get_f32(&st.args, "lat", d.latitude_deg)),
-                    zone,
-                };
-                let (m, zfield) = mask_alpine_zones(&hf, cfg);
-                masks.insert(out_name, m);
-                alpine_zones = Some(zfield);
-            }
-            "mask_prominence" => {
-                let out_name = arg_out(&st.args, "peaks_mask");
-                let d = ProminenceConfig::default();
-                let cfg = ProminenceConfig {
-                    min_prominence_m: get_f32(&st.args, "min_prominence", d.min_prominence_m),
-                    top_k: get_usize(&st.args, "top_k", d.top_k),
-                    marker_radius_m: get_f32(&st.args, "radius", d.marker_radius_m),
-                };
-                let (m, pfield) = mask_prominence(&hf, cfg);
-                masks.insert(out_name, m);
-                prominence = Some(pfield);
-            }
-            "mask_traversability" => {
-                let out_name = arg_out(&st.args, "trav_mask");
-                let d = TraversabilityConfig::default();
-                let cfg = TraversabilityConfig {
-                    max_slope_deg: get_f32(&st.args, "max_slope", d.max_slope_deg),
-                    vrm_weight: get_f32(&st.args, "vrm_weight", d.vrm_weight),
-                    max_water_depth_m: get_f32(&st.args, "max_water", d.max_water_depth_m),
-                    mud_weight: get_f32(&st.args, "mud_weight", d.mud_weight),
-                };
-                let (m, tfield) = mask_traversability(&hf, cfg);
-                masks.insert(out_name, m);
-                traversability = Some(tfield);
-            }
-            "mask_combine" => {
-                let a_name = req_arg(&st.args, "a", "mask_combine")?;
-                let op_str = req_arg(&st.args, "op", "mask_combine")?;
-                let op = MaskCombineOp::from_str_name(op_str)
-                    .ok_or_else(|| bad_enum("mask_combine op", op_str, "mul|add|sub|min|max|invert"))?;
-                let out_name = arg_out(&st.args, a_name);
-                let a_mask = masks
-                    .get(a_name)
-                    .ok_or_else(|| bad_enum("mask", a_name, "defined mask"))?;
-                let b_mask = match get_arg(&st.args, "b") {
-                    Some(bn) => Some(masks.get(bn).ok_or_else(|| bad_enum("mask", bn, "defined mask"))?),
-                    None => None,
-                };
-                let combined = mask_combine(a_mask, b_mask, op)?;
-                masks.insert(out_name, combined);
-            }
-            "mask_blur" => {
-                let src_name = get_arg(&st.args, "src")
-                    .or_else(|| get_arg(&st.args, "mask"))
-                    .ok_or_else(|| "mask_blur requires `src=<mask>`".to_string())?;
-                let out_name = arg_out(&st.args, src_name);
-                let radius = get_usize(&st.args, "radius", 3);
-                let src = masks
-                    .get(src_name)
-                    .ok_or_else(|| bad_enum("mask", src_name, "defined mask"))?;
-                masks.insert(out_name, mask_blur(src, radius));
-            }
-            "apply_hardness" => {
-                let mspec = req_arg(&st.args, "mask", "apply_hardness")?;
-                let vals = resolve_mask(&masks, mspec)?;
-                let mf = crate::mask::MaskField {
-                    width: hf.width,
-                    height: hf.height,
-                    values: vals,
-                };
-                apply_hardness_mask(&mut hf, &mf, get_f32(&st.args, "min", 0.15), get_f32(&st.args, "max", 0.92));
-            }
-            "import_dem" | "load_dem" => {
-                let path_str = req_arg(&st.args, "path", "import_dem")?;
-                let format = match get_arg(&st.args, "format") {
-                    Some(s) if s.eq_ignore_ascii_case("png") => DemFormat::Png,
-                    Some(s) if s.eq_ignore_ascii_case("r16") || s.eq_ignore_ascii_case("raw") => DemFormat::Raw16,
-                    Some(s) if s.eq_ignore_ascii_case("asc") || s.eq_ignore_ascii_case("ascii") || s.eq_ignore_ascii_case("esri") => DemFormat::EsriAscii,
-                    Some(s) if s.eq_ignore_ascii_case("tif") || s.eq_ignore_ascii_case("tiff") || s.eq_ignore_ascii_case("geotiff") => DemFormat::GeoTiff,
-                    _ => DemFormat::Auto,
-                };
-                let cfg = build_dem_cfg(&st.args, format, get_bool(&st.args, "be", false));
-                import_dem_file(&mut hf, std::path::Path::new(path_str), &cfg)?;
-            }
-            "import_asc" => {
-                let path_str = req_arg(&st.args, "path", "import_asc")?;
-                let cfg = build_dem_cfg(&st.args, DemFormat::EsriAscii, false);
-                let _ = import_esri_asc_file(&mut hf, std::path::Path::new(path_str), &cfg, get_bool(&st.args, "sync_scale", false))?;
-            }
-            "import_r16" => {
-                let path_str = req_arg(&st.args, "path", "import_r16")?;
-                let big_endian = match get_arg(&st.args, "endian") {
-                    Some(s) if s.eq_ignore_ascii_case("be") || s.eq_ignore_ascii_case("big") => true,
-                    Some(s) if s.eq_ignore_ascii_case("le") || s.eq_ignore_ascii_case("little") => false,
-                    None => get_bool(&st.args, "be", false),
-                    Some(other) => return Err(bad_enum("import_r16 endian", other, "le|be")),
-                };
-                let cfg = build_dem_cfg(&st.args, DemFormat::Raw16, big_endian);
-                let _ = import_r16_file(&mut hf, std::path::Path::new(path_str), &cfg)?;
-            }
-            "import_png" => {
-                let path_str = req_arg(&st.args, "path", "import_png")?;
-                let cfg = build_dem_cfg(&st.args, DemFormat::Png, false);
-                let _ = import_png_file(&mut hf, std::path::Path::new(path_str), &cfg)?;
-            }
-            "import_geotiff" => {
-                let path_str = req_arg(&st.args, "path", "import_geotiff")?;
-                let cfg = build_dem_cfg(&st.args, DemFormat::GeoTiff, false);
-                let _ = import_geotiff_file(&mut hf, std::path::Path::new(path_str), &cfg, get_bool(&st.args, "sync_scale", false))?;
-            }
-            "import_geojson" => {
-                let path_str = req_arg(&st.args, "path", "import_geojson")?;
-                let mode = match get_arg(&st.args, "mode") {
-                    None => GeoJsonMode::Road,
-                    Some(s) if s.eq_ignore_ascii_case("road") || s.eq_ignore_ascii_case("path") || s.eq_ignore_ascii_case("spline") => GeoJsonMode::Road,
-                    Some(s) if s.eq_ignore_ascii_case("river") || s.eq_ignore_ascii_case("stream") || s.eq_ignore_ascii_case("channel") => GeoJsonMode::River,
-                    Some(s) if s.eq_ignore_ascii_case("plateau") || s.eq_ignore_ascii_case("pad") || s.eq_ignore_ascii_case("polygon") => GeoJsonMode::Plateau,
-                    Some(other) => return Err(bad_enum("import_geojson mode", other, "road|river|plateau")),
-                };
-                let coord_space = match get_arg(&st.args, "coords") {
-                    None => GeoCoordSpace::Auto,
-                    Some(s) if s.eq_ignore_ascii_case("auto") => GeoCoordSpace::Auto,
-                    Some(s) if s.eq_ignore_ascii_case("uv") || s.eq_ignore_ascii_case("norm") => GeoCoordSpace::Uv,
-                    Some(s) if s.eq_ignore_ascii_case("metric") || s.eq_ignore_ascii_case("meters") => GeoCoordSpace::Metric,
-                    Some(s) if s.eq_ignore_ascii_case("bbox") || s.eq_ignore_ascii_case("lonlat") || s.eq_ignore_ascii_case("geo") => GeoCoordSpace::BboxFit,
-                    Some(other) => return Err(bad_enum("import_geojson coords", other, "auto|uv|metric|bbox")),
-                };
-                let defaults = GeoJsonImportConfig::default();
-                let cfg = GeoJsonImportConfig {
-                    mode,
-                    coords: coord_space,
-                    width_m: get_f32(&st.args, "width", defaults.width_m),
-                    depth_m: get_f32(&st.args, "depth", defaults.depth_m),
-                    falloff_m: get_f32(&st.args, "falloff", defaults.falloff_m),
-                    elevation_m: get_opt_f32(&st.args, "elev"),
-                    max_grade: get_f32(&st.args, "max_grade", defaults.max_grade),
-                    cut_slope: get_f32(&st.args, "cut_slope", defaults.cut_slope),
-                    fill_slope: get_f32(&st.args, "fill_slope", defaults.fill_slope),
-                };
-                import_geojson_file(&mut hf, std::path::Path::new(path_str), &cfg)?;
-            }
-            "ridged" => {
-                let p = parse_fractal(&st.args, 1.8, 7, 2.12, 0.52, stage_seed, hf.scale.tileable);
-                let default_amp = hf.scale.max_elevation_m * 0.8;
-                apply_ridged(
-                    &mut hf,
-                    p,
-                    get_f32(&st.args, "sharp", 2.3),
-                    get_f32(&st.args, "amp", default_amp),
-                    get_blend(&st.args, BlendMode::Replace),
-                );
-            }
-            "swiss" => {
-                let p = parse_fractal(&st.args, 2.4, 6, 2.1, 0.5, stage_seed, hf.scale.tileable);
-                apply_swiss(
-                    &mut hf,
-                    p,
-                    get_f32(&st.args, "warp", 0.22),
-                    get_f32(&st.args, "amp", 650.0),
-                    get_blend(&st.args, BlendMode::Add),
-                );
-            }
-            "fbm" => {
-                let p = parse_fractal(&st.args, 1.6, 5, 2.05, 0.5, stage_seed, hf.scale.tileable);
-                apply_fbm(
-                    &mut hf,
-                    p,
-                    get_f32(&st.args, "amp", 600.0),
-                    get_blend(&st.args, BlendMode::Add),
-                );
-            }
-            "warp" => {
-                let p = parse_fractal(&st.args, 1.5, 3, 2.05, 0.5, stage_seed, hf.scale.tileable);
-                apply_domain_warp(&mut hf, p, get_f32(&st.args, "strength", 0.12));
-            }
-            "tectonic" => {
-                apply_tectonic_voronoi(
-                    &mut hf,
-                    TectonicConfig {
-                        plates: get_u32(&st.args, "plates", 5),
-                        uplift_m: get_f32(&st.args, "uplift", 950.0),
-                        fault_m: get_f32(&st.args, "fault", 280.0),
-                        boundary_warp: get_f32(&st.args, "warp", 0.16),
-                        seed: stage_seed,
-                    },
-                );
-            }
-            "strata" => {
-                apply_strata_terrace(
-                    &mut hf,
-                    StrataConfig {
-                        bands: get_f32(&st.args, "bands", 14.0),
-                        terrace_strength: get_f32(&st.args, "terrace", 0.55),
-                        tilt_x_m: get_f32(&st.args, "tilt_x", 110.0),
-                        tilt_y_m: get_f32(&st.args, "tilt_y", -70.0),
-                        fold_amp_m: get_f32(&st.args, "fold", 85.0),
-                        hardness_contrast: get_f32(&st.args, "contrast", 0.8),
-                        seed: stage_seed,
-                    },
-                );
-            }
-            "volcano" => {
-                let use_strato = ["caldera_ratio", "caldera_depth", "breach_angle", "gullies", "x", "y"]
-                    .iter()
-                    .any(|k| get_arg(&st.args, k).is_some())
-                    || get_opt_f32(&st.args, "radius").is_some_and(|r| r > 1.0);
-                if use_strato {
-                    apply_stratovolcano(&mut hf, parse_stratovolcano(&st.args, stage_seed));
-                } else {
-                    apply_volcano_caldera(
-                        &mut hf,
-                        VolcanoConfig {
-                            cx: get_f32(&st.args, "cx", 0.48),
-                            cy: get_f32(&st.args, "cy", 0.50),
-                            radius: get_f32(&st.args, "radius", 0.36),
-                            height_m: get_f32(&st.args, "height", 1750.0),
-                            crater_ratio: get_f32(&st.args, "crater", 0.24),
-                            crater_depth: get_f32(&st.args, "depth", 0.44),
-                            flank_ridges: get_f32(&st.args, "ribs", 0.24),
-                            seed: stage_seed,
-                        },
-                    );
-                }
-            }
-            "stratovolcano" => {
-                apply_stratovolcano(&mut hf, parse_stratovolcano(&st.args, stage_seed));
-            }
-            "canyon" => {
-                apply_canyon_meander(
-                    &mut hf,
-                    CanyonMeanderConfig {
-                        depth_m: get_f32(&st.args, "depth", 1180.0),
-                        floor_width: get_f32(&st.args, "floor", 0.022),
-                        rim_width: get_f32(&st.args, "rim", 0.17),
-                        meander_amp: get_f32(&st.args, "meander", 0.21),
-                        meander_freq: get_f32(&st.args, "freq", 1.5),
-                        tributaries: get_f32(&st.args, "tribs", 0.68),
-                        seed: stage_seed,
-                    },
-                );
-            }
-            "canyon_river" => {
-                apply_canyon_river_ribbon(
-                    &mut hf,
-                    CanyonMeanderConfig {
-                        floor_width: get_f32(&st.args, "floor", 0.026),
-                        meander_amp: get_f32(&st.args, "meander", 0.22),
-                        meander_freq: get_f32(&st.args, "freq", 1.15),
-                        seed: stage_seed,
-                        ..CanyonMeanderConfig::default()
-                    },
-                    get_f32(&st.args, "depth", 9.0),
-                );
-            }
-            "glacial_valley" | "fjord" => {
-                apply_glacial_valley(
-                    &mut hf,
-                    get_f32(&st.args, "depth", 900.0),
-                    get_f32(&st.args, "width", 0.22),
-                    get_f32(&st.args, "bend", 0.14),
-                    stage_seed,
-                );
-            }
-            "island" => {
-                apply_island_archipelago(
-                    &mut hf,
-                    get_f32(&st.args, "sea_floor", -220.0),
-                    get_f32(&st.args, "shelf", -12.0),
-                    get_f32(&st.args, "radius", 0.37),
-                    stage_seed,
-                );
-            }
-            "highland" => {
-                apply_highland_escarpment(&mut hf, get_f32(&st.args, "relief", 1300.0), stage_seed);
-            }
-            "karst_dissolve" => {
-                let d = KarstConfig::default();
-                apply_karst_dissolve(
-                    &mut hf,
-                    KarstConfig {
-                        count: get_usize(&st.args, "count", d.count),
-                        radius_m: get_f32(&st.args, "radius", d.radius_m),
-                        depth_m: get_f32(&st.args, "depth", d.depth_m),
-                        steepness: get_f32(&st.args, "steepness", d.steepness),
-                        fissures: get_f32(&st.args, "fissures", d.fissures),
-                        seed: stage_seed,
-                    },
-                );
-            }
-            "loch" => {
-                apply_river_or_loch_basin(
-                    &mut hf,
-                    LochConfig {
-                        cx: get_f32(&st.args, "cx", 0.50),
-                        cy: get_f32(&st.args, "cy", 0.72),
-                        rx: get_f32(&st.args, "rx", 0.16),
-                        ry: get_f32(&st.args, "ry", 0.11),
-                        water_level_bias_m: get_f32(&st.args, "bias", 12.0),
-                        max_depth_m: get_f32(&st.args, "depth", 50.0),
-                        seed: stage_seed,
-                    },
-                );
-            }
-            "normalize" => {
-                let default_max = hf.scale.max_elevation_m;
-                hf.normalize_to(
-                    get_f32(&st.args, "min", 0.0),
-                    get_f32(&st.args, "max", default_max),
-                );
-            }
-            "flatten_spline" => {
-                let pts_spec = st
-                    .args
-                    .get("points")
-                    .ok_or_else(|| "flatten_spline requires `points=u0,v0;u1,v1;...`".to_string())?;
-                let points = parse_point_list(pts_spec, 2, "flatten_spline")?;
-                let cfg = SplineFlattenConfig {
-                    points,
-                    width_m: get_f32(&st.args, "width", 28.0),
-                    falloff_m: get_f32(&st.args, "falloff", 75.0),
-                    elevation_m: get_opt_f32(&st.args, "elev"),
-                    max_grade: get_f32(&st.args, "max_grade", 0.14),
-                    cut_slope: get_f32(&st.args, "cut_slope", 0.85),
-                    fill_slope: get_f32(&st.args, "fill_slope", 0.55),
-                };
-                apply_flatten_spline(&mut hf, &cfg)?;
-            }
-            "grade_pad" => {
-                let shape = if let (Some(w_m), Some(l_m)) = (
-                    get_opt_f32(&st.args, "width"),
-                    get_opt_f32(&st.args, "length"),
-                ) {
-                    PadShape::Rect {
-                        width_m: w_m,
-                        length_m: l_m,
-                        angle_deg: get_f32(&st.args, "angle", 0.0),
-                    }
-                } else {
-                    PadShape::Circle {
-                        radius_m: get_f32(&st.args, "radius", 150.0),
-                    }
-                };
-                let elevation = match st.args.get("elev").map(|s| s.trim()) {
-                    None => PadElevation::Balanced,
-                    Some(s) if s.eq_ignore_ascii_case("balanced") || s.eq_ignore_ascii_case("auto") => {
-                        PadElevation::Balanced
-                    }
-                    Some(s) => {
-                        let z = s.parse::<f32>().map_err(|_| {
-                            format!("invalid grade_pad `elev` `{s}` (expected `balanced` or finite meters)")
-                        })?;
-                        PadElevation::Fixed(z)
-                    }
-                };
-                let d = GradePadConfig::default();
-                let cfg = GradePadConfig {
-                    x: get_opt_f32(&st.args, "x")
-                        .or_else(|| get_opt_f32(&st.args, "cx"))
-                        .unwrap_or(d.x),
-                    y: get_opt_f32(&st.args, "y")
-                        .or_else(|| get_opt_f32(&st.args, "cy"))
-                        .unwrap_or(d.y),
-                    shape,
-                    elevation,
-                    cut_slope_hv: get_f32(&st.args, "cut_slope", d.cut_slope_hv),
-                    fill_slope_hv: get_f32(&st.args, "fill_slope", d.fill_slope_hv),
-                    blend_m: get_f32(&st.args, "blend", d.blend_m),
-                };
-                let res = apply_grade_pad(&mut hf, &cfg)?;
-                graded_pads.push(res);
-            }
-            "carve_corridor" => {
-                let d = CorridorConfig::default();
-                let width_m = get_f32(&st.args, "width", d.width_m);
-                let depth_m = get_f32(&st.args, "depth", d.depth_m);
-                let bank_slope_hv = get_f32(&st.args, "bank_slope", d.bank_slope_hv);
-                let mode = match st.args.get("mode") {
-                    None => d.mode,
-                    Some(ms) => CorridorMode::from_str_name(ms).ok_or_else(|| {
-                        format!("unknown carve_corridor mode `{ms}` (expected carve|raise|flatten)")
-                    })?,
-                };
-                let res = if let Some(path_str) = st.args.get("path") {
-                    apply_carve_corridor_geojson(
-                        &mut hf,
-                        std::path::Path::new(path_str),
-                        width_m,
-                        depth_m,
-                        bank_slope_hv,
-                        mode,
-                    )?
-                } else if let Some(pts_spec) = st.args.get("points") {
-                    let points = parse_point_list(pts_spec, 2, "carve_corridor")?;
-                    apply_carve_corridor(
-                        &mut hf,
-                        &CorridorConfig {
-                            points,
-                            width_m,
-                            depth_m,
-                            bank_slope_hv,
-                            mode,
-                        },
-                    )?
-                } else {
-                    return Err("carve_corridor requires `points=...` or `path=<file.geojson>`".into());
-                };
-                corridors.push(res);
-            }
-            "stamp_plateau" => {
-                let cfg = PlateauConfig {
-                    cx: get_f32(&st.args, "cx", 0.5),
-                    cy: get_f32(&st.args, "cy", 0.5),
-                    radius_m: get_f32(&st.args, "radius", 160.0),
-                    falloff_m: get_f32(&st.args, "falloff", 120.0),
-                    elevation_m: get_opt_f32(&st.args, "elev"),
-                    cut_slope: get_f32(&st.args, "cut_slope", 0.90),
-                    fill_slope: get_f32(&st.args, "fill_slope", 0.55),
-                    irregularity: get_f32(&st.args, "irregularity", 0.0),
-                    seed: stage_seed,
-                };
-                apply_stamp_plateau(&mut hf, &cfg);
-            }
-            "auto_road" => {
-                let parse_uv = |key: &str, default: [f32; 2]| -> Result<[f32; 2], String> {
-                    match st.args.get(key) {
-                        None => Ok(default),
-                        Some(raw) => {
-                            let (a, b) = raw.split_once(',').ok_or_else(|| {
-                                format!("auto_road `{key}` expects `u,v`, got `{raw}`")
-                            })?;
-                            let u = a.trim().parse::<f32>().map_err(|_| {
-                                format!("invalid auto_road `{key}` u coord `{a}`")
-                            })?;
-                            let v = b.trim().parse::<f32>().map_err(|_| {
-                                format!("invalid auto_road `{key}` v coord `{b}`")
-                            })?;
-                            if !u.is_finite() || !v.is_finite() {
-                                return Err(format!("non-finite auto_road `{key}` coord"));
-                            }
-                            Ok([u, v])
-                        }
-                    }
-                };
-                let d = AutoRoadConfig::default();
-                let cfg = AutoRoadConfig {
-                    from: parse_uv("from", d.from)?,
-                    to: parse_uv("to", d.to)?,
-                    max_grade: get_f32(&st.args, "max_grade", d.max_grade),
-                    width_m: get_f32(&st.args, "width", d.width_m),
-                    falloff_m: get_f32(&st.args, "falloff", d.falloff_m),
-                    cut_slope: get_f32(&st.args, "cut_slope", d.cut_slope),
-                    fill_slope: get_f32(&st.args, "fill_slope", d.fill_slope),
-                };
-                let routed = route_road(&mut hf, &cfg)?;
-                roads.push(routed);
-            }
-            "overhang_cliff" => {
-                volumetric_features.push(VolumetricFeature::OverhangCliff(OverhangCliffConfig {
-                    cx: get_f32(&st.args, "cx", 0.5),
-                    cz: get_opt_f32(&st.args, "cz")
-                        .or_else(|| get_opt_f32(&st.args, "cy"))
-                        .unwrap_or(0.5),
-                    radius_m: get_f32(&st.args, "radius", 140.0),
-                    depth_m: get_f32(&st.args, "depth", 95.0),
-                    azimuth_deg: get_f32(&st.args, "azimuth", 0.0),
-                    elev_m: get_opt_f32(&st.args, "elev"),
-                    notch_height_m: get_f32(&st.args, "height", 90.0),
-                    roughness: get_f32(&st.args, "roughness", 0.25),
-                    seed: stage_seed,
-                }));
-            }
-            "carve_arch" => {
-                volumetric_features.push(VolumetricFeature::Arch(ArchConfig {
-                    cx: get_f32(&st.args, "cx", 0.5),
-                    cz: get_opt_f32(&st.args, "cz")
-                        .or_else(|| get_opt_f32(&st.args, "cy"))
-                        .unwrap_or(0.5),
-                    azimuth_deg: get_f32(&st.args, "azimuth", 0.0),
-                    span_m: get_f32(&st.args, "span", 150.0),
-                    height_m: get_f32(&st.args, "height", 110.0),
-                    length_m: get_f32(&st.args, "length", 130.0),
-                    roof_thickness_m: get_f32(&st.args, "roof", 55.0),
-                    base_elev_m: get_opt_f32(&st.args, "elev"),
-                    build_bridge: get_bool(&st.args, "bridge", true),
-                    roughness: get_f32(&st.args, "roughness", 0.22),
-                    seed: stage_seed,
-                }));
-            }
-            "carve_cave" => {
-                volumetric_features.push(VolumetricFeature::Cave(CaveConfig {
-                    cx: get_f32(&st.args, "cx", 0.45),
-                    cz: get_opt_f32(&st.args, "cz")
-                        .or_else(|| get_opt_f32(&st.args, "cy"))
-                        .unwrap_or(0.50),
-                    azimuth_deg: get_f32(&st.args, "azimuth", 25.0),
-                    length_m: get_f32(&st.args, "length", 320.0),
-                    radius_m: get_f32(&st.args, "radius", 48.0),
-                    elev_m: get_opt_f32(&st.args, "elev"),
-                    bend_m: get_f32(&st.args, "bend", 65.0),
-                    roughness: get_f32(&st.args, "roughness", 0.30),
-                    seed: stage_seed,
-                }));
-            }
-            "hydro" => {
-                let hr = solve_hydrology(
-                    &mut hf,
-                    HydrologyConfig {
-                        fill_lakes: get_bool(&st.args, "fill_lakes", true),
-                        min_lake_depth_m: get_f32(&st.args, "min_lake", 1.8),
-                        max_lake_depth_m: get_f32(&st.args, "max_lake", 150.0),
-                        min_river_flow: get_f32(&st.args, "min_flow", 150.0),
-                        carve_depth_m: get_f32(&st.args, "carve", 15.0),
-                        waterfall_slope_deg: get_f32(&st.args, "wf_slope", 24.0),
-                        min_waterfall_flow: get_f32(&st.args, "wf_flow", 90.0),
-                        mfd_exponent: get_f32(&st.args, "mfd", 1.45),
-                    },
-                );
-                hydro_res = Some(hr);
-            }
-            "plunge_pools" => {
-                let slope_deg = get_f32(&st.args, "slope", 24.0);
-                apply_plunge_pools_standalone(&mut hf, slope_deg);
-            }
-            "biome" => {
-                if let Some(tname) = get_arg(&st.args, "theme").or_else(|| get_arg(&st.args, "preset"))
-                    && let Some(t) = BiomeTheme::from_name(tname)
-                {
-                    theme = t;
-                }
-                let mut b = BiomeConfig::for_theme(theme);
-                b.snowline = get_f32(&st.args, "snowline", b.snowline);
-                b.timberline = get_f32(&st.args, "timberline", b.timberline);
-                b.moisture = get_f32(&st.args, "moisture", b.moisture);
-                b.latitude_deg = get_opt_f32(&st.args, "lat")
-                    .or_else(|| get_opt_f32(&st.args, "latitude"))
-                    .unwrap_or(b.latitude_deg);
-                b.seed = stage_seed;
-                biome_cfg = Some(b);
-            }
-            "scatter" => {
-                scatter_cfg = Some(ScatterConfig {
-                    min_distance_m: get_f32(&st.args, "min_dist", 32.0),
-                    max_instances: get_usize(&st.args, "max", 12_000),
-                    max_slope_deg: get_f32(&st.args, "max_slope", 33.0),
-                    seed: stage_seed as u64,
-                });
-                scatter_mask_spec = stage_mask_spec.clone();
-            }
-            "scatter_points" => {
-                let d = PcgScatterConfig::default();
-                let mask_vec = match st.args.get("mask") {
-                    Some(mspec) => Some(resolve_mask(&masks, mspec)?),
-                    None => None,
-                };
-                let cfg = PcgScatterConfig {
-                    min_dist_m: get_f32(&st.args, "min_dist", d.min_dist_m),
-                    threshold: get_f32(&st.args, "threshold", d.threshold),
-                    max_slope_deg: get_f32(&st.args, "max_slope", d.max_slope_deg),
-                    max_count: get_usize(&st.args, "max_count", get_usize(&st.args, "max", d.max_count)),
-                    tag: st
-                        .args
-                        .get("tag")
-                        .cloned()
-                        .unwrap_or(d.tag),
-                    seed: stage_seed as u64,
-                };
-                let pts = scatter_pcg_points(&hf, mask_vec.as_deref(), &cfg)?;
-                pcg_points.extend(pts);
-            }
-            "coastal_erosion" => {
-                let d = CoastalErosionConfig::default();
-                let sea_level = st
-                    .args
-                    .get("sea_level")
-                    .or_else(|| st.args.get("sea"))
-                    .and_then(|v| v.parse::<f32>().ok())
-                    .filter(|v| v.is_finite());
-                let cfg = CoastalErosionConfig {
-                    sea_level,
-                    wave_energy: get_f32(&st.args, "wave_energy", d.wave_energy),
-                    beach_width_m: get_f32(&st.args, "beach_width", d.beach_width_m),
-                    cliff_steepness: get_f32(&st.args, "cliff_steepness", d.cliff_steepness),
-                    iterations: get_u32(&st.args, "iterations", get_u32(&st.args, "iters", d.iterations)),
-                };
-                apply_coastal_erosion(&mut hf, cfg);
-            }
-            "glacial_carve" => {
-                let d = GlacialCarveConfig::default();
-                let snowline_m = st
-                    .args
-                    .get("snowline")
-                    .and_then(|v| v.parse::<f32>().ok())
-                    .filter(|v| v.is_finite());
-                let cfg = GlacialCarveConfig {
-                    snowline_m,
-                    ice_depth: get_f32(&st.args, "ice_depth", d.ice_depth),
-                    valley_width_m: get_f32(&st.args, "valley_width", d.valley_width_m),
-                    depth_m: get_f32(&st.args, "depth", d.depth_m),
-                    moraine: get_f32(&st.args, "moraine", d.moraine),
-                    iterations: get_u32(
-                        &st.args,
-                        "iterations",
-                        get_u32(&st.args, "iters", d.iterations),
-                    ),
-                };
-                apply_glacial_carve(&mut hf, cfg);
-            }
-            "river_meander" => {
-                let d = RiverMeanderConfig::default();
-                let cfg = RiverMeanderConfig {
-                    wavelength_m: get_f32(&st.args, "wavelength", d.wavelength_m),
-                    amplitude_m: get_f32(&st.args, "amplitude", d.amplitude_m),
-                    width_m: get_f32(&st.args, "width", d.width_m),
-                    depth_m: get_f32(&st.args, "depth", d.depth_m),
-                    floodplain_m: get_f32(&st.args, "floodplain", d.floodplain_m),
-                    angle_deg: get_f32(&st.args, "angle", d.angle_deg),
-                    seed: stage_seed,
-                };
-                apply_river_meander(&mut hf, cfg);
-            }
-            "river_delta" => {
-                let d = RiverDeltaConfig::default();
-                let cfg = RiverDeltaConfig {
-                    x: get_f32(&st.args, "x", d.x),
-                    y: get_f32(&st.args, "y", d.y),
-                    angle_deg: get_f32(&st.args, "angle", d.angle_deg),
-                    spread_deg: get_f32(&st.args, "spread", d.spread_deg),
-                    branches: get_u32(&st.args, "branches", d.branches),
-                    length_m: get_f32(&st.args, "length", d.length_m),
-                    depth_m: get_f32(&st.args, "depth", d.depth_m),
-                    lobe_height_m: get_f32(&st.args, "lobe_height", d.lobe_height_m),
-                    sea_level_m: get_f32(&st.args, "sea_level", hf.scale.sea_level_m),
-                    seed: stage_seed,
-                };
-                apply_river_delta(&mut hf, cfg);
-            }
-            "sand_dunes" => {
-                let d = SandDunesConfig::default();
-                let cfg = SandDunesConfig {
-                    azimuth_deg: get_f32(&st.args, "azimuth", d.azimuth_deg),
-                    wavelength_m: get_f32(&st.args, "wavelength", d.wavelength_m),
-                    height_m: get_f32(&st.args, "height", d.height_m),
-                    asymmetry: get_f32(&st.args, "asymmetry", d.asymmetry),
-                    barchan: get_f32(&st.args, "barchan", d.barchan),
-                    seed: stage_seed,
-                };
-                apply_sand_dunes(&mut hf, cfg);
-            }
-            "mesa_strata" => {
-                let d = MesaStrataConfig::default();
-                let cfg = MesaStrataConfig {
-                    layers: get_u32(&st.args, "layers", d.layers),
-                    caprock: get_f32(&st.args, "caprock", d.caprock),
-                    sharpness: get_f32(&st.args, "sharpness", d.sharpness),
-                    dip_x: get_f32(&st.args, "dip_x", d.dip_x),
-                    dip_y: get_f32(&st.args, "dip_y", d.dip_y),
-                    seed: stage_seed,
-                };
-                apply_mesa_strata(&mut hf, cfg);
-            }
-            "impact_crater" => {
-                let d = ImpactCraterConfig::default();
-                let cfg = ImpactCraterConfig {
-                    x: get_f32(&st.args, "x", d.x),
-                    y: get_f32(&st.args, "y", d.y),
-                    radius_m: get_f32(&st.args, "radius", d.radius_m),
-                    depth_m: get_f32(&st.args, "depth", d.depth_m),
-                    rim_height_m: get_f32(&st.args, "rim_height", d.rim_height_m),
-                    central_peak: get_f32(&st.args, "central_peak", d.central_peak),
-                    ejecta: get_f32(&st.args, "ejecta", d.ejecta),
-                    seed: stage_seed,
-                };
-                apply_impact_crater(&mut hf, cfg);
-            }
-            "badlands" => {
-                let d = BadlandsConfig::default();
-                let cfg = BadlandsConfig {
-                    scale_m: get_f32(&st.args, "scale", d.scale_m),
-                    depth_m: get_f32(&st.args, "depth", d.depth_m),
-                    sharpness: get_f32(&st.args, "sharpness", d.sharpness),
-                    rills: get_f32(&st.args, "rills", d.rills),
-                    seed: stage_seed,
-                };
-                apply_badlands(&mut hf, cfg);
-            }
-            "lava_flow" => {
-                let d = LavaFlowConfig::default();
-                let cfg = LavaFlowConfig {
-                    x: get_f32(&st.args, "x", d.x),
-                    y: get_f32(&st.args, "y", d.y),
-                    volume_m3: get_f32(&st.args, "volume", d.volume_m3),
-                    thickness_m: get_f32(&st.args, "thickness", d.thickness_m),
-                    viscosity: get_f32(&st.args, "viscosity", d.viscosity),
-                    steps: get_u32(&st.args, "steps", d.steps),
-                    seed: stage_seed,
-                };
-                let (lres, lmask) = apply_lava_flow(&mut hf, cfg);
-                if let Some(out_name) = get_arg(&st.args, "out") {
-                    masks.insert(out_name.to_string(), lmask);
-                }
-                lava_flows.push(lres);
-            }
-            "fault_scarp" => {
-                let d = FaultScarpConfig::default();
-                let cfg = FaultScarpConfig {
-                    x0: get_f32(&st.args, "x0", d.x0),
-                    y0: get_f32(&st.args, "y0", d.y0),
-                    x1: get_f32(&st.args, "x1", d.x1),
-                    y1: get_f32(&st.args, "y1", d.y1),
-                    throw_m: get_f32(&st.args, "throw", d.throw_m),
-                    strike_slip_m: get_f32(&st.args, "strike_slip", d.strike_slip_m),
-                    width_m: get_f32(&st.args, "width", d.width_m),
-                    seed: stage_seed,
-                };
-                apply_fault_scarp(&mut hf, cfg);
-            }
-            "contour_terraces" => {
-                let d = ContourTerracesConfig::default();
-                let cfg = ContourTerracesConfig {
-                    step_m: get_f32(&st.args, "step", d.step_m),
-                    flatness: get_f32(&st.args, "flatness", d.flatness),
-                    berm_m: get_f32(&st.args, "berm", d.berm_m),
-                    min_slope_deg: get_f32(&st.args, "min_slope", d.min_slope_deg),
-                    max_slope_deg: get_f32(&st.args, "max_slope", d.max_slope_deg),
-                };
-                apply_contour_terraces(&mut hf, cfg);
-            }
-            "alluvial_fan" => {
-                let d = AlluvialFanConfig::default();
-                let cfg = AlluvialFanConfig {
-                    x: get_f32(&st.args, "x", d.x),
-                    y: get_f32(&st.args, "y", d.y),
-                    angle_deg: get_f32(&st.args, "angle", d.angle_deg),
-                    radius_m: get_f32(&st.args, "radius", d.radius_m),
-                    spread_deg: get_f32(&st.args, "spread", d.spread_deg),
-                    height_m: get_f32(&st.args, "height", d.height_m),
-                    channels: get_u32(&st.args, "channels", d.channels),
-                    seed: stage_seed,
-                };
-                apply_alluvial_fan(&mut hf, cfg);
-            }
-            "braided_river" => {
-                let d = BraidedRiverConfig::default();
-                let cfg = BraidedRiverConfig {
-                    x0: get_f32(&st.args, "x0", d.x0),
-                    y0: get_f32(&st.args, "y0", d.y0),
-                    x1: get_f32(&st.args, "x1", d.x1),
-                    y1: get_f32(&st.args, "y1", d.y1),
-                    width_m: get_f32(&st.args, "width", d.width_m),
-                    strands: get_u32(&st.args, "strands", d.strands),
-                    depth_m: get_f32(&st.args, "depth", d.depth_m),
-                    bar_height_m: get_f32(&st.args, "bar_height", d.bar_height_m),
-                    seed: stage_seed,
-                };
-                apply_braided_river(&mut hf, cfg);
-            }
-            "fjord_carve" => {
-                let d = FjordCarveConfig::default();
-                let cfg = FjordCarveConfig {
-                    x0: get_f32(&st.args, "x0", d.x0),
-                    y0: get_f32(&st.args, "y0", d.y0),
-                    x1: get_f32(&st.args, "x1", d.x1),
-                    y1: get_f32(&st.args, "y1", d.y1),
-                    width_m: get_f32(&st.args, "width", d.width_m),
-                    depth_m: get_f32(&st.args, "depth", d.depth_m),
-                    wall_steepness: get_f32(&st.args, "wall_steepness", d.wall_steepness),
-                    sea_level_m: get_f32(&st.args, "sea_level", hf.scale.sea_level_m),
-                    meanders: get_f32(&st.args, "meanders", d.meanders),
-                    seed: stage_seed,
-                };
-                apply_fjord_carve(&mut hf, cfg);
-            }
-            other => {
-                return Err(format!("unknown DSL stage `{other}`"));
-            }
+        let handled = exec_mask_stage(&mut state, st)?
+            || exec_import_meta_stage(&mut state, st, stage_seed, stage_mask_spec)?
+            || exec_terrain_stage(&mut state, st, stage_seed)?;
+        if !handled {
+            return Err(format!("unknown DSL stage `{}`", st.op));
         }
         if let Some((snap, mask_vals)) = active_mask {
-            blend_snapshot(&mut hf, snap, &mask_vals);
+            blend_snapshot(&mut state.hf, snap, &mask_vals);
         }
         stage_timings_ms.push((st.op.clone(), t0.elapsed_ms()));
     }
-    flush_gpu_ops(&mut hf, &mut pending_gpu_ops, &mut used_gpu, &mut stage_timings_ms);
+    flush_gpu_ops(&mut state.hf, &mut pending_gpu_ops, backend_pref, &mut used_gpu, &mut stage_timings_ms);
 
-    // Ensure hydrology & biomes are always populated even if omitted in a minimal DSL script
-    let hydrology = match hydro_res {
+    let st = *state;
+    let mut hf = st.hf;
+    let hydrology = match st.hydro_res {
         Some(h) => h,
         None => solve_hydrology(&mut hf, HydrologyConfig::default()),
     };
-    let b_cfg = biome_cfg.unwrap_or_else(|| BiomeConfig::for_theme(theme));
+    let b_cfg = st.biome_cfg.unwrap_or_else(|| BiomeConfig::for_theme(st.theme));
     let t_b = StageTimer::now();
     let biomes = compute_biomes(&hf, b_cfg);
     stage_timings_ms.push(("compute_biomes".into(), t_b.elapsed_ms()));
 
-    let scatter_mask_vals = match scatter_mask_spec.as_deref() {
-        Some(mspec) => Some(resolve_mask(&masks, mspec)?),
+    let scatter_mask_vals = match st.scatter_mask_spec.as_deref() {
+        Some(mspec) => Some(resolve_mask(&st.masks, mspec)?),
         None => None,
     };
     let t_s = StageTimer::now();
     let scatter = scatter_vegetation_masked(
         &hf,
         &biomes,
-        scatter_cfg.unwrap_or_default(),
+        st.scatter_cfg.unwrap_or_default(),
         scatter_mask_vals.as_deref(),
     );
     stage_timings_ms.push(("scatter_exec".into(), t_s.elapsed_ms()));
@@ -2026,35 +2117,36 @@ pub fn execute_pipeline(
         biomes,
         hydrology,
         scatter,
-        pcg_points,
-        masks,
-        volumetric_features,
-        roads,
-        graded_pads,
-        corridors,
-        flood,
-        twi,
-        insolation,
-        wind_exposure,
-        tpi,
-        wildfire,
-        rusle,
-        svf,
-        openness,
-        curvature_zt,
-        multi_viewshed,
-        stream_distance,
-        hillshade,
-        suitability,
-        avalanche,
-        spi,
-        vrm,
-        aspect,
-        alpine_zones,
-        prominence,
-        traversability,
-        lava_flows,
-        theme,
+        pcg_points: st.pcg_points,
+        masks: st.masks,
+        volumetric_features: st.volumetric_features,
+        roads: st.roads,
+        graded_pads: st.graded_pads,
+        corridors: st.corridors,
+        flood: st.flood,
+        twi: st.twi,
+        insolation: st.insolation,
+        wind_exposure: st.wind_exposure,
+        tpi: st.tpi,
+        wildfire: st.wildfire,
+        rusle: st.rusle,
+        svf: st.svf,
+        openness: st.openness,
+        curvature_zt: st.curvature_zt,
+        multi_viewshed: st.multi_viewshed,
+        stream_distance: st.stream_distance,
+        hillshade: st.hillshade,
+        suitability: st.suitability,
+        avalanche: st.avalanche,
+        spi: st.spi,
+        vrm: st.vrm,
+        aspect: st.aspect,
+        alpine_zones: st.alpine_zones,
+        prominence: st.prominence,
+        traversability: st.traversability,
+        ridges: st.ridges,
+        lava_flows: st.lava_flows,
+        theme: st.theme,
         backend_name: format!("{} ({})", dev.name, dev.backend),
         used_gpu,
         stage_timings_ms,
@@ -2214,40 +2306,7 @@ pub fn inspect_pipeline(pipeline: &Pipeline, res_override: Option<usize>) -> Pip
             in_gpu_batch = false;
         }
 
-        let default_mask_out = match st.op.as_str() {
-            "mask_height" => Some("height"),
-            "mask_slope" => Some("slope"),
-            "mask_curvature" => Some("curvature"),
-            "mask_curvature_zt" => Some("curv_mask"),
-            "mask_flow" => Some("flow"),
-            "mask_cavity" => Some("cavity"),
-            "mask_insolation" => Some("insolation"),
-            "mask_watershed" => Some("basins"),
-            "mask_snow_drift" => Some("snow_depth"),
-            "mask_viewshed" => Some("viewshed"),
-            "mask_viewshed_multi" => Some("cov_mask"),
-            "mask_landslide" => Some("hazard"),
-            "mask_landform" => Some("landform"),
-            "mask_flood" | "flood_sim" => Some("flood_mask"),
-            "mask_twi" => Some("twi_mask"),
-            "mask_wind_exposure" => Some("wind_mask"),
-            "mask_tpi" => Some("tpi_mask"),
-            "mask_wildfire" => Some("fire_mask"),
-            "mask_soil_erosion" => Some("rusle_mask"),
-            "mask_svf" => Some("svf_mask"),
-            "mask_openness" => Some("openness_mask"),
-            "mask_distance_to_stream" => Some("riparian_mask"),
-            "mask_hillshade" => Some("shade_mask"),
-            "mask_avalanche" => Some("avalanche_mask"),
-            "mask_spi" => Some("spi_mask"),
-            "mask_vrm" => Some("vrm_mask"),
-            "mask_aspect" => Some("aspect_mask"),
-            "mask_alpine_zones" => Some("zone_mask"),
-            "mask_prominence" => Some("peaks_mask"),
-            "mask_traversability" => Some("trav_mask"),
-            _ => None,
-        };
-        if let Some(def_out) = default_mask_out {
+        if let Some(def_out) = lookup_pipe_kv(DEFAULT_MASK_OUTS, &st.op) {
             let n = arg_out(&st.args, def_out);
             if !masks_created.contains(&n) {
                 masks_created.push(n);
@@ -2726,5 +2785,23 @@ world res=64 size=1920 max_h=1600 sea=0 seed=90
         let pkg = execute_pipeline(&pipe, ComputeBackend::Cpu, Some(64)).unwrap();
         assert!(pkg.prominence.as_ref().is_some_and(|p| !p.top_peaks.is_empty()));
         assert!(pkg.traversability.as_ref().is_some_and(|t| t.mean_mobility > 0.05 && t.blocked_water_pct > 1.0));
+    }
+
+    #[test]
+    fn dsl_93_op_pipeline_combines_cirque_atoll_and_mask_ridges() {
+        let dsl = "\
+world res=64 size=2560 max_h=1200 sea=0 seed=93
+| ridged freq=1.4 oct=4 amp=900 mode=replace
+| cirque x=0.30 y=0.35 azimuth=0 radius=320 depth=150 headwall=2.3
+| atoll x=0.72 y=0.72 radius=520 rim_width=100 rim_height=14 lagoon_depth=35 pass_angle=90 seed=93
+| mask_ridges strength=1.2 min_elev=80 out=ridge_mask
+| hydro fill_lakes=false carve=0
+| biome theme=alpine
+";
+        let pipe = parse_dsl(dsl).unwrap();
+        let rep = inspect_pipeline(&pipe, Some(64));
+        assert!(rep.masks_created.iter().any(|s| s == "ridge_mask"));
+        let pkg = execute_pipeline(&pipe, ComputeBackend::Cpu, Some(64)).unwrap();
+        assert!(pkg.ridges.as_ref().is_some_and(|r| r.mean_ridge > 0.01 && r.max_curvature > 0.001));
     }
 }

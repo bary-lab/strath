@@ -734,3 +734,22 @@
   - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
   - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**216/216**（173 单元测试 + 43 集成测试）全绿！
   - 双档 `release-lite` 体积：`lite` = **881.0 KiB (`902,176 B`, `<= 885 KiB`)**、`full` = **2.31 MiB (`2,420,944 B`, `<= 2.64 MiB`)**。
+
+## `v3.5.32` — Mach-O 专项双页无损瘦身（`-32.3 KiB` → `848.7 KiB`）& 93 DSL 算子（223/223 全绿）：山脊骨架 (`mask_ridges`)、高山冰斗 (`cirque`) & 珊瑚环礁 (`atoll`)
+- **Mach-O 双分段无损瘦身（`-Wl,-map` 剖析治理，零功能削弱）**：
+  - 将 `src/dsl.rs` 中 56 KB 的单体 `execute_pipeline` 拆解为 `Box<ExecState>` + 3 个 `#[inline(never)]` 阶段分发器，并以零指针管道分隔单字符串表替换 `MASKED_STAGE_OPS` 与 `DEFAULT_MASK_OUTS`；
+  - 将 `src/main.rs` 全部 CLI 标志数组改为零指针空格分隔单字符串，提取共享 `export_full_bundle` (`src/io/mod.rs`)、`render_preview_bundle` (`src/render.rs`) 与 `parse_and_exec` 消除 CLI/MCP 双端重复导出与渲染代码；
+  - 复用已有 `miniz_oxide` 对 `src/io/html.rs` 12.2 KB 模板与 `src/dsl.rs` 四大预设模板进行无损 zlib-9 嵌入式存储（输出逐字节完全等价）；
+  - 消除 `src/erosion.rs`（合并 `vel_x`/`vel_y` 单遍并行 + 迭代器去边界检查）、`src/hydrology.rs` 与 `src/mask.rs` 中高频 `panic::Location` 边界检查冗余，成功回收 **2 个完整 16 KiB Mach-O 分页**（`__TEXT: 802,816 → 786,432`，`__DATA_CONST: 65,536 → 49,152`），将 `lite` 从 `881.0 KiB` 压降至 **`848.7 KiB`（`-32.3 KiB`）**、`full` 从 `2.31 MiB` 压降至 **`2.29 MiB`（`-16.2 KiB`）**！
+- **二阶海森分水岭山脊骨架提取 ([`src/mask.rs`](./src/mask.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs), [`src/wasm_api.rs`](./src/wasm_api.rs))**：
+  - 新增第 91 个 DSL 算子 `mask_ridges`（`RidgesConfig`、`RidgesField`、`compute_ridges`、`mask_ridges`）：基于 2D 高程海森矩阵最小特征值 $-\lambda_{\min}$ 提取尺度无关的锐利分水岭山脊骨架，支持 `min_elev` 截断并透传 `ridges` 统计至 `wasm_api::generate_and_eval_json`。
+  - 解析验证：双斜坡屋脊地形脊顶精确命中 `> 0.75`，两侧平缓斜坡与倒置 V 形河谷底严格归零（`< 1e-4`）。
+- **高山半圆形冰斗算子 ([`src/tectonics.rs`](./src/tectonics.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs))**：
+  - 新增第 92 个 DSL 算子 `cirque`（`CirqueConfig`、`apply_cirque`）：沿指定冰川出口方位 `azimuth` 刻蚀背靠陡峭围岩（Headwall）与微隆刃脊、面向冰川阈值出口的经典环形剧场冰斗，支持 `mask=<name>` 局部调制；验证围岩最大坡度显著大于开口端（`> +8°`）且完全确定性。
+- **热带珊瑚环礁、中央潟湖与礁门算子 ([`src/tectonics.rs`](./src/tectonics.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs))**：
+  - 新增第 93 个 DSL 算子 `atoll`（`AtollConfig`、`apply_atoll`）：塑造露出海面的环状珊瑚礁盘、浅水中央潟湖、陡峭外礁斜坡及可选通海深水礁门缺口 `pass_angle`（支持 `none` 形成闭合环礁），支持 `mask=<name>` 调制；MCP `strath_list` 精确暴露 **93 个 DSL 算子**。
+- **全量门禁核验（>= 222 测试全绿）**：
+  - `#![forbid(unsafe_code)]`：`0` `unsafe`、`0` 生产 `.unwrap()/.expect()`。
+  - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
+  - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**223/223**（179 单元测试 + 44 集成测试）全绿！
+  - 双档 `release-lite` 体积：`lite` = **848.7 KiB (`869,104 B`, `-32.3 KiB`, `<= 855 KiB`)**、`full` = **2.29 MiB (`2,404,384 B`, `-16.2 KiB`, `<= 2.64 MiB`)**。

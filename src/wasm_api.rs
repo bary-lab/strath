@@ -227,6 +227,13 @@ pub fn generate_and_eval_json(
         ),
         None => "null".to_string(),
     };
+    let ridges_json = match &pkg.ridges {
+        Some(r) => format!(
+            "{{\"mean_ridge\":{:.4},\"max_curvature\":{:.5},\"ridge_pct\":{:.2}}}",
+            r.mean_ridge, r.max_curvature, r.ridge_pct
+        ),
+        None => "null".to_string(),
+    };
     let lava_json: Vec<String> = pkg
         .lava_flows
         .iter()
@@ -321,6 +328,7 @@ pub fn generate_and_eval_json(
             "  \"alpine_zones\": {},\n",
             "  \"prominence\": {},\n",
             "  \"traversability\": {},\n",
+            "  \"ridges\": {},\n",
             "  \"lava_flows\": [{}],\n",
             "  \"eval\": {}\n",
             "}}"
@@ -361,6 +369,7 @@ pub fn generate_and_eval_json(
         alpine_json,
         prom_json,
         trav_json,
+        ridges_json,
         lava_json.join(","),
         eval.to_json()
     ))
@@ -1154,5 +1163,23 @@ world res=64 size=1920 max_h=1600 sea=0 seed=90
         let tr = parsed.get("traversability").expect("traversability telemetry must exist");
         assert!(tr.get("traversable_pct").and_then(JsonVal::as_f64).unwrap_or(0.0) > 5.0);
         assert!(tr.get("blocked_water_pct").and_then(JsonVal::as_f64).unwrap_or(0.0) > 1.0);
+    }
+
+    #[test]
+    fn wasm_api_supports_mask_ridges_cirque_and_atoll() {
+        let dsl = "\
+world res=64 size=2560 max_h=1200 sea=0 seed=93
+| ridged freq=1.4 oct=4 amp=900 mode=replace
+| cirque x=0.30 y=0.35 azimuth=0 radius=320 depth=150 headwall=2.3
+| atoll x=0.72 y=0.72 radius=520 rim_width=100 rim_height=14 lagoon_depth=35 pass_angle=90 seed=93
+| mask_ridges strength=1.2 min_elev=80 out=ridge_mask
+| hydro fill_lakes=false carve=0
+| biome theme=alpine
+";
+        let out = generate_and_eval_json(dsl, 64, None).unwrap();
+        let parsed = parse_json(&out).unwrap();
+        let rd = parsed.get("ridges").expect("ridges telemetry must exist");
+        assert!(rd.get("mean_ridge").and_then(JsonVal::as_f64).unwrap_or(0.0) > 0.01);
+        assert!(rd.get("max_curvature").and_then(JsonVal::as_f64).unwrap_or(0.0) > 0.001);
     }
 }

@@ -182,11 +182,11 @@ pub fn solve_hydrology(hf: &mut HeightField, cfg: HydrologyConfig) -> HydrologyR
     hf.lake.fill(0.0);
     if cfg.fill_lakes && cfg.max_lake_depth_m > cfg.min_lake_depth_m {
         let mut raw_dep = vec![0.0f32; n];
-        for i in 0..n {
-            if orig_heights[i] > sea + 0.5 {
-                let d = (filled[i] - orig_heights[i]).max(0.0);
+        for ((rd, &oh), &fl) in raw_dep.iter_mut().zip(&orig_heights).zip(&filled) {
+            if oh > sea + 0.5 {
+                let d = (fl - oh).max(0.0);
                 if d > 0.15 {
-                    raw_dep[i] = d;
+                    *rd = d;
                 }
             }
         }
@@ -263,10 +263,10 @@ pub fn solve_hydrology(hf: &mut HeightField, cfg: HydrologyConfig) -> HydrologyR
     let (lo, hi) = hf.elevation_range();
     let span = (hi - lo).max(1.0);
     let mut flow = vec![0.0f32; n];
-    for i in 0..n {
-        if orig_heights[i] > sea {
-            let elev_norm = ((orig_heights[i] - lo) / span).clamp(0.0, 1.0);
-            flow[i] = 0.75 + 0.65 * elev_norm;
+    for (fl, &oh) in flow.iter_mut().zip(&orig_heights) {
+        if oh > sea {
+            let elev_norm = ((oh - lo) / span).clamp(0.0, 1.0);
+            *fl = 0.75 + 0.65 * elev_norm;
         }
     }
 
@@ -330,30 +330,36 @@ pub fn solve_hydrology(hf: &mut HeightField, cfg: HydrologyConfig) -> HydrologyR
     // 4. Adaptive fluvial channel carving & gentle bank rounding
     if cfg.carve_depth_m > 0.0 {
         let mut carve_map = vec![0.0f32; n];
-        for i in 0..n {
-            if orig_heights[i] <= sea + 0.5 || hf.lake[i] > 0.3 {
+        for (((cm, &oh), &lk), &fl) in carve_map
+            .iter_mut()
+            .zip(&orig_heights)
+            .zip(&hf.lake)
+            .zip(&flow)
+        {
+            if oh <= sea + 0.5 || lk > 0.3 {
                 continue;
             }
-            if flow[i] > eff_river_thresh * 0.5 {
-                let q = (flow[i] / eff_river_thresh).clamp(0.0, 64.0);
-                let depth = (q.ln_1p() / 4.2).min(1.0) * cfg.carve_depth_m;
-                carve_map[i] = depth;
+            if fl > eff_river_thresh * 0.5 {
+                let q = (fl / eff_river_thresh).clamp(0.0, 64.0);
+                *cm = (q.ln_1p() / 4.2).min(1.0) * cfg.carve_depth_m;
             }
         }
         let mut smoothed_carve = carve_map.clone();
         for y in 1..h - 1 {
+            let prev = &carve_map[(y - 1) * w..y * w];
+            let cur = &carve_map[y * w..(y + 1) * w];
+            let next = &carve_map[(y + 1) * w..(y + 2) * w];
+            let out = &mut smoothed_carve[y * w..(y + 1) * w];
             for x in 1..w - 1 {
-                let i = y * w + x;
-                let nb_avg = 0.25
-                    * (carve_map[i - 1] + carve_map[i + 1] + carve_map[i - w] + carve_map[i + w]);
-                smoothed_carve[i] = carve_map[i].max(nb_avg * 0.72);
+                let nb_avg = 0.25 * (cur[x - 1] + cur[x + 1] + prev[x] + next[x]);
+                out[x] = cur[x].max(nb_avg * 0.72);
             }
         }
-        for (i, &c) in smoothed_carve.iter().enumerate() {
+        for (i, (&c, &oh)) in smoothed_carve.iter().zip(&orig_heights).enumerate() {
             if c > 0.02 {
                 let _ = hf.erode_cell(i, c);
                 let cur = hf.elevation_idx(i);
-                if orig_heights[i] > sea && cur < sea - 2.0 {
+                if oh > sea && cur < sea - 2.0 {
                     hf.bedrock[i] += (sea - 2.0) - cur;
                 }
             }
@@ -438,23 +444,22 @@ pub fn solve_hydrology(hf: &mut HeightField, cfg: HydrologyConfig) -> HydrologyR
     let mut smooth_flow = flow.clone();
     hf.river_depth.fill(0.0);
     for y in 2..h - 2 {
+        let fl_u = &flow[(y - 1) * w..y * w];
+        let fl_c = &flow[y * w..(y + 1) * w];
+        let fl_d = &flow[(y + 1) * w..(y + 2) * w];
+        let ph_u = &post_heights[(y - 1) * w..y * w];
+        let ph_c = &post_heights[y * w..(y + 1) * w];
+        let ph_d = &post_heights[(y + 1) * w..(y + 2) * w];
+        let lk_c = &hf.lake[y * w..(y + 1) * w];
+        let sf_c = &mut smooth_flow[y * w..(y + 1) * w];
         for x in 2..w - 2 {
-            let i = y * w + x;
-            if flow[i] < eff_river_thresh * 0.35 && hf.lake[i] <= 0.1 {
-                let nb_max = flow[i - 1]
-                    .max(flow[i + 1])
-                    .max(flow[i - w])
-                    .max(flow[i + w]);
+            if fl_c[x] < eff_river_thresh * 0.35 && lk_c[x] <= 0.1 {
+                let nb_max = fl_c[x - 1].max(fl_c[x + 1]).max(fl_u[x]).max(fl_d[x]);
                 if nb_max >= eff_river_thresh * 1.4 {
-                    let nb_avg = 0.25
-                        * (flow[i - 1] + flow[i + 1] + flow[i - w] + flow[i + w]);
-                    let z_self = post_heights[i];
-                    let z_min_nb = post_heights[i - 1]
-                        .min(post_heights[i + 1])
-                        .min(post_heights[i - w])
-                        .min(post_heights[i + w]);
-                    if z_self - z_min_nb < cell_m * 0.45 {
-                        smooth_flow[i] = smooth_flow[i].max(nb_avg * 0.82);
+                    let nb_avg = 0.25 * (fl_c[x - 1] + fl_c[x + 1] + fl_u[x] + fl_d[x]);
+                    let z_min_nb = ph_c[x - 1].min(ph_c[x + 1]).min(ph_u[x]).min(ph_d[x]);
+                    if ph_c[x] - z_min_nb < cell_m * 0.45 {
+                        sf_c[x] = sf_c[x].max(nb_avg * 0.82);
                     }
                 }
             }
@@ -509,7 +514,7 @@ pub fn solve_hydrology(hf: &mut HeightField, cfg: HydrologyConfig) -> HydrologyR
                         hf.bedrock[ni] -= cut - from_sed;
                     }
                     let new_bed = hf.elevation_idx(ni);
-                    let depth = (surf_z - new_bed).clamp(0.0, center_depth * 1.25);
+                    let depth = (surf_z - new_bed).max(0.0).min(center_depth * 1.25);
                     if depth > hf.river_depth[ni] {
                         hf.river_depth[ni] = depth;
                     }

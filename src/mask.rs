@@ -5261,7 +5261,6 @@ pub fn compute_prominence(hf: &HeightField, cfg: ProminenceConfig) -> Prominence
     let mut parent = vec![usize::MAX; n];
     let mut highest_peak = vec![0usize; n];
     let mut prom = vec![0.0f32; n];
-    let mut col_elev = vec![h_min; n];
 
     const NB8: [(isize, isize); 8] = [
         (-1, 0),
@@ -5291,7 +5290,7 @@ pub fn compute_prominence(hf: &HeightField, cfg: ProminenceConfig) -> Prominence
                 continue;
             }
             let ni = (ny as usize) * w + (nx as usize);
-            if parent[ni] != usize::MAX {
+            if parent.get(ni).copied().unwrap_or(usize::MAX) != usize::MAX {
                 let r = uf_find(&mut parent, ni);
                 if !roots[..r_cnt].contains(&r) {
                     roots[r_cnt] = r;
@@ -5304,7 +5303,6 @@ pub fn compute_prominence(hf: &HeightField, cfg: ProminenceConfig) -> Prominence
             continue;
         }
 
-        // Elder rule: highest-summit component survives; all younger components die at saddle `u`
         let mut elder = roots[0];
         let mut elder_pk = highest_peak[elder];
         for &r in &roots[1..r_cnt] {
@@ -5322,33 +5320,36 @@ pub fn compute_prominence(hf: &HeightField, cfg: ProminenceConfig) -> Prominence
             if r != elder {
                 let pk = highest_peak[r];
                 prom[pk] = (heights[pk] - zu).max(0.0);
-                col_elev[pk] = zu;
                 parent[r] = elder;
             }
         }
         parent[u] = elder;
     }
 
-    // Global highest summit inherits full terrain relief as prominence
     if let Some(&global_pk) = order.first() {
         prom[global_pk] = (heights[global_pk] - h_min).max(0.0);
-        col_elev[global_pk] = h_min;
     }
 
     let min_p = cfg.min_prominence_m.max(0.0);
-    let mut peak_indices: Vec<usize> = (0..n).filter(|&i| prom[i] >= min_p && prom[i] > 1e-4).collect();
+    let mut peak_indices: Vec<usize> = prom
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &p)| (p >= min_p && p > 1e-4).then_some(i))
+        .collect();
     crate::parallel::sort_indices_by_f32_desc(&mut peak_indices, &prom);
 
     let peak_count = peak_indices.len();
     let keep = cfg.top_k.clamp(1, 128).min(peak_count);
     let mut top_peaks = Vec::with_capacity(keep);
     for &pi in peak_indices.iter().take(keep) {
+        let elev_m = heights[pi];
+        let prominence_m = prom[pi];
         top_peaks.push(ProminentPeak {
             x_m: (pi % w) as f32 * cell_m,
             y_m: (pi / w) as f32 * cell_m,
-            elev_m: heights[pi],
-            prominence_m: prom[pi],
-            col_elev_m: col_elev[pi],
+            elev_m,
+            prominence_m,
+            col_elev_m: elev_m - prominence_m,
         });
     }
 
@@ -5539,6 +5540,132 @@ pub fn mask_traversability(
         width: field.width,
         height: field.height,
         values: field.mobility.clone(),
+    };
+    (mask, field)
+}
+
+/// Configuration for Hessian principal-curvature watershed ridge skeleton extraction (`mask_ridges`).
+#[derive(Debug, Clone, Copy)]
+pub struct RidgesConfig {
+    /// Curvature gain multiplier controlling ridge crispness (default `1.0`).
+    pub strength: f32,
+    /// Optional minimum elevation cutoff in meters (cells below are zeroed).
+    pub min_elev_m: Option<f32>,
+}
+
+impl Default for RidgesConfig {
+    fn default() -> Self {
+        Self {
+            strength: 1.0,
+            min_elev_m: None,
+        }
+    }
+}
+
+/// Watershed ridge skeleton field & summary metrics produced by [`compute_ridges`].
+#[derive(Debug, Clone)]
+pub struct RidgesField {
+    pub width: usize,
+    pub height: usize,
+    /// Normalized ridge salience in `[0.0, 1.0]` per cell.
+    pub ridge: Vec<f32>,
+    /// Mean ridge salience across all cells.
+    pub mean_ridge: f32,
+    /// Peak principal negative Hessian curvature $-\lambda_{\min}$ ($\text{m}^{-1}$).
+    pub max_curvature: f32,
+    /// Percentage of cells with strong ridge salience (`>= 0.5`).
+    pub ridge_pct: f32,
+}
+
+/// Extracts sharp watershed ridge skeletons via the most negative eigenvalue $\lambda_{\min}$ of
+/// the 2D elevation Hessian ($\kappa_{\text{ridge}} = \max(0, -\lambda_{\min})$), scaled by cell
+/// size so roof-like crests score strongly (`> 0.7`) while planar flanks and valleys stay `0.0`.
+#[inline(never)]
+pub fn compute_ridges(hf: &HeightField, cfg: RidgesConfig) -> RidgesField {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    if w < 3 || h < 3 {
+        return RidgesField {
+            width: w,
+            height: h,
+            ridge: vec![0.0; n],
+            mean_ridge: 0.0,
+            max_curvature: 0.0,
+            ridge_pct: 0.0,
+        };
+    }
+
+    let cell_m = hf.cell_size_m().max(0.25);
+    let inv_c2 = 1.0 / (cell_m * cell_m);
+    let strength = cfg.strength.clamp(0.05, 20.0);
+    let min_elev = cfg.min_elev_m;
+    let heights = hf.combined_heights();
+
+    let mut ridge = vec![0.0f32; n];
+    let mut sum_r = 0.0f64;
+    let mut max_curv = 0.0f32;
+    let mut strong_c = 0usize;
+
+    for y in 1..(h - 1) {
+        let ru = &heights[(y - 1) * w..y * w];
+        let rc = &heights[y * w..(y + 1) * w];
+        let rd = &heights[(y + 1) * w..(y + 2) * w];
+        let out = &mut ridge[y * w..(y + 1) * w];
+        for x in 1..(w - 1) {
+            let zc = rc[x];
+            if !zc.is_finite() {
+                continue;
+            }
+            if let Some(me) = min_elev
+                && zc < me
+            {
+                continue;
+            }
+
+            let zxx = (rc[x + 1] - 2.0 * zc + rc[x - 1]) * inv_c2;
+            let zyy = (rd[x] - 2.0 * zc + ru[x]) * inv_c2;
+            let zxy = (rd[x + 1] - rd[x - 1] - ru[x + 1] + ru[x - 1]) * (0.25 * inv_c2);
+
+            let tr_half = 0.5 * (zxx + zyy);
+            let diff_half = 0.5 * (zxx - zyy);
+            let lambda_min = tr_half - diff_half.hypot(zxy);
+            let kappa = (-lambda_min).max(0.0);
+            if kappa > max_curv {
+                max_curv = kappa;
+            }
+            let raw = kappa * cell_m * strength;
+            let val = if raw > 1e-6 {
+                (raw / (raw + 0.32)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            out[x] = val;
+            sum_r += val as f64;
+            if val >= 0.5 {
+                strong_c += 1;
+            }
+        }
+    }
+
+    RidgesField {
+        width: w,
+        height: h,
+        ridge,
+        mean_ridge: (sum_r / n as f64) as f32,
+        max_curvature: max_curv,
+        ridge_pct: (strong_c as f32 * 100.0) / n as f32,
+    }
+}
+
+/// Procedural selector computing a `[0.0, 1.0]` watershed ridge skeleton mask plus curvature metrics.
+#[inline(never)]
+pub fn mask_ridges(hf: &HeightField, cfg: RidgesConfig) -> (MaskField, RidgesField) {
+    let field = compute_ridges(hf, cfg);
+    let mask = MaskField {
+        width: field.width,
+        height: field.height,
+        values: field.ridge.clone(),
     };
     (mask, field)
 }
@@ -7691,5 +7818,61 @@ mod tests {
         assert!(t.blocked_water_pct > 25.0);
         assert!(t.blocked_slope_pct > 5.0);
         assert!(t.traversable_pct + t.blocked_water_pct + t.blocked_slope_pct <= 105.0);
+    }
+
+    #[test]
+    fn ridges_extracts_roof_crest_sharply_and_zeroes_planar_flanks_and_valleys() {
+        let scale = WorldScale {
+            world_size_m: 1280.0, // 65x65 => cell_m = 20m
+            max_elevation_m: 1000.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        // Roof-shaped dual-slope ridge along x = 32: z = 600 - 0.6 * |x - 32| * cell_m
+        let mut roof = HeightField::new(65, 65, scale);
+        for y in 0..65 {
+            for x in 0..65 {
+                let d_m = (x as f32 - 32.0).abs() * 20.0;
+                let i = roof.idx(x, y);
+                roof.bedrock[i] = 600.0 - 0.6 * d_m;
+            }
+        }
+        let (m, rf) = mask_ridges(&roof, RidgesConfig::default());
+        assert_eq!(m.len(), 65 * 65);
+        // Crest cells along x = 32 must score strongly (> 0.7)
+        let crest = m.values[32 * 65 + 32];
+        assert!(crest > 0.75, "roof ridge crest expected > 0.75, got {crest:.4}");
+        // Planar flanking slopes (x = 16, x = 48) must score ~0.0
+        assert!(m.values[32 * 65 + 16] < 1e-4);
+        assert!(m.values[32 * 65 + 48] < 1e-4);
+        assert!(rf.max_curvature > 0.05);
+
+        // Inverted V-valley must produce 0.0 everywhere on valley bottom
+        let mut valley = HeightField::new(65, 65, scale);
+        for y in 0..65 {
+            for x in 0..65 {
+                let d_m = (x as f32 - 32.0).abs() * 20.0;
+                let i = valley.idx(x, y);
+                valley.bedrock[i] = 100.0 + 0.6 * d_m;
+            }
+        }
+        let vf = compute_ridges(&valley, RidgesConfig::default());
+        assert!(vf.ridge[32 * 65 + 32] < 1e-5, "valley floor must not trigger ridge mask");
+    }
+
+    #[test]
+    fn ridges_respects_min_elev_cutoff_and_is_bounded() {
+        let mut hf = HeightField::new(48, 48, WorldScale::default());
+        apply_ridged(&mut hf, FractalParams::default(), 2.2, 1600.0, BlendMode::Replace);
+        let (_, full) = mask_ridges(&hf, RidgesConfig { strength: 1.2, min_elev_m: None });
+        let (m_hi, hi) = mask_ridges(&hf, RidgesConfig { strength: 1.2, min_elev_m: Some(900.0) });
+        let (lo, mx) = m_hi.range();
+        assert!(lo >= 0.0 && mx <= 1.0001);
+        assert!(hi.ridge_pct <= full.ridge_pct);
+        for (i, &v) in m_hi.values.iter().enumerate() {
+            if hf.bedrock[i] + hf.sediment[i] < 900.0 {
+                assert_eq!(v, 0.0);
+            }
+        }
     }
 }

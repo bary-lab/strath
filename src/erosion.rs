@@ -69,8 +69,34 @@ const OFFSETS_8: [(isize, isize, f32, f32); 8] = [
 const OPPOSITE_8: [usize; 8] = [1, 0, 3, 2, 7, 6, 5, 4];
 
 /// Runs isotropic 8-neighbor Pipe-Model Shallow Water hydraulic erosion on CPU (multi-core).
+#[inline]
+fn wrap_nb(
+    x: usize,
+    y: usize,
+    ox: isize,
+    oy: isize,
+    w: usize,
+    h: usize,
+    tileable: bool,
+) -> Option<usize> {
+    let nx = x as isize + ox;
+    let ny = y as isize + oy;
+    if !tileable && (nx < 0 || nx >= w as isize || ny < 0 || ny >= h as isize) {
+        return None;
+    }
+    let (ux, uy) = if tileable {
+        (
+            nx.rem_euclid(w as isize) as usize,
+            ny.rem_euclid(h as isize) as usize,
+        )
+    } else {
+        (nx as usize, ny as usize)
+    };
+    Some(uy * w + ux)
+}
+
 pub fn erode_shallow_water_cpu(hf: &mut HeightField, cfg: ShallowWaterConfig) {
-    if cfg.iterations == 0 {
+    if cfg.iterations == 0 || hf.width < 2 || hf.height < 2 {
         return;
     }
     let w = hf.width;
@@ -87,8 +113,7 @@ pub fn erode_shallow_water_cpu(hf: &mut HeightField, cfg: ShallowWaterConfig) {
     let mut water_next = vec![0.0f32; n];
     let mut susp = vec![0.0f32; n];
     let mut susp_next = vec![0.0f32; n];
-    let mut vel_x = vec![0.0f32; n];
-    let mut vel_y = vec![0.0f32; n];
+    let mut vel = vec![[0.0f32; 2]; n];
     // 8 virtual pipe fluxes per cell
     let mut flux = vec![[0.0f32; 8]; n];
     let mut total_h = vec![0.0f32; n];
@@ -101,13 +126,14 @@ pub fn erode_shallow_water_cpu(hf: &mut HeightField, cfg: ShallowWaterConfig) {
 
     for _iter in 0..cfg.iterations {
         // 1. Rainfall & total surface height (bedrock + sediment + water)
-        let bed = &hf.bedrock;
-        let sed = &hf.sediment;
+        let bed = &hf.bedrock[..n];
+        let sed = &hf.sediment[..n];
         par_for_each_row_mut(&mut water, w, |y, row| {
             let base = y * w;
-            for (x, d) in row.iter_mut().enumerate() {
-                let i = base + x;
-                let z = bed[i] + sed[i];
+            let b_row = &bed[base..base + w];
+            let s_row = &sed[base..base + w];
+            for ((d, &b), &s) in row.iter_mut().zip(b_row).zip(s_row) {
+                let z = b + s;
                 if z > sea - 2.0 {
                     let oro = if cfg.orographic_rain {
                         0.65 + 0.70 * ((z - elev_lo) / elev_span).clamp(0.0, 1.0)
@@ -116,50 +142,40 @@ pub fn erode_shallow_water_cpu(hf: &mut HeightField, cfg: ShallowWaterConfig) {
                     };
                     *d += cfg.rain_rate * dt * oro;
                 } else {
-                    // Open ocean absorbs incoming runoff instead of building infinite lakes
                     *d *= 0.85;
                 }
             }
         });
 
-        for i in 0..n {
-            total_h[i] = hf.bedrock[i] + hf.sediment[i] + water[i];
+        for (((th, &b), &s), &wd) in total_h
+            .iter_mut()
+            .zip(&hf.bedrock)
+            .zip(&hf.sediment)
+            .zip(&water)
+        {
+            *th = b + s + wd;
         }
 
         // 2. Update 8 virtual pipe outflow fluxes with strict mass-conserving K scaling
-        let th_ref = &total_h;
-        let w_ref = &water;
+        let th_ref = &total_h[..n];
+        let w_ref = &water[..n];
         par_for_each_row_mut(&mut flux, w, |y, row| {
-            for (x, f_cell) in row.iter_mut().enumerate() {
-                let i = y * w + x;
-                let h_self = th_ref[i];
-                let d_self = w_ref[i];
+            let base = y * w;
+            let th_row = &th_ref[base..base + w];
+            let w_row = &w_ref[base..base + w];
+            for ((x, f_cell), (&h_self, &d_self)) in
+                row.iter_mut().enumerate().zip(th_row.iter().zip(w_row))
+            {
                 if d_self <= 1e-7 {
                     *f_cell = [0.0; 8];
                     continue;
                 }
                 let mut sum_f = 0.0f32;
                 for (k, &(ox, oy, dist, weight)) in OFFSETS_8.iter().enumerate() {
-                    let nx = x as isize + ox;
-                    let ny = y as isize + oy;
-                    let in_bounds = nx >= 0 && nx < w as isize && ny >= 0 && ny < h as isize;
-                    if !tileable && !in_bounds {
-                        // Free outflow across map boundaries prevents artificial border lakes
-                        let edge_drop = (d_self * 0.5).max(0.0);
-                        let fk = (f_cell[k] * 0.92 + pipe_accel * weight * edge_drop / dist).max(0.0);
-                        f_cell[k] = fk;
-                        sum_f += fk;
-                        continue;
-                    }
-                    let (ux, uy) = if tileable {
-                        (
-                            nx.rem_euclid(w as isize) as usize,
-                            ny.rem_euclid(h as isize) as usize,
-                        )
-                    } else {
-                        (nx as usize, ny as usize)
+                    let dh = match wrap_nb(x, y, ox, oy, w, h, tileable) {
+                        Some(ni) => h_self - th_ref.get(ni).copied().unwrap_or(h_self),
+                        None => (d_self * 0.5).max(0.0),
                     };
-                    let dh = h_self - th_ref[uy * w + ux];
                     let fk = (f_cell[k] * 0.92 + pipe_accel * weight * dh / dist).max(0.0);
                     f_cell[k] = fk;
                     sum_f += fk;
@@ -173,115 +189,86 @@ pub fn erode_shallow_water_cpu(hf: &mut HeightField, cfg: ShallowWaterConfig) {
             }
         });
 
-        // 3. Water depth & velocity update from inflow - outflow
-        let flux_ref = &flux;
-        let w_old = &water;
+        // 3. Water depth & fused (vx, vy) velocity update from inflow - outflow
+        let flux_ref = &flux[..n];
+        let w_old = &water[..n];
         par_for_each_row_mut(&mut water_next, w, |y, row| {
-            for (x, d_out) in row.iter_mut().enumerate() {
-                let i = y * w + x;
-                let f_self = flux_ref[i];
+            let base = y * w;
+            let f_row = &flux_ref[base..base + w];
+            let wo_row = &w_old[base..base + w];
+            for ((x, d_out), (f_self, &wo)) in
+                row.iter_mut().enumerate().zip(f_row.iter().zip(wo_row))
+            {
                 let out_sum: f32 = f_self.iter().sum();
                 let mut in_sum = 0.0f32;
                 for (k, &(ox, oy, _, _)) in OFFSETS_8.iter().enumerate() {
-                    let nx = x as isize + ox;
-                    let ny = y as isize + oy;
-                    if !tileable && (nx < 0 || nx >= w as isize || ny < 0 || ny >= h as isize) {
-                        continue;
+                    if let Some(ni) = wrap_nb(x, y, ox, oy, w, h, tileable)
+                        && let Some(fn_nb) = flux_ref.get(ni)
+                    {
+                        in_sum += fn_nb[OPPOSITE_8[k]];
                     }
-                    let (ux, uy) = if tileable {
-                        (
-                            nx.rem_euclid(w as isize) as usize,
-                            ny.rem_euclid(h as isize) as usize,
-                        )
-                    } else {
-                        (nx as usize, ny as usize)
-                    };
-                    in_sum += flux_ref[uy * w + ux][OPPOSITE_8[k]];
                 }
-                *d_out = (w_old[i] + dt * (in_sum - out_sum)).max(0.0);
+                *d_out = (wo + dt * (in_sum - out_sum)).max(0.0);
             }
         });
 
-        // Velocity field
-        let w_new = &water_next;
-        par_for_each_row_mut(&mut vel_x, w, |y, row| {
-            for (x, vx) in row.iter_mut().enumerate() {
-                let i = y * w + x;
-                let d_avg = (0.5 * (w_old[i] + w_new[i])).max(1e-4);
+        let w_new = &water_next[..n];
+        par_for_each_row_mut(&mut vel, w, |y, row| {
+            let base = y * w;
+            let f_row = &flux_ref[base..base + w];
+            let wo_row = &w_old[base..base + w];
+            let wn_row = &w_new[base..base + w];
+            for (((x, v_out), f_self), (&wo, &wn)) in row
+                .iter_mut()
+                .enumerate()
+                .zip(f_row)
+                .zip(wo_row.iter().zip(wn_row))
+            {
+                let d_avg = (0.5 * (wo + wn)).max(1e-4);
                 let mut qx = 0.0f32;
-                for (k, &(ox, oy, dist, _)) in OFFSETS_8.iter().enumerate() {
-                    let dir_x = (ox as f32) / dist;
-                    if dir_x.abs() < 1e-6 {
-                        continue;
-                    }
-                    let f_out = flux_ref[i][k];
-                    let nx = x as isize + ox;
-                    let ny = y as isize + oy;
-                    let f_in = if !tileable
-                        && (nx < 0 || nx >= w as isize || ny < 0 || ny >= h as isize)
-                    {
-                        0.0
-                    } else {
-                        let (ux, uy) = if tileable {
-                            (
-                                nx.rem_euclid(w as isize) as usize,
-                                ny.rem_euclid(h as isize) as usize,
-                            )
-                        } else {
-                            (nx as usize, ny as usize)
-                        };
-                        flux_ref[uy * w + ux][OPPOSITE_8[k]]
-                    };
-                    qx += (f_out - f_in) * dir_x;
-                }
-                *vx = (0.5 * qx / d_avg).clamp(-4.0, 4.0);
-            }
-        });
-        par_for_each_row_mut(&mut vel_y, w, |y, row| {
-            for (x, vy) in row.iter_mut().enumerate() {
-                let i = y * w + x;
-                let d_avg = (0.5 * (w_old[i] + w_new[i])).max(1e-4);
                 let mut qy = 0.0f32;
                 for (k, &(ox, oy, dist, _)) in OFFSETS_8.iter().enumerate() {
-                    let dir_y = (oy as f32) / dist;
-                    if dir_y.abs() < 1e-6 {
-                        continue;
-                    }
-                    let f_out = flux_ref[i][k];
-                    let nx = x as isize + ox;
-                    let ny = y as isize + oy;
-                    let f_in = if !tileable
-                        && (nx < 0 || nx >= w as isize || ny < 0 || ny >= h as isize)
-                    {
-                        0.0
-                    } else {
-                        let (ux, uy) = if tileable {
-                            (
-                                nx.rem_euclid(w as isize) as usize,
-                                ny.rem_euclid(h as isize) as usize,
-                            )
-                        } else {
-                            (nx as usize, ny as usize)
-                        };
-                        flux_ref[uy * w + ux][OPPOSITE_8[k]]
-                    };
-                    qy += (f_out - f_in) * dir_y;
+                    let f_in = wrap_nb(x, y, ox, oy, w, h, tileable)
+                        .and_then(|ni| flux_ref.get(ni))
+                        .map_or(0.0, |fn_nb| fn_nb[OPPOSITE_8[k]]);
+                    let net = f_self[k] - f_in;
+                    qx += net * (ox as f32 / dist);
+                    qy += net * (oy as f32 / dist);
                 }
-                *vy = (0.5 * qy / d_avg).clamp(-4.0, 4.0);
+                *v_out = [
+                    (0.5 * qx / d_avg).clamp(-4.0, 4.0),
+                    (0.5 * qy / d_avg).clamp(-4.0, 4.0),
+                ];
             }
         });
 
         // 4. Dual-layer erosion & deposition (bedrock vs loose sediment + rock hardness)
         let solid_snapshot = hf.combined_heights();
         for y in 0..h {
+            let ym = if tileable {
+                (y + h - 1) % h
+            } else {
+                y.saturating_sub(1)
+            };
+            let yp = if tileable {
+                (y + 1) % h
+            } else {
+                (y + 1).min(h - 1)
+            };
+            let row_c = &solid_snapshot[y * w..(y + 1) * w];
+            let row_m = &solid_snapshot[ym * w..(ym + 1) * w];
+            let row_p = &solid_snapshot[yp * w..(yp + 1) * w];
+            let w_row = &water_next[y * w..(y + 1) * w];
+            let v_row = &vel[y * w..(y + 1) * w];
+            let s_row = &mut susp[y * w..(y + 1) * w];
+            let base = y * w;
             for x in 0..w {
-                let i = y * w + x;
-                let z = solid_snapshot[i];
-                let d = water_next[i];
+                let i = base + x;
+                let z = row_c[x];
+                let d = w_row[x];
                 if z < sea - 3.0 {
-                    // Underwater rapid silt settling
-                    let settle = susp[i] * 0.45;
-                    susp[i] -= settle;
+                    let settle = s_row[x] * 0.45;
+                    s_row[x] -= settle;
                     hf.deposit_cell(i, settle);
                     continue;
                 }
@@ -295,54 +282,42 @@ pub fn erode_shallow_water_cpu(hf: &mut HeightField, cfg: ShallowWaterConfig) {
                 } else {
                     (x + 1).min(w - 1)
                 };
-                let ym = if tileable {
-                    (y + h - 1) % h
-                } else {
-                    y.saturating_sub(1)
-                };
-                let yp = if tileable {
-                    (y + 1) % h
-                } else {
-                    (y + 1).min(h - 1)
-                };
-                let dhdx = (solid_snapshot[y * w + xp] - solid_snapshot[y * w + xm])
-                    / (2.0 * cell_m);
-                let dhdy = (solid_snapshot[yp * w + x] - solid_snapshot[ym * w + x])
-                    / (2.0 * cell_m);
-                let grad_len = (dhdx * dhdx + dhdy * dhdy).sqrt();
+                let dhdx = (row_c[xp] - row_c[xm]) / (2.0 * cell_m);
+                let dhdy = (row_p[x] - row_m[x]) / (2.0 * cell_m);
+                let grad_len = dhdx.hypot(dhdy);
                 let sin_alpha = (grad_len / (1.0 + grad_len * grad_len).sqrt()).max(cfg.min_slope);
-                let speed = (vel_x[i] * vel_x[i] + vel_y[i] * vel_y[i]).sqrt();
-                // Shallow-water modulation: flowing shallow streams carve, deep standing pools deposit instead of drilling potholes
+                let speed = v_row[x][0].hypot(v_row[x][1]);
                 let depth_factor = (d / (d + 0.05)).min(1.0) / (1.0 + (d * 0.72).powi(2));
                 let cap = cfg.capacity * sin_alpha * speed * depth_factor;
 
-                if cap > susp[i] {
-                    let req = ((cap - susp[i]) * cfg.erosion_rate).min(max_step_cut);
+                if cap > s_row[x] {
+                    let req = ((cap - s_row[x]) * cfg.erosion_rate).min(max_step_cut);
                     let eroded = hf.erode_cell(i, req);
-                    susp[i] += eroded;
+                    s_row[x] += eroded;
                 } else {
-                    let dep = ((susp[i] - cap) * cfg.deposition_rate).min(susp[i]);
-                    susp[i] -= dep;
+                    let dep = ((s_row[x] - cap) * cfg.deposition_rate).min(s_row[x]);
+                    s_row[x] -= dep;
                     hf.deposit_cell(i, dep);
                 }
             }
         }
 
         // 5. Semi-Lagrangian sediment advection + evaporation
-        let susp_old = &susp;
-        let vx_ref = &vel_x;
-        let vy_ref = &vel_y;
+        let susp_old = &susp[..n];
+        let v_ref = &vel[..n];
+        let max_fx = (w - 1) as f32 - 1e-4;
+        let max_fy = (h - 1) as f32 - 1e-4;
         par_for_each_row_mut(&mut susp_next, w, |y, row| {
-            for (x, s_out) in row.iter_mut().enumerate() {
-                let i = y * w + x;
-                let px = x as f32 - vx_ref[i] * dt * 2.5;
-                let py = y as f32 - vy_ref[i] * dt * 2.5;
+            let v_row = &v_ref[y * w..(y + 1) * w];
+            for ((x, s_out), v_xy) in row.iter_mut().enumerate().zip(v_row) {
+                let px = x as f32 - v_xy[0] * dt * 2.5;
+                let py = y as f32 - v_xy[1] * dt * 2.5;
                 let (x0, x1, tx) = if tileable {
                     let wx = px.rem_euclid(w as f32);
                     let ix = wx.floor() as usize % w;
                     (ix, (ix + 1) % w, wx - wx.floor())
                 } else {
-                    let cx = px.clamp(0.0, (w - 1) as f32 - 1e-4);
+                    let cx = px.max(0.0).min(max_fx);
                     let ix = cx.floor() as usize;
                     (ix, (ix + 1).min(w - 1), cx - ix as f32)
                 };
@@ -351,14 +326,14 @@ pub fn erode_shallow_water_cpu(hf: &mut HeightField, cfg: ShallowWaterConfig) {
                     let iy = wy.floor() as usize % h;
                     (iy, (iy + 1) % h, wy - wy.floor())
                 } else {
-                    let cy = py.clamp(0.0, (h - 1) as f32 - 1e-4);
+                    let cy = py.max(0.0).min(max_fy);
                     let iy = cy.floor() as usize;
                     (iy, (iy + 1).min(h - 1), cy - iy as f32)
                 };
-                let s00 = susp_old[y0 * w + x0];
-                let s10 = susp_old[y0 * w + x1];
-                let s01 = susp_old[y1 * w + x0];
-                let s11 = susp_old[y1 * w + x1];
+                let s00 = susp_old.get(y0 * w + x0).copied().unwrap_or(0.0);
+                let s10 = susp_old.get(y0 * w + x1).copied().unwrap_or(0.0);
+                let s01 = susp_old.get(y1 * w + x0).copied().unwrap_or(0.0);
+                let s11 = susp_old.get(y1 * w + x1).copied().unwrap_or(0.0);
                 *s_out = (s00 * (1.0 - tx) * (1.0 - ty)
                     + s10 * tx * (1.0 - ty)
                     + s01 * (1.0 - tx) * ty
@@ -368,10 +343,15 @@ pub fn erode_shallow_water_cpu(hf: &mut HeightField, cfg: ShallowWaterConfig) {
         });
 
         let evap_keep = (1.0 - cfg.evaporation * dt * 8.0).clamp(0.5, 0.999);
-        for i in 0..n {
-            water[i] = water_next[i] * evap_keep;
-            susp[i] = susp_next[i];
-            hf.water[i] = hf.water[i] * 0.96 + water[i] * 0.04;
+        for (((wd, &wn), (sp, &sn)), hw) in water
+            .iter_mut()
+            .zip(&water_next)
+            .zip(susp.iter_mut().zip(&susp_next))
+            .zip(&mut hf.water)
+        {
+            *wd = wn * evap_keep;
+            *sp = sn;
+            *hw = *hw * 0.96 + *wd * 0.04;
         }
     }
 
@@ -750,19 +730,22 @@ pub fn erode_glacial_cpu(hf: &mut HeightField, snowline_m: f32, strength: f32, i
     for _ in 0..iterations {
         let heights = hf.combined_heights();
         // Snow accumulation above snowline, ablation below
-        for i in 0..n {
-            let elev = heights[i];
+        for (i, ((&elev, ic), deb)) in heights
+            .iter()
+            .zip(&mut ice)
+            .zip(&mut debris)
+            .enumerate()
+        {
             if elev > snowline_m {
                 let acc = ((elev - snowline_m) / 600.0).clamp(0.0, 1.5) * 0.45;
-                ice[i] = (ice[i] + acc).min(65.0);
+                *ic = (*ic + acc).min(65.0);
             } else {
                 let melt = ((snowline_m - elev) / 450.0).clamp(0.05, 1.8) * 0.55;
-                let prev = ice[i];
-                ice[i] = (ice[i] - melt).max(0.0);
-                // Melting glacier drops moraine sediment
-                if prev > 0.01 && debris[i] > 0.0 {
-                    let drop = debris[i] * ((prev - ice[i]) / prev).clamp(0.0, 1.0);
-                    debris[i] -= drop;
+                let prev = *ic;
+                *ic = (*ic - melt).max(0.0);
+                if prev > 0.01 && *deb > 0.0 {
+                    let drop = *deb * ((prev - *ic) / prev).clamp(0.0, 1.0);
+                    *deb -= drop;
                     hf.deposit_cell(i, drop);
                 }
             }
@@ -771,46 +754,44 @@ pub fn erode_glacial_cpu(hf: &mut HeightField, snowline_m: f32, strength: f32, i
         // Viscous ice creep downhill + abrasion proportional to ice thickness * slope^2
         ice_next.copy_from_slice(&ice);
         for y in 0..h {
+            let base = y * w;
             for x in 0..w {
-                let i = y * w + x;
-                if ice[i] < 0.05 {
+                let i = base + x;
+                let ic = ice[i];
+                if ic < 0.05 {
                     continue;
                 }
-                let h_ice = heights[i] + ice[i];
-                let mut best_k = None;
+                let h_ice = heights[i] + ic;
+                let mut best_ni = None;
                 let mut best_slope = 0.0f32;
-                for (k, &(ox, oy, dist, _)) in OFFSETS_8.iter().enumerate() {
-                    let nx = x as isize + ox;
-                    let ny = y as isize + oy;
-                    if !tileable && (nx < 0 || nx >= w as isize || ny < 0 || ny >= h as isize) {
-                        continue;
-                    }
-                    let (ux, uy) = hf.coord(nx, ny);
-                    let ni = uy * w + ux;
-                    let slope = (h_ice - (heights[ni] + ice[ni])) / (cell_m * dist);
-                    if slope > best_slope {
-                        best_slope = slope;
-                        best_k = Some(k);
+                for &(ox, oy, dist, _) in &OFFSETS_8 {
+                    if let Some(ni) = wrap_nb(x, y, ox, oy, w, h, tileable) {
+                        let nb_h = heights.get(ni).copied().unwrap_or(h_ice)
+                            + ice.get(ni).copied().unwrap_or(0.0);
+                        let slope = (h_ice - nb_h) / (cell_m * dist);
+                        if slope > best_slope {
+                            best_slope = slope;
+                            best_ni = Some(ni);
+                        }
                     }
                 }
-                if let Some(k) = best_k {
-                    let (ox, oy, _, _) = OFFSETS_8[k];
-                    let (ux, uy) = hf.coord(x as isize + ox, y as isize + oy);
-                    let ni = uy * w + ux;
+                if let Some(ni) = best_ni {
                     let flow_frac = (best_slope * 0.35).clamp(0.0, 0.35);
-                    let moved_ice = ice[i] * flow_frac;
+                    let moved_ice = ic * flow_frac;
                     ice_next[i] -= moved_ice;
-                    ice_next[ni] += moved_ice;
+                    if let Some(dst) = ice_next.get_mut(ni) {
+                        *dst += moved_ice;
+                    }
 
                     let moved_deb = debris[i] * flow_frac;
                     debris[i] -= moved_deb;
-                    debris[ni] += moved_deb;
 
-                    // Glacial plucking & abrasion carves valley floors, spares razor arêtes
-                    let abrade = (ice[i] * 0.008 * best_slope.min(1.2) * strength).min(1.2);
+                    let abrade = (ic * 0.008 * best_slope.min(1.2) * strength).min(1.2);
                     let cut = hf.erode_cell(i, abrade);
                     hf.glacial[i] += cut;
-                    debris[ni] += cut * 0.85;
+                    if let Some(dst) = debris.get_mut(ni) {
+                        *dst += moved_deb + cut * 0.85;
+                    }
                 }
             }
         }
@@ -958,38 +939,42 @@ pub fn apply_coastal_erosion(hf: &mut HeightField, cfg: CoastalErosionConfig) {
 
     let chamfer_dist = |dist: &mut [f32]| {
         for y in 0..h {
+            let row_start = y * w;
             for x in 0..w {
-                let i = y * w + x;
+                let i = row_start + x;
                 let mut d = dist[i];
                 if x > 0 {
                     d = d.min(dist[i - 1] + cell_m);
                 }
                 if y > 0 {
-                    d = d.min(dist[i - w] + cell_m);
+                    let up = i - w;
+                    d = d.min(dist[up] + cell_m);
                     if x > 0 {
-                        d = d.min(dist[i - w - 1] + diag_m);
+                        d = d.min(dist[up - 1] + diag_m);
                     }
                     if x + 1 < w {
-                        d = d.min(dist[i - w + 1] + diag_m);
+                        d = d.min(dist[up + 1] + diag_m);
                     }
                 }
                 dist[i] = d;
             }
         }
         for y in (0..h).rev() {
+            let row_start = y * w;
             for x in (0..w).rev() {
-                let i = y * w + x;
+                let i = row_start + x;
                 let mut d = dist[i];
                 if x + 1 < w {
                     d = d.min(dist[i + 1] + cell_m);
                 }
                 if y + 1 < h {
-                    d = d.min(dist[i + w] + cell_m);
+                    let dn = i + w;
+                    d = d.min(dist[dn] + cell_m);
                     if x > 0 {
-                        d = d.min(dist[i + w - 1] + diag_m);
+                        d = d.min(dist[dn - 1] + diag_m);
                     }
                     if x + 1 < w {
-                        d = d.min(dist[i + w + 1] + diag_m);
+                        d = d.min(dist[dn + 1] + diag_m);
                     }
                 }
                 dist[i] = d;
@@ -999,14 +984,14 @@ pub fn apply_coastal_erosion(hf: &mut HeightField, cfg: CoastalErosionConfig) {
 
     for _ in 0..iters {
         let heights = hf.combined_heights();
-        for (i, &z) in heights.iter().enumerate() {
+        for ((&z, sd), ld) in heights.iter().zip(&mut sea_dist).zip(&mut land_dist) {
             let finite_z = if z.is_finite() { z } else { sl };
             if finite_z <= sl {
-                sea_dist[i] = 0.0;
-                land_dist[i] = reach_m * 2.0;
+                *sd = 0.0;
+                *ld = reach_m * 2.0;
             } else {
-                sea_dist[i] = reach_m * 2.0;
-                land_dist[i] = 0.0;
+                *sd = reach_m * 2.0;
+                *ld = 0.0;
             }
         }
         chamfer_dist(&mut sea_dist);
@@ -1016,29 +1001,35 @@ pub fn apply_coastal_erosion(hf: &mut HeightField, cfg: CoastalErosionConfig) {
         delta_dep.fill(0.0);
 
         for y in 1..h - 1 {
+            let ru = &heights[(y - 1) * w..y * w];
+            let rc = &heights[y * w..(y + 1) * w];
+            let rd = &heights[(y + 1) * w..(y + 2) * w];
+            let sd_row = &sea_dist[y * w..(y + 1) * w];
+            let ld_row = &land_dist[y * w..(y + 1) * w];
             for x in 1..w - 1 {
-                let i = y * w + x;
-                let z = heights[i];
+                let z = rc[x];
                 if !z.is_finite() {
                     continue;
                 }
-                let sd = sea_dist[i];
-                let ld = land_dist[i];
+                let sd = sd_row[x];
+                let ld = ld_row[x];
                 if sd > reach_m && ld > beach_w {
                     continue;
                 }
+                let i = y * w + x;
 
-                let gx = (heights[i + 1] - heights[i - 1]) / (2.0 * cell_m);
-                let gy = (heights[i + w] - heights[i - w]) / (2.0 * cell_m);
+                let gx = (rc[x + 1] - rc[x - 1]) / (2.0 * cell_m);
+                let gy = (rd[x] - ru[x]) / (2.0 * cell_m);
                 let tan_b = gx.hypot(gy);
 
-                // Find steepest seaward neighbor for nearshore sand transport
                 let mut sea_ni = i;
                 let mut min_z = z;
                 for &(ox, oy, _, _) in &OFFSETS_8 {
                     let ni = ((y as isize + oy) as usize) * w + ((x as isize + ox) as usize);
-                    if heights[ni] < min_z {
-                        min_z = heights[ni];
+                    if let Some(&nz) = heights.get(ni)
+                        && nz < min_z
+                    {
+                        min_z = nz;
                         sea_ni = ni;
                     }
                 }

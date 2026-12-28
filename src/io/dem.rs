@@ -654,6 +654,7 @@ pub fn load_dem_file(path: &Path, cfg: &DemImportConfig) -> Result<DemGrid, Stri
 }
 
 /// Bilinearly resamples a decoded [`DemGrid`] into `hf` with elevation scaling and blend mode.
+#[inline(never)]
 pub fn apply_dem_to_heightfield(hf: &mut HeightField, grid: &DemGrid, cfg: &DemImportConfig) {
     let sw = grid.width;
     let sh = grid.height;
@@ -735,6 +736,11 @@ pub fn apply_dem_to_heightfield(hf: &mut HeightField, grid: &DemGrid, cfg: &DemI
     }
 }
 
+#[inline(never)]
+fn read_dem_bytes(kind: &str, path: &Path) -> Result<Vec<u8>, String> {
+    std::fs::read(path).map_err(|e| format!("failed to read {kind} `{}`: {e}", path.display()))
+}
+
 /// Loads a real-world DEM file (`.png`, `.r16`, `.asc`) and resamples it directly into `hf`.
 pub fn import_dem_file(
     hf: &mut HeightField,
@@ -796,8 +802,7 @@ pub fn import_r16_file(
     path: &Path,
     cfg: &DemImportConfig,
 ) -> Result<DemGrid, String> {
-    let bytes = std::fs::read(path)
-        .map_err(|e| format!("failed to read `.r16` `{}`: {e}", path.display()))?;
+    let bytes = read_dem_bytes("`.r16`", path)?;
     import_r16_bytes(hf, &bytes, cfg)
 }
 
@@ -829,8 +834,7 @@ pub fn import_png_file(
     path: &Path,
     cfg: &DemImportConfig,
 ) -> Result<DemGrid, String> {
-    let bytes = std::fs::read(path)
-        .map_err(|e| format!("failed to read PNG `{}`: {e}", path.display()))?;
+    let bytes = read_dem_bytes("PNG", path)?;
     import_png_bytes(hf, &bytes, cfg)
 }
 
@@ -863,8 +867,7 @@ pub fn import_geotiff_file(
     cfg: &DemImportConfig,
     sync_world_scale: bool,
 ) -> Result<DemGrid, String> {
-    let bytes = std::fs::read(path)
-        .map_err(|e| format!("failed to read GeoTIFF `{}`: {e}", path.display()))?;
+    let bytes = read_dem_bytes("GeoTIFF", path)?;
     import_geotiff_bytes(hf, &bytes, cfg, sync_world_scale)
 }
 
