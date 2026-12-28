@@ -5170,6 +5170,379 @@ pub fn mask_alpine_zones(hf: &HeightField, cfg: AlpineZonesConfig) -> (MaskField
     (mask, field)
 }
 
+/// A topographically prominent summit extracted via 0D persistent homology (Descending Union-Find).
+#[derive(Debug, Clone, Copy)]
+pub struct ProminentPeak {
+    pub x_m: f32,
+    pub y_m: f32,
+    pub elev_m: f32,
+    /// Exact topographic prominence (`elev_m - key_col_m`) in meters.
+    pub prominence_m: f32,
+    /// Key col (highest connecting saddle to a taller summit) elevation in meters.
+    pub col_elev_m: f32,
+}
+
+/// Configuration for topological peak prominence extraction (`mask_prominence`).
+#[derive(Debug, Clone, Copy)]
+pub struct ProminenceConfig {
+    /// Minimum prominence in meters required for a summit to be retained (default `30.0`).
+    pub min_prominence_m: f32,
+    /// Maximum number of top prominent peaks reported in telemetry (default `16`).
+    pub top_k: usize,
+    /// Marker radius in meters for the output `[0, 1]` peak prominence mask (default `120.0`).
+    pub marker_radius_m: f32,
+}
+
+impl Default for ProminenceConfig {
+    fn default() -> Self {
+        Self {
+            min_prominence_m: 30.0,
+            top_k: 16,
+            marker_radius_m: 120.0,
+        }
+    }
+}
+
+/// Topological peak prominence field & Top-K prominent summit list.
+#[derive(Debug, Clone)]
+pub struct ProminenceField {
+    pub width: usize,
+    pub height: usize,
+    /// Per-cell prominence in meters (`> 0` strictly at local summit pixels).
+    pub prominence_m: Vec<f32>,
+    /// Top-K most prominent summits sorted descending by `prominence_m`.
+    pub top_peaks: Vec<ProminentPeak>,
+    /// Total number of summits exceeding `min_prominence_m`.
+    pub peak_count: usize,
+}
+
+#[inline]
+fn uf_find(parent: &mut [usize], mut u: usize) -> usize {
+    while parent[u] != u {
+        let p = parent[u];
+        parent[u] = parent[p];
+        u = p;
+    }
+    u
+}
+
+/// Extracts exact geographic topographic prominence (`summit_elev - key_col_elev`) for every local
+/// summit via exact 0D superlevel-set persistent homology (Elder-Rule Descending Union-Find).
+#[inline(never)]
+pub fn compute_prominence(hf: &HeightField, cfg: ProminenceConfig) -> ProminenceField {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    if w < 2 || h < 2 {
+        return ProminenceField {
+            width: w,
+            height: h,
+            prominence_m: vec![0.0; n],
+            top_peaks: Vec::new(),
+            peak_count: 0,
+        };
+    }
+
+    let cell_m = hf.cell_size_m().max(0.25);
+    let raw_h = hf.combined_heights();
+    let mut heights = Vec::with_capacity(n);
+    let mut h_min = f32::INFINITY;
+    for &z in &raw_h {
+        let v = if z.is_finite() { z } else { 0.0 };
+        if v < h_min {
+            h_min = v;
+        }
+        heights.push(v);
+    }
+
+    let mut order: Vec<usize> = (0..n).collect();
+    crate::parallel::sort_indices_by_f32_desc(&mut order, &heights);
+
+    let mut parent = vec![usize::MAX; n];
+    let mut highest_peak = vec![0usize; n];
+    let mut prom = vec![0.0f32; n];
+    let mut col_elev = vec![h_min; n];
+
+    const NB8: [(isize, isize); 8] = [
+        (-1, 0),
+        (1, 0),
+        (0, -1),
+        (0, 1),
+        (-1, -1),
+        (1, -1),
+        (-1, 1),
+        (1, 1),
+    ];
+    let wi = w as isize;
+    let hi = h as isize;
+
+    for &u in &order {
+        parent[u] = u;
+        highest_peak[u] = u;
+        let ux = (u % w) as isize;
+        let uy = (u / w) as isize;
+
+        let mut roots = [usize::MAX; 8];
+        let mut r_cnt = 0usize;
+        for &(ox, oy) in &NB8 {
+            let nx = ux + ox;
+            let ny = uy + oy;
+            if nx < 0 || nx >= wi || ny < 0 || ny >= hi {
+                continue;
+            }
+            let ni = (ny as usize) * w + (nx as usize);
+            if parent[ni] != usize::MAX {
+                let r = uf_find(&mut parent, ni);
+                if !roots[..r_cnt].contains(&r) {
+                    roots[r_cnt] = r;
+                    r_cnt += 1;
+                }
+            }
+        }
+
+        if r_cnt == 0 {
+            continue;
+        }
+
+        // Elder rule: highest-summit component survives; all younger components die at saddle `u`
+        let mut elder = roots[0];
+        let mut elder_pk = highest_peak[elder];
+        for &r in &roots[1..r_cnt] {
+            let pk = highest_peak[r];
+            if heights[pk] > heights[elder_pk]
+                || (heights[pk] == heights[elder_pk] && pk < elder_pk)
+            {
+                elder = r;
+                elder_pk = pk;
+            }
+        }
+
+        let zu = heights[u];
+        for &r in &roots[..r_cnt] {
+            if r != elder {
+                let pk = highest_peak[r];
+                prom[pk] = (heights[pk] - zu).max(0.0);
+                col_elev[pk] = zu;
+                parent[r] = elder;
+            }
+        }
+        parent[u] = elder;
+    }
+
+    // Global highest summit inherits full terrain relief as prominence
+    if let Some(&global_pk) = order.first() {
+        prom[global_pk] = (heights[global_pk] - h_min).max(0.0);
+        col_elev[global_pk] = h_min;
+    }
+
+    let min_p = cfg.min_prominence_m.max(0.0);
+    let mut peak_indices: Vec<usize> = (0..n).filter(|&i| prom[i] >= min_p && prom[i] > 1e-4).collect();
+    crate::parallel::sort_indices_by_f32_desc(&mut peak_indices, &prom);
+
+    let peak_count = peak_indices.len();
+    let keep = cfg.top_k.clamp(1, 128).min(peak_count);
+    let mut top_peaks = Vec::with_capacity(keep);
+    for &pi in peak_indices.iter().take(keep) {
+        top_peaks.push(ProminentPeak {
+            x_m: (pi % w) as f32 * cell_m,
+            y_m: (pi / w) as f32 * cell_m,
+            elev_m: heights[pi],
+            prominence_m: prom[pi],
+            col_elev_m: col_elev[pi],
+        });
+    }
+
+    ProminenceField {
+        width: w,
+        height: h,
+        prominence_m: prom,
+        top_peaks,
+        peak_count,
+    }
+}
+
+/// Procedural selector generating a `[0.0, 1.0]` peak-salience mask around prominent summits plus
+/// exact 0D persistent-homology [`ProminenceField`] telemetry.
+#[inline(never)]
+pub fn mask_prominence(hf: &HeightField, cfg: ProminenceConfig) -> (MaskField, ProminenceField) {
+    let field = compute_prominence(hf, cfg);
+    let w = field.width;
+    let h = field.height;
+    let cell_m = hf.cell_size_m().max(0.25);
+    let rad_m = cfg.marker_radius_m.max(cell_m);
+    let r_cells = (rad_m / cell_m).ceil() as isize;
+    let max_p = field
+        .top_peaks
+        .first()
+        .map(|p| p.prominence_m)
+        .unwrap_or(1.0)
+        .max(1e-3);
+
+    let mut values = vec![0.0f32; w * h];
+    for pk in &field.top_peaks {
+        let cx = (pk.x_m / cell_m).round() as isize;
+        let cy = (pk.y_m / cell_m).round() as isize;
+        let amp = (pk.prominence_m / max_p).clamp(0.0, 1.0);
+        let y0 = (cy - r_cells).max(0) as usize;
+        let y1 = (cy + r_cells).min(h as isize - 1) as usize;
+        let x0 = (cx - r_cells).max(0) as usize;
+        let x1 = (cx + r_cells).min(w as isize - 1) as usize;
+        for y in y0..=y1 {
+            let dy = (y as isize - cy) as f32 * cell_m;
+            let row_off = y * w;
+            for x in x0..=x1 {
+                let dx = (x as isize - cx) as f32 * cell_m;
+                let u = (dx.hypot(dy) / rad_m).clamp(0.0, 1.0);
+                let fall = (1.0 - u) * (1.0 - u);
+                let v = amp * fall;
+                if v > values[row_off + x] {
+                    values[row_off + x] = v;
+                }
+            }
+        }
+    }
+    let mask = MaskField {
+        width: w,
+        height: h,
+        values,
+    };
+    (mask, field)
+}
+
+/// Configuration for off-road vehicle / planetary rover physical traversability map (`mask_traversability`).
+#[derive(Debug, Clone, Copy)]
+pub struct TraversabilityConfig {
+    /// Maximum traversable slope angle in degrees (steeper slopes strictly blocked = `0.0`; default `25.0`).
+    pub max_slope_deg: f32,
+    /// Penalty weight in `[0.0, 1.0]` for broken boulder roughness (Sappington VRM; default `0.40`).
+    pub vrm_weight: f32,
+    /// Maximum fordable water depth in meters (deeper rivers/lakes/ocean strictly blocked = `0.0`; default `0.5`).
+    pub max_water_depth_m: f32,
+    /// Penalty weight in `[0.0, 1.0]` for wet/muddy shallow drainages (default `0.25`).
+    pub mud_weight: f32,
+}
+
+impl Default for TraversabilityConfig {
+    fn default() -> Self {
+        Self {
+            max_slope_deg: 25.0,
+            vrm_weight: 0.40,
+            max_water_depth_m: 0.50,
+            mud_weight: 0.25,
+        }
+    }
+}
+
+/// Physical vehicle/rover traversability cost map & mobility telemetry.
+#[derive(Debug, Clone)]
+pub struct TraversabilityField {
+    pub width: usize,
+    pub height: usize,
+    /// Normalized `[0.0, 1.0]` traversability index (`1.0` = flat dry highway, `0.0` = impassable).
+    pub mobility: Vec<f32>,
+    /// Percentage of cells with viable mobility (`>= 0.25`).
+    pub traversable_pct: f32,
+    /// Mean mobility across the entire terrain in `[0.0, 1.0]`.
+    pub mean_mobility: f32,
+    /// Percentage of cells blocked by ocean / deep lakes / unfordable rivers.
+    pub blocked_water_pct: f32,
+    /// Percentage of dry land cells blocked by slopes exceeding `max_slope_deg`.
+    pub blocked_slope_pct: f32,
+}
+
+/// Computes an off-road vehicle / planetary rover physical traversability map fusing slope limits,
+/// Sappington VRM broken-terrain roughness penalty, water fording limits, and mud drag.
+#[inline(never)]
+pub fn compute_traversability(hf: &HeightField, cfg: TraversabilityConfig) -> TraversabilityField {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    if w < 2 || h < 2 {
+        return TraversabilityField {
+            width: w,
+            height: h,
+            mobility: vec![0.0; n],
+            traversable_pct: 0.0,
+            mean_mobility: 0.0,
+            blocked_water_pct: 0.0,
+            blocked_slope_pct: 0.0,
+        };
+    }
+
+    let vrm_f = compute_vrm(hf, VrmConfig::default());
+    let heights = hf.combined_heights();
+    let sea = hf.scale.sea_level_m;
+    let max_slope = cfg.max_slope_deg.clamp(2.0, 80.0);
+    let vrm_w = cfg.vrm_weight.clamp(0.0, 1.0);
+    let max_water = cfg.max_water_depth_m.clamp(0.01, 50.0);
+    let mud_w = cfg.mud_weight.clamp(0.0, 1.0);
+
+    let mut mobility = vec![0.0f32; n];
+    let mut mob_sum = 0.0f64;
+    let mut trav_c = 0usize;
+    let mut water_c = 0usize;
+    let mut slope_c = 0usize;
+
+    for y in 0..h {
+        let row_off = y * w;
+        for x in 0..w {
+            let i = row_off + x;
+            let z = heights[i];
+            let wd = hf.lake[i].max(hf.river_depth[i]);
+            if !z.is_finite() || z <= sea || wd > max_water {
+                water_c += 1;
+                continue;
+            }
+            let s_deg = hf.slope_rad(x, y).to_degrees();
+            if s_deg >= max_slope {
+                slope_c += 1;
+                continue;
+            }
+            let ratio = (s_deg / max_slope).clamp(0.0, 1.0);
+            let slope_mob = (1.0 - ratio * ratio).clamp(0.0, 1.0);
+            let vrm_pen = (vrm_f.vrm[i] / 0.12).clamp(0.0, 1.0) * vrm_w;
+            let wet = ((wd / max_water).clamp(0.0, 1.0)
+                + (hf.flow[i].max(0.0).ln_1p() / 12.0).clamp(0.0, 1.0) * 0.35)
+                .clamp(0.0, 1.0);
+            let mud_pen = wet * mud_w;
+            let m = (slope_mob * (1.0 - vrm_pen).max(0.05) * (1.0 - mud_pen).max(0.15))
+                .clamp(0.0, 1.0);
+            mobility[i] = m;
+            mob_sum += m as f64;
+            if m >= 0.25 {
+                trav_c += 1;
+            }
+        }
+    }
+
+    let inv = 100.0 / n as f32;
+    TraversabilityField {
+        width: w,
+        height: h,
+        mobility,
+        traversable_pct: trav_c as f32 * inv,
+        mean_mobility: (mob_sum / n as f64) as f32,
+        blocked_water_pct: water_c as f32 * inv,
+        blocked_slope_pct: slope_c as f32 * inv,
+    }
+}
+
+/// Procedural selector computing a `[0.0, 1.0]` off-road vehicle / rover traversability mask plus
+/// full mobility & blockage telemetry.
+#[inline(never)]
+pub fn mask_traversability(
+    hf: &HeightField,
+    cfg: TraversabilityConfig,
+) -> (MaskField, TraversabilityField) {
+    let field = compute_traversability(hf, cfg);
+    let mask = MaskField {
+        width: field.width,
+        height: field.height,
+        values: field.mobility.clone(),
+    };
+    (mask, field)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7176,5 +7549,147 @@ mod tests {
         assert_eq!(f2.zones[52 * 65 + 32], 3, "SH shaded South flank at 2140m must be Alpine");
         assert_eq!(alp_mask.values[12 * 65 + 32], 0.0);
         assert_eq!(alp_mask.values[52 * 65 + 32], 1.0);
+    }
+
+    #[test]
+    fn prominence_exact_dual_peak_key_col_and_total_relief_via_union_find() {
+        let scale = WorldScale {
+            world_size_m: 1280.0,
+            max_elevation_m: 1200.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let mut hf = HeightField::new(65, 65, scale);
+        for y in 0..65 {
+            let dy = (y as f32 - 32.0).abs();
+            for x in 0..65 {
+                let d1 = (x as f32 - 18.0).abs();
+                let d2 = (x as f32 - 46.0).abs();
+                let crest = if x <= 18 {
+                    1000.0 - d1 * 25.0
+                } else if x <= 32 {
+                    1000.0 - (x as f32 - 18.0) * (500.0 / 14.0)
+                } else if x <= 46 {
+                    500.0 + (x as f32 - 32.0) * (250.0 / 14.0)
+                } else {
+                    750.0 - d2 * 25.0
+                };
+                let z = (crest - dy * 18.0).max(200.0);
+                let i = hf.idx(x, y);
+                hf.bedrock[i] = z;
+            }
+        }
+        let f = compute_prominence(
+            &hf,
+            ProminenceConfig {
+                min_prominence_m: 50.0,
+                top_k: 8,
+                marker_radius_m: 80.0,
+            },
+        );
+        assert_eq!(f.top_peaks.len(), 2, "must detect exact 2 peaks: {:?}", f.top_peaks);
+        assert!((f.top_peaks[0].elev_m - 1000.0).abs() < 0.1);
+        assert!(
+            (f.top_peaks[0].prominence_m - 800.0).abs() < 1.0,
+            "main peak prominence expected 800m, got {:.2}m",
+            f.top_peaks[0].prominence_m
+        );
+        assert!((f.top_peaks[1].elev_m - 750.0).abs() < 0.1);
+        assert!(
+            (f.top_peaks[1].prominence_m - 250.0).abs() < 1.0,
+            "secondary peak prominence expected 250.0m, got {:.2}m (col={:.2}m)",
+            f.top_peaks[1].prominence_m,
+            f.top_peaks[1].col_elev_m
+        );
+    }
+
+    #[test]
+    fn prominence_orders_multi_peak_terrain_and_builds_bounded_mask() {
+        let mut hf = HeightField::new(64, 64, WorldScale::default());
+        apply_ridged(&mut hf, FractalParams::default(), 2.2, 1800.0, BlendMode::Replace);
+        let (m, pf) = mask_prominence(&hf, ProminenceConfig::default());
+        assert_eq!(m.len(), 64 * 64);
+        let (lo, hi) = m.range();
+        assert!(lo >= 0.0 && hi <= 1.0001 && hi > 0.9);
+        assert!(!pf.top_peaks.is_empty());
+        for w in pf.top_peaks.windows(2) {
+            assert!(w[0].prominence_m >= w[1].prominence_m);
+        }
+    }
+
+    #[test]
+    fn traversability_is_one_on_dry_flat_zero_on_cliff_and_lake_and_penalizes_vrm() {
+        let scale = WorldScale {
+            world_size_m: 1280.0,
+            max_elevation_m: 1200.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let cfg = TraversabilityConfig {
+            max_slope_deg: 25.0,
+            vrm_weight: 0.45,
+            max_water_depth_m: 0.5,
+            mud_weight: 0.25,
+        };
+
+        let mut flat = HeightField::new(33, 33, scale);
+        flat.bedrock.fill(200.0);
+        let (m_flat, t_flat) = mask_traversability(&flat, cfg);
+        assert!((t_flat.mean_mobility - 1.0).abs() < 1e-3);
+        assert!((t_flat.traversable_pct - 100.0).abs() < 1e-3);
+        assert!((m_flat.values[16 * 33 + 16] - 1.0).abs() < 1e-3);
+
+        let mut cliff = HeightField::new(33, 33, scale);
+        for y in 0..33 {
+            for x in 0..33 {
+                let i = cliff.idx(x, y);
+                cliff.bedrock[i] = 100.0 + x as f32 * 40.0;
+            }
+        }
+        let t_cliff = compute_traversability(&cliff, cfg);
+        assert_eq!(t_cliff.mean_mobility, 0.0);
+        assert!((t_cliff.blocked_slope_pct - 100.0).abs() < 1e-3);
+
+        let mut lake = flat.clone();
+        lake.lake.fill(4.0);
+        let t_lake = compute_traversability(&lake, cfg);
+        assert_eq!(t_lake.mean_mobility, 0.0);
+        assert!((t_lake.blocked_water_pct - 100.0).abs() < 1e-3);
+
+        let mut smooth_ramp = HeightField::new(49, 49, scale);
+        let mut rough_field = HeightField::new(49, 49, scale);
+        for y in 0..49 {
+            for x in 0..49 {
+                let i = smooth_ramp.idx(x, y);
+                smooth_ramp.bedrock[i] = 200.0 + x as f32 * 4.0;
+                rough_field.bedrock[i] = 200.0
+                    + 9.5 * (x as f32 * 1.1).sin() * (y as f32 * 1.1).cos()
+                    + 6.5 * (x as f32 * 0.8 - y as f32 * 1.3).cos();
+            }
+        }
+        let t_sm = compute_traversability(&smooth_ramp, cfg);
+        let t_rg = compute_traversability(&rough_field, cfg);
+        assert!(
+            t_rg.mean_mobility < t_sm.mean_mobility - 0.05,
+            "high-VRM broken terrain ({:.3}) must be less traversable than smooth ramp ({:.3})",
+            t_rg.mean_mobility,
+            t_sm.mean_mobility
+        );
+    }
+
+    #[test]
+    fn traversability_reports_consistent_water_and_slope_blockage_stats() {
+        let mut hf = HeightField::new(48, 48, WorldScale::default());
+        apply_ridged(&mut hf, FractalParams::default(), 2.2, 1600.0, BlendMode::Replace);
+        for y in 32..48 {
+            for x in 0..48 {
+                let i = hf.idx(x, y);
+                hf.bedrock[i] = -20.0;
+            }
+        }
+        let t = compute_traversability(&hf, TraversabilityConfig::default());
+        assert!(t.blocked_water_pct > 25.0);
+        assert!(t.blocked_slope_pct > 5.0);
+        assert!(t.traversable_pct + t.blocked_water_pct + t.blocked_slope_pct <= 105.0);
     }
 }

@@ -17,9 +17,9 @@ use crate::gpu::{
     ComputeBackend, GpuErosionOp, active_device_info, erode_fused_sequence,
 };
 use crate::hydrology::{
-    AlluvialFanConfig, HydrologyConfig, HydrologyResult, RiverDeltaConfig, RiverMeanderConfig,
-    apply_alluvial_fan, apply_plunge_pools_standalone, apply_river_delta, apply_river_meander,
-    solve_hydrology,
+    AlluvialFanConfig, BraidedRiverConfig, HydrologyConfig, HydrologyResult, RiverDeltaConfig,
+    RiverMeanderConfig, apply_alluvial_fan, apply_braided_river, apply_plunge_pools_standalone,
+    apply_river_delta, apply_river_meander, solve_hydrology,
 };
 use crate::io::dem::{
     DemFormat, DemImportConfig, import_dem_file, import_esri_asc_file, import_geotiff_file,
@@ -40,16 +40,17 @@ use crate::mask::{
     FloodField, FloodMode, GeomorphonConfig, HillshadeConfig, HillshadeField, HillshadeMode,
     InsolationConfig, InsolationField, LandslideConfig, MaskCombineOp, MaskRegister,
     MultiViewshedConfig, MultiViewshedField, MultiViewshedMode, OpennessConfig, OpennessField,
-    OpennessMode, RusleConfig, RusleField, SnowDriftConfig, SolarSeason, SpiConfig, SpiField,
-    StreamDistanceConfig, StreamDistanceField, SuitabilityConfig, SuitabilityField, SvfConfig,
-    SvfField, TpiConfig, TpiField, TpiMode, TwiConfig, TwiField, ViewshedConfig, VrmConfig,
-    VrmField, WildfireConfig, WildfireField, WindExposureConfig, WindExposureField,
-    apply_hardness_mask, mask_alpine_zones, mask_aspect, mask_avalanche, mask_blur, mask_cavity,
-    mask_combine, mask_curvature, mask_curvature_zt, mask_distance_to_stream, mask_flood,
-    mask_flow, mask_height, mask_hillshade, mask_insolation_with_config, mask_landform,
-    mask_landslide, mask_openness, mask_slope, mask_snow_drift, mask_soil_erosion, mask_spi,
-    mask_suitability, mask_svf, mask_tpi, mask_twi, mask_viewshed, mask_viewshed_multi, mask_vrm,
-    mask_watershed, mask_wildfire, mask_wind_exposure,
+    OpennessMode, ProminenceConfig, ProminenceField, RusleConfig, RusleField, SnowDriftConfig,
+    SolarSeason, SpiConfig, SpiField, StreamDistanceConfig, StreamDistanceField, SuitabilityConfig,
+    SuitabilityField, SvfConfig, SvfField, TpiConfig, TpiField, TpiMode, TraversabilityConfig,
+    TraversabilityField, TwiConfig, TwiField, ViewshedConfig, VrmConfig, VrmField, WildfireConfig,
+    WildfireField, WindExposureConfig, WindExposureField, apply_hardness_mask, mask_alpine_zones,
+    mask_aspect, mask_avalanche, mask_blur, mask_cavity, mask_combine, mask_curvature,
+    mask_curvature_zt, mask_distance_to_stream, mask_flood, mask_flow, mask_height, mask_hillshade,
+    mask_insolation_with_config, mask_landform, mask_landslide, mask_openness, mask_prominence,
+    mask_slope, mask_snow_drift, mask_soil_erosion, mask_spi, mask_suitability, mask_svf, mask_tpi,
+    mask_traversability, mask_twi, mask_viewshed, mask_viewshed_multi, mask_vrm, mask_watershed,
+    mask_wildfire, mask_wind_exposure,
 };
 use crate::noise::FractalParams;
 use crate::tectonics::{
@@ -164,6 +165,10 @@ pub struct TerrainPackage {
     pub aspect: Option<AspectField>,
     /// Optional aspect-shifted vertical mountain life-zone belt (`mask_alpine_zones`) metrics.
     pub alpine_zones: Option<AlpineZonesField>,
+    /// Optional 0D persistent-homology topological peak prominence (`mask_prominence`) telemetry.
+    pub prominence: Option<ProminenceField>,
+    /// Optional off-road vehicle / planetary rover traversability (`mask_traversability`) metrics.
+    pub traversability: Option<TraversabilityField>,
     /// Terrain-routed viscous basalt lava flows (`lava_flow`) telemetry.
     pub lava_flows: Vec<LavaFlowResult>,
     pub theme: BiomeTheme,
@@ -611,6 +616,8 @@ pub fn execute_pipeline(
     let mut vrm: Option<VrmField> = None;
     let mut aspect: Option<AspectField> = None;
     let mut alpine_zones: Option<AlpineZonesField> = None;
+    let mut prominence: Option<ProminenceField> = None;
+    let mut traversability: Option<TraversabilityField> = None;
     let mut lava_flows: Vec<LavaFlowResult> = Vec::new();
     let mut used_gpu = false;
     let mut stage_timings_ms = Vec::new();
@@ -771,6 +778,7 @@ pub fn execute_pipeline(
                 | "fault_scarp"
                 | "contour_terraces"
                 | "alluvial_fan"
+                | "braided_river"
                 | "fjord_carve"
                 | "coastal_erosion"
                 | "glacial_carve"
@@ -1216,6 +1224,31 @@ pub fn execute_pipeline(
                 let (m, zfield) = mask_alpine_zones(&hf, cfg);
                 masks.insert(out_name, m);
                 alpine_zones = Some(zfield);
+            }
+            "mask_prominence" => {
+                let out_name = arg_out(&st.args, "peaks_mask");
+                let d = ProminenceConfig::default();
+                let cfg = ProminenceConfig {
+                    min_prominence_m: get_f32(&st.args, "min_prominence", d.min_prominence_m),
+                    top_k: get_usize(&st.args, "top_k", d.top_k),
+                    marker_radius_m: get_f32(&st.args, "radius", d.marker_radius_m),
+                };
+                let (m, pfield) = mask_prominence(&hf, cfg);
+                masks.insert(out_name, m);
+                prominence = Some(pfield);
+            }
+            "mask_traversability" => {
+                let out_name = arg_out(&st.args, "trav_mask");
+                let d = TraversabilityConfig::default();
+                let cfg = TraversabilityConfig {
+                    max_slope_deg: get_f32(&st.args, "max_slope", d.max_slope_deg),
+                    vrm_weight: get_f32(&st.args, "vrm_weight", d.vrm_weight),
+                    max_water_depth_m: get_f32(&st.args, "max_water", d.max_water_depth_m),
+                    mud_weight: get_f32(&st.args, "mud_weight", d.mud_weight),
+                };
+                let (m, tfield) = mask_traversability(&hf, cfg);
+                masks.insert(out_name, m);
+                traversability = Some(tfield);
             }
             "mask_combine" => {
                 let a_name = req_arg(&st.args, "a", "mask_combine")?;
@@ -1923,6 +1956,21 @@ pub fn execute_pipeline(
                 };
                 apply_alluvial_fan(&mut hf, cfg);
             }
+            "braided_river" => {
+                let d = BraidedRiverConfig::default();
+                let cfg = BraidedRiverConfig {
+                    x0: get_f32(&st.args, "x0", d.x0),
+                    y0: get_f32(&st.args, "y0", d.y0),
+                    x1: get_f32(&st.args, "x1", d.x1),
+                    y1: get_f32(&st.args, "y1", d.y1),
+                    width_m: get_f32(&st.args, "width", d.width_m),
+                    strands: get_u32(&st.args, "strands", d.strands),
+                    depth_m: get_f32(&st.args, "depth", d.depth_m),
+                    bar_height_m: get_f32(&st.args, "bar_height", d.bar_height_m),
+                    seed: stage_seed,
+                };
+                apply_braided_river(&mut hf, cfg);
+            }
             "fjord_carve" => {
                 let d = FjordCarveConfig::default();
                 let cfg = FjordCarveConfig {
@@ -2003,6 +2051,8 @@ pub fn execute_pipeline(
         vrm,
         aspect,
         alpine_zones,
+        prominence,
+        traversability,
         lava_flows,
         theme,
         backend_name: format!("{} ({})", dev.name, dev.backend),
@@ -2193,6 +2243,8 @@ pub fn inspect_pipeline(pipeline: &Pipeline, res_override: Option<usize>) -> Pip
             "mask_vrm" => Some("vrm_mask"),
             "mask_aspect" => Some("aspect_mask"),
             "mask_alpine_zones" => Some("zone_mask"),
+            "mask_prominence" => Some("peaks_mask"),
+            "mask_traversability" => Some("trav_mask"),
             _ => None,
         };
         if let Some(def_out) = default_mask_out {
@@ -2653,5 +2705,26 @@ world res=48 size=1280 max_h=900 sea=0 seed=101
         assert_eq!(r1.field.bedrock, r2.field.bedrock);
         assert_eq!(r1.field.sediment, r2.field.sediment);
         assert_ne!(r1.field.bedrock, r3.field.bedrock);
+    }
+
+    #[test]
+    fn dsl_90_op_pipeline_combines_braided_river_prominence_and_traversability() {
+        let dsl = "\
+world res=64 size=1920 max_h=1600 sea=0 seed=90
+| ridged freq=1.4 oct=4 amp=450 mode=replace
+| normalize min=40 max=480
+| braided_river x0=0.0 y0=0.5 x1=1.0 y1=0.5 width=320 strands=5 depth=10 bar_height=4 seed=90
+| mask_prominence min_prominence=30 top_k=6 radius=100 out=peaks_mask
+| mask_traversability max_slope=25 vrm_weight=0.4 max_water=0.5 out=trav_mask
+| hydro fill_lakes=false carve=0
+| biome theme=alpine
+";
+        let pipe = parse_dsl(dsl).unwrap();
+        let rep = inspect_pipeline(&pipe, Some(64));
+        assert!(rep.masks_created.iter().any(|s| s == "peaks_mask"));
+        assert!(rep.masks_created.iter().any(|s| s == "trav_mask"));
+        let pkg = execute_pipeline(&pipe, ComputeBackend::Cpu, Some(64)).unwrap();
+        assert!(pkg.prominence.as_ref().is_some_and(|p| !p.top_peaks.is_empty()));
+        assert!(pkg.traversability.as_ref().is_some_and(|t| t.mean_mobility > 0.05 && t.blocked_water_pct > 1.0));
     }
 }

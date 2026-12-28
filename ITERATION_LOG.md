@@ -719,3 +719,18 @@
   - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
   - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**208/208**（166 单元测试 + 42 集成测试）全绿！
   - 双档 `release-lite` 体积：`lite` = **864.9 KiB (`885,616 B`, `<= 880 KiB`)**、`full` = **2.29 MiB (`2,404,400 B`, 仅增 `+16 B`, `<= 2.64 MiB`)**。
+
+## `v3.5.31` — 正式达成 90 DSL 算子里程碑 & 216/216 全绿：山峰突起度 (`mask_prominence`)、辫状河 (`braided_river`) & 越野通行性 (`mask_traversability`)
+- **0D 持久同调拓扑山峰突起度提取 ([`src/mask.rs`](./src/mask.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs), [`src/wasm_api.rs`](./src/wasm_api.rs))**：
+  - 新增第 88 个 DSL 算子 `mask_prominence`（`ProminentPeak`、`ProminenceConfig`、`ProminenceField`、`compute_prominence`、`mask_prominence`）：基于高程降序 Elder-Rule 并查集（0D Superlevel-Set Persistent Homology）精确计算每座局地山峰的地理突起度 `elev_m - key_col_m`（主峰取全地形总起伏），输出 Top-K 显著山峰列表 `(x_m, y_m, elev_m, prominence_m)` 与 `[0, 1]` 山峰显著度遮罩，透传至 `wasm_api::generate_and_eval_json`。
+  - 解析验证：双峰地形（主峰 `1000 m`、次峰 `750 m`、关键鞍部 `500 m`、基面 `200 m`）精确检出次峰突起度 `250.0 m`（误差 `< 1.0 m`）与主峰突起度 `800.0 m`。
+- **多股辫状砾石河谷地貌算子 ([`src/hydrology.rs`](./src/hydrology.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs))**：
+  - 新增第 89 个 DSL 算子 `braided_river`（`BraidedRiverConfig`、`apply_braided_river`）：在宽谷砾石滩内交织刻蚀多股分合游荡浅水道（写入 `hf.river_depth` 与 `hf.flow`）并沉积纺锤状砾石心滩（写入 `hf.sediment`），支持 `mask=<name>` 局部调制。
+- **越野车辆/火星车全域物理通行性地图 ([`src/mask.rs`](./src/mask.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs), [`src/wasm_api.rs`](./src/wasm_api.rs))**：
+  - 新增第 90 个 DSL 算子 `mask_traversability`（`TraversabilityConfig`、`TraversabilityField`、`compute_traversability`、`mask_traversability`）：融合坡度上限 `max_slope`、Sappington VRM 破碎乱石惩罚、涉水深度阻断与泥泞阻力，输出 `[0, 1]` 物理通行性代价地图并将 `traversable_pct`/`mean_mobility`/`blocked_water_pct`/`blocked_slope_pct` 透传至 `wasm_api`；MCP `strath_list` 精确暴露 **90 个 DSL 算子**（正式达成 90 算子里程碑！）。
+  - 解析验证：平坦干燥平地通行性 `1.000`，`45°` 陡崖与深水湖底严格为 `0.0`，高 VRM 乱石区通行性显著低于同坡度光滑路面。
+- **全栈三目标验证、安全审计与 90 算子 / 216 测试里程碑**：
+  - `#![forbid(unsafe_code)]`：`0` `unsafe`、`0` 生产 `.unwrap()/.expect()`。
+  - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
+  - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**216/216**（173 单元测试 + 43 集成测试）全绿！
+  - 双档 `release-lite` 体积：`lite` = **881.0 KiB (`902,176 B`, `<= 885 KiB`)**、`full` = **2.31 MiB (`2,420,944 B`, `<= 2.64 MiB`)**。

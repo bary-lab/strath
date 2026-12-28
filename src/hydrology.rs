@@ -1573,6 +1573,199 @@ pub fn apply_alluvial_fan(hf: &mut HeightField, cfg: AlluvialFanConfig) {
     }
 }
 
+/// Configuration for multi-strand braided gravel riverbed geomorphology (`braided_river`).
+#[derive(Debug, Clone, Copy)]
+pub struct BraidedRiverConfig {
+    /// Start X (`0..=1` normalized UV or meters if `> 1.0`; default `0.0`).
+    pub x0: f32,
+    /// Start Y (`0..=1` normalized UV or meters if `> 1.0`; default `0.5`).
+    pub y0: f32,
+    /// End X (`0..=1` normalized UV or meters if `> 1.0`; default `1.0`).
+    pub x1: f32,
+    /// End Y (`0..=1` normalized UV or meters if `> 1.0`; default `0.5`).
+    pub y1: f32,
+    /// Total gravel braidplain corridor width in meters (default `320.0`).
+    pub width_m: f32,
+    /// Number of intertwining shallow braided channels (`2..=16`, default `5`).
+    pub strands: u32,
+    /// Channel incision depth below braidplain datum in meters (default `10.0`).
+    pub depth_m: f32,
+    /// Mid-channel spindle gravel bar height in meters (default `4.0`).
+    pub bar_height_m: f32,
+    pub seed: u32,
+}
+
+impl Default for BraidedRiverConfig {
+    fn default() -> Self {
+        Self {
+            x0: 0.0,
+            y0: 0.5,
+            x1: 1.0,
+            y1: 0.5,
+            width_m: 320.0,
+            strands: 5,
+            depth_m: 10.0,
+            bar_height_m: 4.0,
+            seed: 42,
+        }
+    }
+}
+
+/// Sculpts a wide Alaskan / New Zealand braided gravel riverbed: levels a broad alluvial
+/// braidplain, weaves multiple splitting & rejoining shallow water strands (`hf.river_depth`),
+/// and deposits spindle-shaped mid-channel gravel bars into `hf.sediment`.
+#[inline(never)]
+pub fn apply_braided_river(hf: &mut HeightField, cfg: BraidedRiverConfig) {
+    let w = hf.width;
+    let h = hf.height;
+    if w < 3 || h < 3 || !cfg.width_m.is_finite() || cfg.width_m <= 1.0 {
+        return;
+    }
+
+    let world = hf.scale.world_size_m.max(1.0);
+    let cell_m = hf.cell_size_m().max(0.25);
+    let to_m = |v: f32| -> f32 {
+        if (0.0..=1.0).contains(&v) {
+            v * world
+        } else {
+            v
+        }
+    };
+    let ax = to_m(cfg.x0);
+    let ay = to_m(cfg.y0);
+    let bx = to_m(cfg.x1);
+    let by = to_m(cfg.y1);
+    let dx = bx - ax;
+    let dy = by - ay;
+    let seg_len = dx.hypot(dy);
+    if seg_len < cell_m {
+        return;
+    }
+    let tx = dx / seg_len;
+    let ty = dy / seg_len;
+    let nx = -ty;
+    let ny = tx;
+
+    let half_w = (cfg.width_m * 0.5).clamp(cell_m * 2.0, world * 0.48);
+    let outer_w = half_w * 1.25;
+    let n_strands = cfg.strands.clamp(2, 16) as usize;
+    let depth = cfg.depth_m.clamp(0.5, 120.0);
+    let bar_h = cfg.bar_height_m.clamp(0.0, 40.0);
+    let strand_hw = (half_w / (n_strands as f32 * 1.55)).max(cell_m * 0.75);
+
+    // Precompute deterministic weaving parameters for each braided strand
+    let mut s_params: Vec<[f32; 5]> = Vec::with_capacity(n_strands);
+    for s in 0..n_strands {
+        let mut hsh = (s as u32)
+            .wrapping_mul(747_796_405)
+            .wrapping_add(cfg.seed.wrapping_mul(2_891_336_453));
+        let mut nxt = || -> f32 {
+            hsh = (hsh ^ (hsh >> 15)).wrapping_mul(2_246_822_519);
+            hsh ^= hsh >> 13;
+            (hsh & 0xFFFF) as f32 / 65_535.0
+        };
+        let base_off = (((s as f32 + 0.5) / n_strands as f32) * 2.0 - 1.0) * half_w * 0.52;
+        let amp1 = half_w * (0.24 + 0.24 * nxt());
+        let freq1 = 2.0 + 2.5 * nxt();
+        let ph1 = nxt() * std::f32::consts::TAU;
+        let ph2 = nxt() * std::f32::consts::TAU;
+        s_params.push([base_off, amp1, freq1, ph1, ph2]);
+    }
+
+    // Sample smooth longitudinal datum along centerline
+    let n_prof = 64usize;
+    let mut axis_z = Vec::with_capacity(n_prof + 1);
+    let inv_cell = 1.0 / cell_m;
+    for k in 0..=n_prof {
+        let t = k as f32 / n_prof as f32;
+        let gx = ((ax + dx * t) * inv_cell).clamp(0.0, (w - 1) as f32);
+        let gy = ((ay + dy * t) * inv_cell).clamp(0.0, (h - 1) as f32);
+        let (z, _, _) = hf.sample_height_and_grad(gx, gy);
+        axis_z.push(if z.is_finite() { z } else { 0.0 });
+    }
+    let sample_axis = |t: f32| -> f32 {
+        let f = t.clamp(0.0, 1.0) * n_prof as f32;
+        let i0 = (f.floor() as usize).min(n_prof);
+        let i1 = (i0 + 1).min(n_prof);
+        let a = f - i0 as f32;
+        axis_z[i0] * (1.0 - a) + axis_z[i1] * a
+    };
+
+    let heights = hf.combined_heights();
+    let pi = std::f32::consts::PI;
+
+    for y in 0..h {
+        let py = y as f32 * cell_m;
+        let row_off = y * w;
+        for x in 0..w {
+            let px = x as f32 * cell_m;
+            let rx = px - ax;
+            let ry = py - ay;
+            let along = rx * tx + ry * ty;
+            let t = along / seg_len;
+            if !(-0.05..=1.05).contains(&t) {
+                continue;
+            }
+            let perp = rx * nx + ry * ny;
+            let ap = perp.abs();
+            if ap >= outer_w {
+                continue;
+            }
+
+            let bank_t = ((ap - half_w * 0.78) / (outer_w - half_w * 0.78).max(1e-3)).clamp(0.0, 1.0);
+            let env = 1.0 - bank_t * bank_t * (3.0 - 2.0 * bank_t);
+            if env <= 1e-4 {
+                continue;
+            }
+
+            let tc = t.clamp(0.0, 1.0);
+            let mut min_d = f32::INFINITY;
+            for &[base_off, amp1, freq1, ph1, ph2] in &s_params {
+                let c_pos = (base_off
+                    + amp1 * (freq1 * pi * tc + ph1).sin()
+                    + amp1 * 0.42 * (freq1 * 1.85 * pi * tc + ph2).sin())
+                .clamp(-half_w * 0.82, half_w * 0.82);
+                let d = (perp - c_pos).abs();
+                if d < min_d {
+                    min_d = d;
+                }
+            }
+
+            let datum = sample_axis(tc);
+            let (target_z, is_wet, water_d) = if min_d < strand_hw {
+                let u = min_d / strand_hw;
+                let ch_d = depth * (1.0 - u * u);
+                (datum - ch_d, true, (ch_d * 0.65).max(0.4))
+            } else {
+                // Spindle gravel bar between adjacent strands
+                let bar_u = ((min_d - strand_hw) / (strand_hw * 1.4).max(1.0)).clamp(0.0, 1.0);
+                let bar_bump = bar_h * bar_u * (1.0 - 0.5 * bar_u) * env;
+                (datum + bar_bump, false, 0.0)
+            };
+
+            let i = row_off + x;
+            let z = heights[i];
+            let new_z = z + (target_z - z) * env;
+            let dz = new_z - z;
+            if dz >= 0.0 {
+                hf.sediment[i] += dz;
+                hf.deposition[i] += dz;
+                hf.hardness[i] = (hf.hardness[i] - 0.14 * env).clamp(0.10, 1.0);
+            } else {
+                let cut = -dz;
+                let take_sed = hf.sediment[i].min(cut);
+                hf.sediment[i] -= take_sed;
+                hf.bedrock[i] -= cut - take_sed;
+                hf.wear[i] += cut;
+            }
+            if is_wet && env > 0.35 {
+                hf.river_depth[i] = hf.river_depth[i].max(water_d * env);
+                hf.flow[i] = hf.flow[i].max(260.0 * env);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1982,5 +2175,58 @@ mod tests {
             arc_max = arc_max.max(s);
         }
         assert!(arc_max - arc_min > 2.5, "braided rills should modulate fan arc: {arc_min:.2}..{arc_max:.2}");
+    }
+
+    #[test]
+    fn braided_river_weaves_multi_strand_channels_and_gravel_bars_deterministically() {
+        let scale = WorldScale {
+            world_size_m: 1600.0, // 81x81 => cell_m = 20m
+            max_elevation_m: 800.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let mut a = HeightField::new(81, 81, scale);
+        for y in 0..81 {
+            for x in 0..81 {
+                let i = a.idx(x, y);
+                a.bedrock[i] = 200.0 - x as f32 * 0.5;
+            }
+        }
+        let mut b = a.clone();
+        let cfg = BraidedRiverConfig {
+            x0: 0.0,
+            y0: 0.5,
+            x1: 1.0,
+            y1: 0.5,
+            width_m: 420.0,
+            strands: 5,
+            depth_m: 10.0,
+            bar_height_m: 4.0,
+            seed: 42,
+        };
+        apply_braided_river(&mut a, cfg);
+        apply_braided_river(&mut b, cfg);
+
+        assert_eq!(a.count_non_finite(), 0);
+        assert_eq!(a.bedrock, b.bedrock);
+        assert_eq!(a.sediment, b.sediment);
+        assert_eq!(a.river_depth, b.river_depth);
+
+        // Across mid-corridor cross-section x = 40 (datum = 180m): verify multiple wet channel strands AND raised gravel bars
+        let mut wet_cells = 0usize;
+        let mut bar_cells = 0usize;
+        for y in 26..=54 {
+            let i = a.idx(40, y);
+            if a.river_depth[i] > 1.0 {
+                wet_cells += 1;
+            }
+            if a.sediment[i] > 0.8 && a.elevation(40, y) > 180.5 {
+                bar_cells += 1;
+            }
+        }
+        assert!(wet_cells >= 6, "braided river must carve wet strands, got {wet_cells}");
+        assert!(bar_cells >= 3, "braided river must deposit gravel bars between strands, got {bar_cells}");
+        // Far outside braidplain stays untouched
+        assert!((a.elevation(40, 4) - 180.0).abs() < 1e-4);
     }
 }

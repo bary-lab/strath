@@ -200,6 +200,33 @@ pub fn generate_and_eval_json(
         ),
         None => "null".to_string(),
     };
+    let prom_json = match &pkg.prominence {
+        Some(p) => {
+            let pks: Vec<String> = p
+                .top_peaks
+                .iter()
+                .map(|pk| {
+                    format!(
+                        "{{\"x_m\":{:.1},\"y_m\":{:.1},\"elev_m\":{:.2},\"prominence_m\":{:.2}}}",
+                        pk.x_m, pk.y_m, pk.elev_m, pk.prominence_m
+                    )
+                })
+                .collect();
+            format!(
+                "{{\"peak_count\":{},\"top_peaks\":[{}]}}",
+                p.peak_count,
+                pks.join(",")
+            )
+        }
+        None => "null".to_string(),
+    };
+    let trav_json = match &pkg.traversability {
+        Some(t) => format!(
+            "{{\"traversable_pct\":{:.2},\"mean_mobility\":{:.4},\"blocked_water_pct\":{:.2},\"blocked_slope_pct\":{:.2}}}",
+            t.traversable_pct, t.mean_mobility, t.blocked_water_pct, t.blocked_slope_pct
+        ),
+        None => "null".to_string(),
+    };
     let lava_json: Vec<String> = pkg
         .lava_flows
         .iter()
@@ -292,6 +319,8 @@ pub fn generate_and_eval_json(
             "  \"vrm\": {},\n",
             "  \"aspect\": {},\n",
             "  \"alpine_zones\": {},\n",
+            "  \"prominence\": {},\n",
+            "  \"traversability\": {},\n",
             "  \"lava_flows\": [{}],\n",
             "  \"eval\": {}\n",
             "}}"
@@ -330,6 +359,8 @@ pub fn generate_and_eval_json(
         vrm_json,
         aspect_json,
         alpine_json,
+        prom_json,
+        trav_json,
         lava_json.join(","),
         eval.to_json()
     ))
@@ -1100,5 +1131,28 @@ world res=64 size=2048 max_h=2800 sea=0 seed=87
             .and_then(JsonVal::as_array)
             .expect("elevation_m array");
         assert!(elev[0].as_f64().unwrap_or(0.0) < -20.0, "fjord must carve below sea level");
+    }
+
+    #[test]
+    fn wasm_api_supports_prominence_braided_river_and_traversability() {
+        let dsl = "\
+world res=64 size=1920 max_h=1600 sea=0 seed=90
+| ridged freq=1.4 oct=4 amp=450 mode=replace
+| normalize min=40 max=480
+| braided_river x0=0.0 y0=0.5 x1=1.0 y1=0.5 width=320 strands=5 depth=10 bar_height=4 seed=90
+| mask_prominence min_prominence=30 top_k=6 radius=100 out=peaks_mask
+| mask_traversability max_slope=25 vrm_weight=0.4 max_water=0.5 out=trav_mask
+| hydro fill_lakes=false carve=0
+| biome theme=alpine
+";
+        let out = generate_and_eval_json(dsl, 64, None).unwrap();
+        let parsed = parse_json(&out).unwrap();
+        let pr = parsed.get("prominence").expect("prominence telemetry must exist");
+        let pks = pr.get("top_peaks").and_then(JsonVal::as_array).expect("top_peaks array");
+        assert!(!pks.is_empty());
+        assert!(pks[0].get("prominence_m").and_then(JsonVal::as_f64).unwrap_or(0.0) > 100.0);
+        let tr = parsed.get("traversability").expect("traversability telemetry must exist");
+        assert!(tr.get("traversable_pct").and_then(JsonVal::as_f64).unwrap_or(0.0) > 5.0);
+        assert!(tr.get("blocked_water_pct").and_then(JsonVal::as_f64).unwrap_or(0.0) > 1.0);
     }
 }

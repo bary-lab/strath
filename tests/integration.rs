@@ -3120,7 +3120,7 @@ fn v3530_87_ops_alpine_zones_alluvial_fan_and_fjord_carve_cli() {
         .get("dsl_ops")
         .and_then(|v| v.as_array())
         .expect("dsl_ops must be a JSON array");
-    assert_eq!(ops.len(), 87, "strath v3.5.30 must expose exact 87 DSL operators");
+    assert!(ops.len() >= 87, "strath must expose >= 87 DSL operators");
     assert!(ops.iter().any(|o| o.as_str() == Some("mask_alpine_zones")));
     assert!(ops.iter().any(|o| o.as_str() == Some("alluvial_fan")));
     assert!(ops.iter().any(|o| o.as_str() == Some("fjord_carve")));
@@ -3167,6 +3167,84 @@ world res=64 size=2048 max_h=2800 sea=0 seed=87
         String::from_utf8_lossy(&build.stderr)
     );
     assert!(out_dir.join("masks/alpine_belts.png").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v3531_90_ops_milestone_prominence_braided_river_and_traversability_cli() {
+    let bin = env!("CARGO_BIN_EXE_strath");
+    let dir = std::env::temp_dir().join("strath_integration_v3531_90ops_milestone");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Verify MCP `strath_list` advertises the exact 90-DSL-operator milestone
+    let mut srv = strath::mcp::McpServer::new();
+    let list_resp = srv
+        .handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"strath_list","arguments":{}}}"#)
+        .unwrap();
+    let outer = parse_json(&list_resp).unwrap();
+    let text = outer
+        .get("result")
+        .and_then(|r| r.get("content"))
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|x| x.get("text"))
+        .and_then(|t| t.as_str())
+        .unwrap();
+    let inner = parse_json(text).unwrap();
+    let ops = inner
+        .get("dsl_ops")
+        .and_then(|v| v.as_array())
+        .expect("dsl_ops must be a JSON array");
+    assert_eq!(ops.len(), 90, "strath v3.5.31 must expose exact 90 DSL operators");
+    assert!(ops.iter().any(|o| o.as_str() == Some("mask_prominence")));
+    assert!(ops.iter().any(|o| o.as_str() == Some("braided_river")));
+    assert!(ops.iter().any(|o| o.as_str() == Some("mask_traversability")));
+
+    // 2. End-to-end CLI inspect + build with braided_river + mask_prominence + mask_traversability
+    let dsl_path = dir.join("alaska_rover_90ops.strath");
+    let dsl = "\
+world res=64 size=1920 max_h=1600 sea=0 seed=90
+| ridged freq=1.5 oct=4 amp=1300 mode=replace
+| braided_river x0=0.0 y0=0.5 x1=1.0 y1=0.5 width=320 strands=5 depth=10 bar_height=4 seed=90
+| mask_prominence min_prominence=30 top_k=6 radius=100 out=peaks_mask
+| mask_traversability max_slope=25 vrm_weight=0.4 max_water=0.5 out=trav_mask
+| hydro fill_lakes=false carve=0
+| biome theme=alpine
+";
+    std::fs::write(&dsl_path, dsl).unwrap();
+
+    let insp = Command::new(bin)
+        .args(["inspect", dsl_path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(insp.status.success());
+    let insp_txt = String::from_utf8_lossy(&insp.stdout);
+    assert!(insp_txt.contains("\"peaks_mask\"") && insp_txt.contains("\"trav_mask\""));
+
+    let out_dir = dir.join("out");
+    let build = Command::new(bin)
+        .args([
+            "build",
+            "--dsl",
+            dsl_path.to_str().unwrap(),
+            "--res",
+            "64",
+            "--cpu",
+            "--export-masks",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "v3.5.31 build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    assert!(out_dir.join("masks/peaks_mask.png").exists());
+    assert!(out_dir.join("masks/trav_mask.png").exists());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
