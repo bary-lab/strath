@@ -27,9 +27,9 @@ use crate::level::{
     apply_stamp_plateau, route_road,
 };
 use crate::mask::{
-    CurvatureMode, MaskCombineOp, MaskRegister, SnowDriftConfig, apply_hardness_mask, mask_blur,
-    mask_cavity, mask_combine, mask_curvature, mask_flow, mask_height, mask_insolation,
-    mask_slope, mask_snow_drift, mask_watershed,
+    CurvatureMode, MaskCombineOp, MaskRegister, SnowDriftConfig, ViewshedConfig,
+    apply_hardness_mask, mask_blur, mask_cavity, mask_combine, mask_curvature, mask_flow,
+    mask_height, mask_insolation, mask_slope, mask_snow_drift, mask_viewshed, mask_watershed,
 };
 use crate::noise::FractalParams;
 use crate::tectonics::{
@@ -674,6 +674,24 @@ pub fn execute_pipeline(
                     drift_strength: get_f32(&st.args, "drift", d.drift_strength),
                 };
                 masks.insert(out_name, mask_snow_drift(&hf, cfg));
+            }
+            "mask_viewshed" => {
+                let out_name = st
+                    .args
+                    .get("out")
+                    .cloned()
+                    .unwrap_or_else(|| "viewshed".to_string());
+                let d = ViewshedConfig::default();
+                let cfg = ViewshedConfig {
+                    observer_uv: [
+                        get_f32(&st.args, "x", d.observer_uv[0]),
+                        get_f32(&st.args, "y", d.observer_uv[1]),
+                    ],
+                    observer_height_m: get_f32(&st.args, "height", d.observer_height_m),
+                    target_height_m: get_f32(&st.args, "target_h", d.target_height_m),
+                    radius_m: get_f32(&st.args, "radius", d.radius_m),
+                };
+                masks.insert(out_name, mask_viewshed(&hf, cfg));
             }
             "mask_combine" => {
                 let a_name = st
@@ -1393,6 +1411,12 @@ pub fn inspect_pipeline(pipeline: &Pipeline, res_override: Option<usize>) -> Pip
             }
             "mask_snow_drift" => {
                 let n = st.args.get("out").cloned().unwrap_or_else(|| "snow_depth".into());
+                if !masks_created.contains(&n) {
+                    masks_created.push(n);
+                }
+            }
+            "mask_viewshed" => {
+                let n = st.args.get("out").cloned().unwrap_or_else(|| "viewshed".into());
                 if !masks_created.contains(&n) {
                     masks_created.push(n);
                 }

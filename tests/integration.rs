@@ -967,3 +967,73 @@ world res=64 size=2048 max_h=2200 sea=0 seed=55
     .unwrap();
     assert!(diff.contains("\"cut_volume_m3\""));
 }
+
+#[test]
+fn v356_viewshed_dsl_mask_and_multi_seed_variants_batch_cli() {
+    let bin = env!("CARGO_BIN_EXE_strath");
+    let dir = std::env::temp_dir().join("strath_integration_v356_vis_variants");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. DSL `mask_viewshed` + `--variants 3` batch generation into `variant_0..2/` + `batch_manifest.json`
+    let dsl_path = dir.join("watchtower.strath");
+    let dsl = "\
+world res=64 size=2048 max_h=1200 sea=0 seed=100
+| ridged freq=1.8 oct=5 sharp=2.1 amp=850 mode=replace
+| mask_viewshed x=0.5 y=0.5 height=25 radius=3000 out=vis_mask
+| hydro fill_lakes=false
+| biome theme=alpine
+";
+    std::fs::write(&dsl_path, dsl).unwrap();
+
+    let out_dir = dir.join("batch");
+    let res = Command::new(bin)
+        .args([
+            "build",
+            "--dsl",
+            dsl_path.to_str().unwrap(),
+            "--res",
+            "64",
+            "--cpu",
+            "--variants",
+            "3",
+            "--export-masks",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "v3.5.6 build --variants 3 failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+
+    for vi in 0..3 {
+        let vdir = out_dir.join(format!("variant_{vi}"));
+        assert!(vdir.join("height16.png").exists(), "missing variant_{vi}/height16.png");
+        assert!(vdir.join("eval_report.json").exists(), "missing variant_{vi}/eval_report.json");
+        assert!(vdir.join("masks/vis_mask.png").exists(), "missing variant_{vi}/masks/vis_mask.png");
+    }
+
+    let manifest_text = std::fs::read_to_string(out_dir.join("batch_manifest.json")).unwrap();
+    let parsed = parse_json(&manifest_text).expect("batch_manifest.json must be valid JSON");
+    assert_eq!(parsed.get("variants").and_then(|v| v.as_f64()), Some(3.0));
+    assert_eq!(parsed.get("base_seed").and_then(|v| v.as_f64()), Some(100.0));
+    assert!(manifest_text.contains("\"seed\": 100"));
+    assert!(manifest_text.contains("\"seed\": 101"));
+    assert!(manifest_text.contains("\"seed\": 102"));
+
+    // Invalid `--variants 0` or `--variants 64` rejected cleanly without panic
+    for bad_n in ["0", "64"] {
+        let bad = Command::new(bin)
+            .args(["build", "--preset", "alpine", "--res", "64", "--variants", bad_n])
+            .output()
+            .unwrap();
+        assert!(!bad.status.success());
+        let stderr = String::from_utf8_lossy(&bad.stderr);
+        assert!(!stderr.contains("panicked") && stderr.contains("error:"));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

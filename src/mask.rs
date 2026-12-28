@@ -863,6 +863,171 @@ pub fn mask_snow_drift(hf: &HeightField, cfg: SnowDriftConfig) -> MaskField {
     }
 }
 
+/// Configuration for 3D terrain viewshed / line-of-sight visibility analysis (`mask_viewshed`).
+#[derive(Debug, Clone, Copy)]
+pub struct ViewshedConfig {
+    /// Observer position in normalized `[0, 1] × [0, 1]` UV coordinates.
+    pub observer_uv: [f32; 2],
+    /// Observer tower / eye height above local ground elevation in meters (`> 0`).
+    pub observer_height_m: f32,
+    /// Optional target height offset above ground in meters (default `0.0`).
+    pub target_height_m: f32,
+    /// Maximum line-of-sight range in meters (`<= 0` = unlimited across entire world).
+    pub radius_m: f32,
+}
+
+impl Default for ViewshedConfig {
+    fn default() -> Self {
+        Self {
+            observer_uv: [0.5, 0.5],
+            observer_height_m: 25.0,
+            target_height_m: 0.0,
+            radius_m: 3000.0,
+        }
+    }
+}
+
+/// Exact 3D line-of-sight viewshed field with visible area telemetry.
+#[derive(Debug, Clone)]
+pub struct ViewshedField {
+    pub width: usize,
+    pub height: usize,
+    /// Binary line-of-sight visibility per cell (`1.0` = visible, `0.0` = occluded or out of range).
+    pub visibility: Vec<f32>,
+    pub visible_cells: usize,
+    pub tested_cells: usize,
+    /// Total visible surface footprint in square kilometers.
+    pub visible_area_km2: f64,
+    /// Percentage of in-range cells visible from the observer (`0.0..=100.0`).
+    pub visible_pct: f32,
+}
+
+/// Computes exact 3D terrain viewshed / line-of-sight visibility from an observer located at
+/// `cfg.observer_uv` elevated by `cfg.observer_height_m` meters above local ground.
+pub fn compute_viewshed(hf: &HeightField, cfg: ViewshedConfig) -> ViewshedField {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    if w < 2 || h < 2 {
+        return ViewshedField {
+            width: w,
+            height: h,
+            visibility: vec![0.0; n],
+            visible_cells: 0,
+            tested_cells: 0,
+            visible_area_km2: 0.0,
+            visible_pct: 0.0,
+        };
+    }
+
+    let heights = hf.combined_heights();
+    let cell_m = hf.cell_size_m().max(0.25);
+    let ox = cfg.observer_uv[0].clamp(0.0, 1.0) * (w - 1) as f32;
+    let oy = cfg.observer_uv[1].clamp(0.0, 1.0) * (h - 1) as f32;
+    let obs_z = hf.sample_height_and_grad(ox, oy).0 + cfg.observer_height_m.max(0.05);
+    let target_off = cfg.target_height_m.max(0.0);
+    let max_r = if cfg.radius_m > 0.0 {
+        cfg.radius_m
+    } else {
+        f32::INFINITY
+    };
+
+    let sample_h = |fx: f32, fy: f32| -> f32 {
+        let cx = fx.clamp(0.0, (w - 1) as f32);
+        let cy = fy.clamp(0.0, (h - 1) as f32);
+        let x0 = (cx.floor() as usize).min(w - 1);
+        let y0 = (cy.floor() as usize).min(h - 1);
+        let x1 = (x0 + 1).min(w - 1);
+        let y1 = (y0 + 1).min(h - 1);
+        let tx = cx - x0 as f32;
+        let ty = cy - y0 as f32;
+        let h00 = heights[y0 * w + x0];
+        let h10 = heights[y0 * w + x1];
+        let h01 = heights[y1 * w + x0];
+        let h11 = heights[y1 * w + x1];
+        h00 * (1.0 - tx) * (1.0 - ty)
+            + h10 * tx * (1.0 - ty)
+            + h01 * (1.0 - tx) * ty
+            + h11 * tx * ty
+    };
+
+    // Pack (vis_bit, in_range_bit) per cell in parallel rows
+    let mut flags = vec![0u8; n];
+    par_for_each_row_mut(&mut flags, w, |y, row| {
+        let dy = y as f32 - oy;
+        for (x, dst) in row.iter_mut().enumerate() {
+            let dx = x as f32 - ox;
+            let dist_cells = dx.hypot(dy);
+            let dist_m = dist_cells * cell_m;
+            if dist_m > max_r {
+                *dst = 0;
+                continue;
+            }
+            if dist_cells < 0.75 {
+                *dst = 3; // in-range + visible
+                continue;
+            }
+            let target_z = heights[y * w + x] + target_off;
+            let target_slope = (target_z - obs_z) / dist_m;
+            // March at 0.5-cell resolution from observer toward target, checking exact horizon clearance
+            let steps = (dist_cells * 2.0).ceil() as usize;
+            let mut visible = true;
+            for k in 1..steps {
+                let t = k as f32 / steps as f32;
+                let ray_z = obs_z + target_slope * (dist_m * t);
+                let terrain_z = sample_h(ox + dx * t, oy + dy * t);
+                if terrain_z > ray_z + 1e-3 {
+                    visible = false;
+                    break;
+                }
+            }
+            *dst = if visible { 3 } else { 1 };
+        }
+    });
+
+    let mut visibility = Vec::with_capacity(n);
+    let mut visible_cells = 0usize;
+    let mut tested_cells = 0usize;
+    for f in flags {
+        if f & 1 != 0 {
+            tested_cells += 1;
+        }
+        if f & 2 != 0 {
+            visible_cells += 1;
+            visibility.push(1.0);
+        } else {
+            visibility.push(0.0);
+        }
+    }
+    let cell_area_km2 = ((cell_m as f64) * (cell_m as f64)) / 1_000_000.0;
+    let visible_area_km2 = visible_cells as f64 * cell_area_km2;
+    let visible_pct = if tested_cells > 0 {
+        (visible_cells as f32 * 100.0) / tested_cells as f32
+    } else {
+        0.0
+    };
+
+    ViewshedField {
+        width: w,
+        height: h,
+        visibility,
+        visible_cells,
+        tested_cells,
+        visible_area_km2,
+        visible_pct,
+    }
+}
+
+/// Procedural selector computing a `[0.0, 1.0]` 3D line-of-sight viewshed mask from an observer.
+pub fn mask_viewshed(hf: &HeightField, cfg: ViewshedConfig) -> MaskField {
+    let field = compute_viewshed(hf, cfg);
+    MaskField {
+        width: field.width,
+        height: field.height,
+        values: field.visibility,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1030,5 +1195,85 @@ mod tests {
         let m = mask_snow_drift(&hf, cfg);
         let (lo, hi) = m.range();
         assert!(lo >= 0.0 && hi <= 1.0 && hi > 0.99);
+    }
+
+    #[test]
+    fn viewshed_wall_blocks_geometric_shadow_and_tall_tower_restores_los() {
+        // Flat plane (z = 100m, 65x65, 640m x 640m => cell = 10m) with a 60m-tall E-W wall at y = 32
+        let mut hf = HeightField::new(
+            65,
+            65,
+            WorldScale {
+                world_size_m: 640.0,
+                max_elevation_m: 400.0,
+                sea_level_m: 0.0,
+                tileable: false,
+            },
+        );
+        hf.bedrock.fill(100.0);
+        for x in 0..65 {
+            let i = hf.idx(x, 32);
+            hf.bedrock[i] = 160.0;
+        }
+
+        // Low observer at y = 16 (height = 10m => obs_z = 110m < 160m wall)
+        let low = compute_viewshed(
+            &hf,
+            ViewshedConfig {
+                observer_uv: [0.5, 0.25],
+                observer_height_m: 10.0,
+                target_height_m: 0.0,
+                radius_m: 2000.0,
+            },
+        );
+        assert!(low.visible_area_km2 > 0.15 && low.visible_pct > 40.0 && low.visible_pct < 60.0);
+
+        // 100% of cells in front of the wall (y < 32) must be visible
+        for y in 0..32 {
+            for x in 0..65 {
+                assert_eq!(
+                    low.visibility[y * 65 + x],
+                    1.0,
+                    "cell ({x},{y}) in front of wall must be visible"
+                );
+            }
+        }
+        // 100% of cells strictly behind the wall (y >= 34) must be occluded
+        for y in 34..65 {
+            for x in 0..65 {
+                assert_eq!(
+                    low.visibility[y * 65 + x],
+                    0.0,
+                    "cell ({x},{y}) behind blocking wall must be occluded"
+                );
+            }
+        }
+
+        // Raising observer tower to height = 200m (obs_z = 300m >> 160m wall) restores LOS over the wall!
+        let high = compute_viewshed(
+            &hf,
+            ViewshedConfig {
+                observer_uv: [0.5, 0.25],
+                observer_height_m: 200.0,
+                target_height_m: 0.0,
+                radius_m: 2000.0,
+            },
+        );
+        assert!(
+            high.visible_pct > low.visible_pct + 20.0,
+            "tall tower ({:.1}%) must see far more terrain than low observer ({:.1}%)",
+            high.visible_pct,
+            low.visible_pct
+        );
+        // Far cells behind wall (y >= 46, geometric clearance > 190m > 160m wall) must be 100% visible
+        for y in 46..65 {
+            for x in 10..55 {
+                assert_eq!(
+                    high.visibility[y * 65 + x],
+                    1.0,
+                    "far cell ({x},{y}) must become visible from 200m tower"
+                );
+            }
+        }
     }
 }

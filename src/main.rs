@@ -49,7 +49,7 @@ fn print_usage() {
             "               [--lighting <golden_hour|noon|alpenglow|overcast>] [--sun-az <deg>] [--sun-el <deg>]\n",
             "               [--fog <0..2>] [--clouds <0..1>] [--export-all] [--export-masks] [--textured-glb]\n",
             "               [--volumetric-mesh] [--volumetric-render] [--contours <m>] [--export-roads]\n",
-            "               [--export-asc] [--html] [--lod-error <m>]\n",
+            "               [--export-asc] [--variants <1..32>] [--html] [--lod-error <m>]\n",
             "  strath tile  [--preset <name> | --dsl <file>] [--res <N>] [--seed <S>] [--cpu]\n",
             "               [--grid <GxG>] [--lods <1..4>] [--out <dir>] [--lod-error <m>] [--no-glb]\n",
             "  strath eval    [--preset <name> | --dsl <file>] [--res <N>] [--seed <S>] [--cpu] [--autofix]\n",
@@ -304,6 +304,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
             "--fog",
             "--clouds",
             "--contours",
+            "--variants",
         ],
         &[
             "--cpu",
@@ -358,14 +359,46 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     {
         return Err("`--contours` interval must be > 0".into());
     }
+    let variants = parsed.parse_usize("--variants", 1, 1, 32)?;
 
-    let dsl_src = load_dsl(&parsed, res)?;
-    let pipe = parse_dsl(&dsl_src).map_err(|e| format!("DSL parse error: {e}"))?;
+    let base_dsl_src = load_dsl(&parsed, res)?;
+    let base_pipe = parse_dsl(&base_dsl_src).map_err(|e| format!("DSL parse error: {e}"))?;
+    let base_seed = match parsed.parse_u32_opt("--seed")? {
+        Some(s) => s,
+        None => base_pipe
+            .stages
+            .first()
+            .filter(|s| s.op == "world")
+            .and_then(|s| s.args.get("seed"))
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(42),
+    };
 
     let pref = if use_cpu {
         ComputeBackend::Cpu
     } else {
         ComputeBackend::Auto
+    };
+
+    let mut manifest_entries: Vec<String> = Vec::with_capacity(variants);
+    for vi in 0..variants {
+    let cur_seed = base_seed.wrapping_add(vi as u32);
+    let (dsl_src, pipe) = if variants == 1 {
+        (base_dsl_src.clone(), base_pipe.clone())
+    } else if parsed.str_opt("--dsl").is_none() {
+        let preset = parsed.str_opt("--preset").unwrap_or("alpine");
+        let s = preset_dsl(preset, res, Some(cur_seed))
+            .ok_or_else(|| format!("unknown preset `{preset}`"))?;
+        let p = parse_dsl(&s).map_err(|e| format!("DSL parse error: {e}"))?;
+        (s, p)
+    } else {
+        let mut p = base_pipe.clone();
+        if let Some(first) = p.stages.first_mut()
+            && first.op == "world"
+        {
+            first.args.insert("seed".into(), cur_seed.to_string());
+        }
+        (base_dsl_src.clone(), p)
     };
     let mut pkg = execute_pipeline(&pipe, pref, Some(res))
         .map_err(|e| format!("pipeline execution error: {e}"))?;
@@ -376,7 +409,12 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         evaluate_terrain(&pkg.field)
     };
 
-    let dir = Path::new(out_dir);
+    let variant_dir = if variants == 1 {
+        std::path::PathBuf::from(out_dir)
+    } else {
+        Path::new(out_dir).join(format!("variant_{vi}"))
+    };
+    let dir = variant_dir.as_path();
     std::fs::create_dir_all(dir).map_err(|e| io_err("create directory", dir, e))?;
 
     let p_h16 = dir.join("height16.png");
@@ -610,9 +648,10 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
 
     let (lo, hi) = pkg.field.elevation_range();
     println!(
-        "[strath] built {}x{} theme={} backend={} gpu={} sim={:.1}ms elev=[{:.1}m..{:.1}m] score={}/100 rivers={} wf={} lakes={} scatter={}{}{}",
+        "[strath] built {}x{} seed={} theme={} backend={} gpu={} sim={:.1}ms elev=[{:.1}m..{:.1}m] score={}/100 rivers={} wf={} lakes={} scatter={}{}{}",
         pkg.field.width,
         pkg.field.height,
+        cur_seed,
         pkg.theme.name(),
         pkg.backend_name,
         pkg.used_gpu,
@@ -627,6 +666,33 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         mesh_summary,
         render_summary
     );
+    manifest_entries.push(format!(
+        "    {{\"variant\": {}, \"dir\": \"variant_{}\", \"seed\": {}, \"elevation_m\": [{:.2}, {:.2}], \"rivers\": {}, \"waterfalls\": {}, \"eval_score\": {}, \"walkable_ratio\": {:.4}}}",
+        vi,
+        vi,
+        cur_seed,
+        lo,
+        hi,
+        pkg.hydrology.rivers.len(),
+        pkg.hydrology.waterfalls.len(),
+        report.score,
+        report.walkable_ratio
+    ));
+    }
+
+    if variants > 1 {
+        let root_dir = Path::new(out_dir);
+        std::fs::create_dir_all(root_dir).map_err(|e| io_err("create directory", root_dir, e))?;
+        let manifest = format!(
+            "{{\n  \"variants\": {},\n  \"base_seed\": {},\n  \"resolution\": {},\n  \"items\": [\n{}\n  ]\n}}\n",
+            variants,
+            base_seed,
+            res,
+            manifest_entries.join(",\n")
+        );
+        let p_man = root_dir.join("batch_manifest.json");
+        std::fs::write(&p_man, manifest).map_err(|e| io_err("write", &p_man, e))?;
+    }
     Ok(())
 }
 

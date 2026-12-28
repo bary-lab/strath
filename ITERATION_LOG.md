@@ -382,3 +382,15 @@
   - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
   - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**88/88**（72 单元测试 + 16 集成测试）全绿。
   - 双档 `release-lite` 体积：`lite` = **767.4 KiB (`785,808 B`, `<= 855 KB`)**、`full` = **2.21 MiB (`2,321,360 B`, `<= 2.58 MiB`)**。
+
+## `v3.5.6` — 3D 地形通视域求解器 (`mask_viewshed`) 与多种子世界批生成 (`--variants N`)
+- **3D 地形通视域 / 视线可达性求解器 ([`src/mask.rs`](./src/mask.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs))**：
+  - 新增 `compute_viewshed` 与 DSL 第 45 个算子 `mask_viewshed(x=0.5, y=0.5, height=25, radius=3000, out=vis_mask)`：基于并行 0.5 栅格步长精确双线性视线追踪计算 `[0, 1]` 3D 地形通视遮罩，并同步统计可见面积（$\text{km}^2$）与可见率（`%`）。
+  - 新增阻挡墙解析几何单元测试严格校验墙前 100% 可见、墙后几何阴影区 100% 遮挡、抬高观测塔后远端视线 100% 恢复。
+- **多种子世界批生成 CLI ([`src/main.rs`](./src/main.rs))**：
+  - 为 `strath build` 新增 `--variants N`（`1..=32`）参数：自动按 `seed..seed+N-1` 确定性批量生成 `variant_0..N/` 子目录资产，并输出跨种子汇总清单 `batch_manifest.json`（含各变体高程区间、河道数、瀑布数、评估分与可通行率），非法值（如 `0` / `64`）零 Panic 清晰报错。
+- **全栈三目标验证、安全审计与体积核验**：
+  - `#![forbid(unsafe_code)]`：`0` `unsafe`、`0` 生产 `.unwrap()/.expect()`。
+  - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
+  - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**90/90**（73 单元测试 + 17 集成测试）全绿。
+  - 双档 `release-lite` 体积：`lite` = **783.5 KiB (`802,352 B`, `<= 870 KB`)**、`full` = **2.21 MiB (`2,321,392 B`, `<= 2.60 MiB`)**。
