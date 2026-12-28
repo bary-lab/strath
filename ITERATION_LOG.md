@@ -542,3 +542,16 @@
   - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
   - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**136/136**（108 单元测试 + 28 集成测试）全绿！
   - 双档 `release-lite` 体积：`lite` = **864.9 KiB (`885,664 B`, `+0 B` 零增长，严格 `<= 875 KiB` & `<= 900 KB`)**、`full` = **2.31 MiB (`2,421,104 B`, `<= 2.64 MiB`)**。
+
+## `v3.5.18` — $2^6 = 64$ 算子 + 140+ 双模式测试双里程碑：USDA/FAO RUSLE (`mask_soil_erosion`) & 非对称风成沙丘 (`sand_dunes`)
+- **USDA/FAO 修正通用土壤流失方程 RUSLE ([`src/mask.rs`](./src/mask.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs), [`src/wasm_api.rs`](./src/wasm_api.rs))**：
+  - 新增第 63 个 DSL 算子 `mask_soil_erosion`（`RusleConfig`、`RusleField`、`compute_rusle`、`mask_soil_erosion`）：复用 `compute_twi` 的 Priority-Flood + MFD 上游汇水面积 $a$ 计算 Moore & Burch (1986) 坡长坡度因子 $LS = (a/22.13)^{0.4}(\sin\beta/0.0896)^{1.3}$ 与年土壤流失量 $A = R K LS C P$（$\text{t}\cdot\text{ha}^{-1}\cdot\text{yr}^{-1}$），透传 `rusle: {mean_loss_t_ha_yr, max_loss_t_ha_yr, severe_erosion_pct}` 至 `wasm_api`。
+  - 解析单元测试验证均匀倾斜平面 $A$ 与解析公式误差 `< 2%`、严格随 $R, K, C, P$ 线性成比例（误差 `< 1e-4`）、陡坡远大于缓坡、平地及淹没水域流失为 `0`。
+- **非对称风成新月/横向沙丘地貌算子 ([`src/tectonics.rs`](./src/tectonics.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs))**：
+  - 新增第 64 个 DSL 算子 `sand_dunes`（`SandDunesConfig`、`apply_sand_dunes`）：沿主导风向生成平缓迎风坡（stoss）与陡峭背风滑落面（slip face）、新月形侧翼弯曲并沉积至松散沙层（`sediment`），无缝支持 `mask=<name>` 局部调制，MCP `strath_list` 精确暴露 **$2^6 = 64$ 个 DSL 算子**。
+  - 解析单元测试验证背风滑落面坡度严格大于迎风坡（`> 1.8×`）且风向反转 `180°` 后滑落面方向精确翻转。
+- **全栈三目标验证、安全审计与双档体积核验**：
+  - `#![forbid(unsafe_code)]`：`0` `unsafe`、`0` 生产 `.unwrap()/.expect()`。
+  - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
+  - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**141/141**（112 单元测试 + 29 集成测试）全绿，正式达成 **$2^6 = 64$ 算子 + 140+ 双模式测试双里程碑**！
+  - 双档 `release-lite` 体积：`lite` = **864.9 KiB (`885,696 B`, 仅增 `+32 B`, 严格 `<= 885 KiB` & `<= 900 KB`)**、`full` = **2.31 MiB (`2,421,136 B`, 仅增 `+32 B`, `<= 2.64 MiB`)**。

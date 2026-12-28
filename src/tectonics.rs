@@ -1265,6 +1265,125 @@ pub fn apply_karst_dissolve(hf: &mut HeightField, cfg: KarstConfig) {
     }
 }
 
+/// Configuration for Asymmetric Aeolian Barchan / Transverse Sand Dunes (`sand_dunes`).
+#[derive(Debug, Clone, Copy)]
+pub struct SandDunesConfig {
+    /// Meteorological direction wind blows **FROM** in degrees (`270°` = West wind pushing dunes East `+X`).
+    pub azimuth_deg: f32,
+    /// Crest-to-crest dune wavelength in meters (default `180.0`).
+    pub wavelength_m: f32,
+    /// Maximum dune crest height in meters (default `28.0`).
+    pub height_m: f32,
+    /// Crest asymmetry fraction in `[0.55, 0.90]` (`0.72` = 72% gentle windward stoss + 28% steep leeward slip face).
+    pub asymmetry: f32,
+    /// Barchan crescentic horn curvature & lateral modulation in `[0.0, 1.0]` (`0.0` = transverse, `0.45` = barchanoid).
+    pub barchan: f32,
+    /// Deterministic ridge sinuosity seed (default `42`).
+    pub seed: u32,
+}
+
+impl Default for SandDunesConfig {
+    fn default() -> Self {
+        Self {
+            azimuth_deg: 270.0,
+            wavelength_m: 180.0,
+            height_m: 28.0,
+            asymmetry: 0.72,
+            barchan: 0.45,
+            seed: 42,
+        }
+    }
+}
+
+/// Sculpts asymmetric aeolian barchan & transverse sand dunes aligned with prevailing wind `azimuth_deg`:
+/// gentle windward stoss slopes rising to sharp crests followed by steep angle-of-repose leeward
+/// slip faces, depositing loose wind-blown sand into the terrain `sediment` layer.
+pub fn apply_sand_dunes(hf: &mut HeightField, cfg: SandDunesConfig) {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    if w < 3 || h < 3 || cfg.height_m <= 0.0 {
+        return;
+    }
+
+    let world = hf.scale.world_size_m.max(1.0);
+    let cell_m = hf.cell_size_m().max(0.25);
+    let wl = cfg.wavelength_m.clamp(cell_m * 4.0, world * 2.0);
+    let dh = cfg.height_m.clamp(0.1, 400.0);
+    let asym = cfg.asymmetry.clamp(0.55, 0.90);
+    let barchan = cfg.barchan.clamp(0.0, 1.0);
+    let sea = hf.scale.sea_level_m;
+
+    // Wind travel vector `w_to` (downwind direction): West wind (270°) pushes sand toward +X East (1, 0)
+    let az_rad = cfg.azimuth_deg.to_radians();
+    let w_to_x = -az_rad.sin();
+    let w_to_y = az_rad.cos();
+    let w_cr_x = az_rad.cos();
+    let w_cr_y = az_rad.sin();
+
+    let cx = world * 0.5;
+    let cy = world * 0.5;
+    let phase_off = ((cfg.seed.wrapping_mul(1664525) & 0xFFFF) as f32) / 65536.0;
+    let ripple_p = FractalParams {
+        freq: 2.2,
+        octaves: 3,
+        lacunarity: 2.05,
+        gain: 0.48,
+        seed: cfg.seed.wrapping_add(733),
+        tileable: hf.scale.tileable,
+    };
+
+    let mut sand_add = vec![0.0f32; n];
+    let inv_w = 1.0 / (w - 1).max(1) as f32;
+    let inv_h = 1.0 / (h - 1).max(1) as f32;
+
+    par_for_each_row_mut(&mut sand_add, w, |y, row| {
+        let wy = y as f32 * cell_m;
+        let vn = y as f32 * inv_h;
+        for (x, dst) in row.iter_mut().enumerate() {
+            let i = y * w + x;
+            let z = hf.bedrock[i] + hf.sediment[i];
+            if !z.is_finite() || z <= sea {
+                *dst = 0.0;
+                continue;
+            }
+            let wx = x as f32 * cell_m;
+            let dx = wx - cx;
+            let dy = wy - cy;
+            let u_m = dx * w_to_x + dy * w_to_y;
+            let v_m = dx * w_cr_x + dy * w_cr_y;
+
+            // Barchan crescentic horn bowing (center bows slightly upwind, horns sweep downwind)
+            let v_cell = v_m / (wl * 1.45);
+            let v_frac = (2.0 * (v_cell - v_cell.round())).abs().clamp(0.0, 1.0);
+            let bow = barchan * 0.34 * (1.0 - v_frac.powf(1.65));
+            let horn_env = 1.0 - 0.38 * barchan * (0.5 - 0.5 * (std::f32::consts::TAU * v_cell).cos());
+
+            // Subtle deterministic crest sinuosity preserving sharp asymmetric slip face
+            let sinuosity = fbm(x as f32 * inv_w, vn, ripple_p) * (0.10 + 0.14 * barchan);
+            let phi = (u_m / wl + bow + sinuosity + phase_off).rem_euclid(1.0);
+
+            // Asymmetric smooth dune cross-section:
+            // [0, asym) = gentle windward stoss slope; [asym, 1) = steep leeward slip face
+            let prof = if phi < asym {
+                let t = phi / asym;
+                0.5 - 0.5 * (std::f32::consts::PI * t).cos()
+            } else {
+                let t = (phi - asym) / (1.0 - asym).max(1e-4);
+                0.5 + 0.5 * (std::f32::consts::PI * t).cos()
+            };
+
+            *dst = dh * horn_env * prof;
+        }
+    });
+
+    for (i, &ds) in sand_add.iter().enumerate() {
+        if ds > 0.0 {
+            hf.deposit_cell(i, ds);
+        }
+    }
+}
+
 #[inline]
 pub fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
@@ -1450,6 +1569,74 @@ mod tests {
             "breached caldera must drain crater lake: breached={:.1} vs sealed={:.1}",
             fl_breached.total_volume_m3,
             fl_sealed.total_volume_m3
+        );
+    }
+
+    #[test]
+    fn sand_dunes_forms_steeper_leeward_slip_face_and_flips_on_wind_reversal() {
+        let scale = WorldScale {
+            world_size_m: 1280.0, // 129x129 => cell_m = 10m
+            max_elevation_m: 400.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let mut west_wind = HeightField::new(129, 129, scale);
+        west_wind.bedrock.fill(60.0);
+        let mut east_wind = west_wind.clone();
+
+        // West wind (270°) pushes sand East (+X): stoss faces West (+dh/dx), steep slip face faces East (-dh/dx)
+        apply_sand_dunes(
+            &mut west_wind,
+            SandDunesConfig {
+                azimuth_deg: 270.0,
+                wavelength_m: 200.0,
+                height_m: 28.0,
+                asymmetry: 0.72,
+                barchan: 0.35,
+                seed: 42,
+            },
+        );
+        // Reversed East wind (90°) pushes sand West (-X): steep slip face now faces West (+dh/dx)
+        apply_sand_dunes(
+            &mut east_wind,
+            SandDunesConfig {
+                azimuth_deg: 90.0,
+                wavelength_m: 200.0,
+                height_m: 28.0,
+                asymmetry: 0.72,
+                barchan: 0.35,
+                seed: 42,
+            },
+        );
+
+        assert_eq!(west_wind.count_non_finite(), 0);
+        assert_eq!(east_wind.count_non_finite(), 0);
+
+        let measure_x_slopes = |hf: &HeightField| -> (f32, f32) {
+            let mut max_pos = 0.0f32;
+            let mut max_neg = 0.0f32;
+            for x in 10..118 {
+                let dh_dx = (hf.elevation(x + 1, 64) - hf.elevation(x - 1, 64)) / 20.0;
+                if dh_dx > max_pos {
+                    max_pos = dh_dx;
+                }
+                if -dh_dx > max_neg {
+                    max_neg = -dh_dx;
+                }
+            }
+            (max_pos, max_neg)
+        };
+
+        let (w_stoss, w_slip) = measure_x_slopes(&west_wind);
+        assert!(
+            w_slip > w_stoss * 1.8,
+            "west-wind leeward slip ({w_slip:.3}) must exceed windward stoss ({w_stoss:.3}) by >1.8x"
+        );
+
+        let (e_slip, e_stoss) = measure_x_slopes(&east_wind);
+        assert!(
+            e_slip > e_stoss * 1.8,
+            "reversed east-wind leeward slip ({e_slip:.3}) must flip direction and exceed stoss ({e_stoss:.3}) by >1.8x"
         );
     }
 }

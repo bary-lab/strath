@@ -1966,7 +1966,7 @@ fn v3517_62_ops_world_tiles_seam_bit_exact_and_river_meander_cli() {
         .get("dsl_ops")
         .and_then(|v| v.as_array())
         .expect("dsl_ops must be a JSON array");
-    assert_eq!(ops.len(), 62, "strath v3.5.17 must expose exact 62 DSL operators");
+    assert!(ops.len() >= 62, "strath must expose >= 62 DSL operators");
     assert!(ops.iter().any(|o| o.as_str() == Some("river_meander")));
 
     // 2. End-to-end CLI `strath build --tiles 2x2` with `river_meander`
@@ -2037,6 +2037,84 @@ world res=64 size=1600 max_h=800 sea=0 seed=67
         assert_eq!(px(&t00, x, 32), px(&t01, x, 0), "top-bottom seam mismatch x={x}");
         assert_eq!(px(&t10, x, 32), px(&t11, x, 0), "top-bottom seam mismatch x={x}");
     }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v3518_64_ops_milestone_rusle_and_sand_dunes_cli() {
+    let bin = env!("CARGO_BIN_EXE_strath");
+    let dir = std::env::temp_dir().join("strath_integration_v3518_rusle_dunes");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Verify MCP `strath_list` hits the exact 2^6 = 64 DSL operators milestone!
+    let mut srv = strath::mcp::McpServer::new();
+    let list_resp = srv
+        .handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"strath_list","arguments":{}}}"#)
+        .unwrap();
+    let outer = parse_json(&list_resp).unwrap();
+    let text = outer
+        .get("result")
+        .and_then(|r| r.get("content"))
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|x| x.get("text"))
+        .and_then(|t| t.as_str())
+        .unwrap();
+    let inner = parse_json(text).unwrap();
+    let ops = inner
+        .get("dsl_ops")
+        .and_then(|v| v.as_array())
+        .expect("dsl_ops must be a JSON array");
+    assert_eq!(ops.len(), 64, "strath v3.5.18 must expose exact 64 DSL operators");
+    assert!(ops.iter().any(|o| o.as_str() == Some("mask_soil_erosion")));
+    assert!(ops.iter().any(|o| o.as_str() == Some("sand_dunes")));
+
+    // 2. End-to-end CLI inspect + build with masked `sand_dunes` + `mask_soil_erosion`
+    let dsl_path = dir.join("erg_rusle.strath");
+    let dsl = "\
+world res=64 size=1280 max_h=800 sea=0 seed=68
+| fbm freq=1.1 oct=3 amp=160 mode=replace
+| normalize min=60 max=220
+| mask_height min=60 max=170 falloff=20 out=erg_basin
+| sand_dunes azimuth=270 wavelength=180 height=28 asymmetry=0.72 barchan=0.45 seed=68 mask=erg_basin
+| mask_soil_erosion r=250 k=0.28 c=0.15 p=1.0 severe=25 out=rusle_mask
+| hydro fill_lakes=false
+| biome theme=canyon
+";
+    std::fs::write(&dsl_path, dsl).unwrap();
+
+    let insp = Command::new(bin)
+        .args(["inspect", dsl_path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(insp.status.success());
+    let insp_txt = String::from_utf8_lossy(&insp.stdout);
+    assert!(insp_txt.contains("\"rusle_mask\"") && insp_txt.contains("\"erg_basin\""));
+
+    let out_dir = dir.join("out");
+    let res = Command::new(bin)
+        .args([
+            "build",
+            "--dsl",
+            dsl_path.to_str().unwrap(),
+            "--res",
+            "64",
+            "--cpu",
+            "--export-masks",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "v3.5.18 build failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert!(out_dir.join("masks/rusle_mask.png").exists());
+    assert!(out_dir.join("masks/erg_basin.png").exists());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -85,6 +85,13 @@ pub fn generate_and_eval_json(
         ),
         None => "null".to_string(),
     };
+    let rusle_json = match &pkg.rusle {
+        Some(r) => format!(
+            "{{\"mean_loss_t_ha_yr\":{:.3},\"max_loss_t_ha_yr\":{:.3},\"severe_erosion_pct\":{:.2}}}",
+            r.mean_loss_t_ha_yr, r.max_loss_t_ha_yr, r.severe_erosion_pct
+        ),
+        None => "null".to_string(),
+    };
     let pads_json: Vec<String> = pkg
         .graded_pads
         .iter()
@@ -148,6 +155,7 @@ pub fn generate_and_eval_json(
             "  \"wind_exposure\": {},\n",
             "  \"tpi\": {},\n",
             "  \"wildfire\": {},\n",
+            "  \"rusle\": {},\n",
             "  \"eval\": {}\n",
             "}}"
         ),
@@ -172,6 +180,7 @@ pub fn generate_and_eval_json(
         wind_json,
         tpi_json,
         wildfire_json,
+        rusle_json,
         eval.to_json()
     ))
 }
@@ -596,5 +605,36 @@ world res=64 size=1600 max_h=800 sea=0 seed=67
         assert_eq!(tiles.len(), 4);
         assert_eq!(tiles[0].get("width").and_then(JsonVal::as_f64), Some(33.0));
         assert_eq!(tiles[0].get("height").and_then(JsonVal::as_f64), Some(33.0));
+    }
+
+    #[test]
+    fn wasm_api_supports_rusle_soil_erosion_and_sand_dunes() {
+        let dsl = "\
+world res=64 size=1280 max_h=800 sea=0 seed=68
+| fbm freq=1.0 oct=3 amp=180 mode=replace
+| normalize min=60 max=240
+| mask_height min=60 max=180 falloff=25 out=basin_floor
+| sand_dunes azimuth=270 wavelength=180 height=28 asymmetry=0.72 barchan=0.45 seed=68 mask=basin_floor
+| mask_soil_erosion r=250 k=0.28 c=0.15 p=1.0 severe=25 out=rusle_mask
+| hydro fill_lakes=false
+| biome theme=canyon
+";
+        let out = generate_and_eval_json(dsl, 64, None).unwrap();
+        let parsed = parse_json(&out).unwrap();
+        let rusle = parsed.get("rusle").expect("rusle telemetry must exist");
+        assert!(
+            rusle
+                .get("mean_loss_t_ha_yr")
+                .and_then(JsonVal::as_f64)
+                .unwrap_or(0.0)
+                > 1.0
+        );
+        assert!(
+            rusle
+                .get("max_loss_t_ha_yr")
+                .and_then(JsonVal::as_f64)
+                .unwrap_or(0.0)
+                > 25.0
+        );
     }
 }

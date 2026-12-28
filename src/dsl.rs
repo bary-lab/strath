@@ -35,21 +35,22 @@ use crate::level::{
 };
 use crate::mask::{
     CurvatureMode, FloodConfig, FloodField, FloodMode, GeomorphonConfig, InsolationConfig,
-    InsolationField, LandslideConfig, MaskCombineOp, MaskRegister, SnowDriftConfig, SolarSeason,
-    TpiConfig, TpiField, TpiMode, TwiConfig, TwiField, ViewshedConfig, WildfireConfig,
-    WildfireField, WindExposureConfig, WindExposureField, apply_hardness_mask, mask_blur,
-    mask_cavity, mask_combine, mask_curvature, mask_flood, mask_flow, mask_height,
-    mask_insolation_with_config, mask_landform, mask_landslide, mask_slope, mask_snow_drift,
-    mask_tpi, mask_twi, mask_viewshed, mask_watershed, mask_wildfire, mask_wind_exposure,
+    InsolationField, LandslideConfig, MaskCombineOp, MaskRegister, RusleConfig, RusleField,
+    SnowDriftConfig, SolarSeason, TpiConfig, TpiField, TpiMode, TwiConfig, TwiField,
+    ViewshedConfig, WildfireConfig, WildfireField, WindExposureConfig, WindExposureField,
+    apply_hardness_mask, mask_blur, mask_cavity, mask_combine, mask_curvature, mask_flood,
+    mask_flow, mask_height, mask_insolation_with_config, mask_landform, mask_landslide,
+    mask_slope, mask_snow_drift, mask_soil_erosion, mask_tpi, mask_twi, mask_viewshed,
+    mask_watershed, mask_wildfire, mask_wind_exposure,
 };
 use crate::noise::FractalParams;
 use crate::tectonics::{
-    BlendMode, CanyonMeanderConfig, KarstConfig, LochConfig, StrataConfig, StratovolcanoConfig,
-    TectonicConfig, VolcanoConfig, apply_canyon_meander, apply_canyon_river_ribbon,
-    apply_domain_warp, apply_fbm, apply_glacial_valley, apply_highland_escarpment,
-    apply_island_archipelago, apply_karst_dissolve, apply_ridged, apply_river_or_loch_basin,
-    apply_strata_terrace, apply_stratovolcano, apply_swiss, apply_tectonic_voronoi,
-    apply_volcano_caldera,
+    BlendMode, CanyonMeanderConfig, KarstConfig, LochConfig, SandDunesConfig, StrataConfig,
+    StratovolcanoConfig, TectonicConfig, VolcanoConfig, apply_canyon_meander,
+    apply_canyon_river_ribbon, apply_domain_warp, apply_fbm, apply_glacial_valley,
+    apply_highland_escarpment, apply_island_archipelago, apply_karst_dissolve, apply_ridged,
+    apply_river_or_loch_basin, apply_sand_dunes, apply_strata_terrace, apply_stratovolcano,
+    apply_swiss, apply_tectonic_voronoi, apply_volcano_caldera,
 };
 use crate::volumetric::{ArchConfig, CaveConfig, OverhangCliffConfig, VolumetricFeature};
 use std::collections::HashMap;
@@ -126,6 +127,8 @@ pub struct TerrainPackage {
     pub tpi: Option<TpiField>,
     /// Optional Rothermel (1972) slope-wind coupled wildfire spread risk (`mask_wildfire`) statistics.
     pub wildfire: Option<WildfireField>,
+    /// Optional USDA/FAO RUSLE soil-loss (`mask_soil_erosion`) physical metrics.
+    pub rusle: Option<RusleField>,
     pub theme: BiomeTheme,
     pub backend_name: String,
     pub used_gpu: bool,
@@ -484,6 +487,7 @@ pub fn execute_pipeline(
     let mut wind_exposure: Option<WindExposureField> = None;
     let mut tpi: Option<TpiField> = None;
     let mut wildfire: Option<WildfireField> = None;
+    let mut rusle: Option<RusleField> = None;
     let mut used_gpu = false;
     let mut stage_timings_ms = Vec::new();
 
@@ -639,6 +643,7 @@ pub fn execute_pipeline(
                 | "karst_dissolve"
                 | "coastal_erosion"
                 | "river_meander"
+                | "sand_dunes"
                 | "loch"
                 | "normalize"
                 | "flatten_spline"
@@ -919,6 +924,24 @@ pub fn execute_pipeline(
                 let (m, wfield) = mask_wildfire(&hf, cfg);
                 masks.insert(out_name, m);
                 wildfire = Some(wfield);
+            }
+            "mask_soil_erosion" => {
+                let out_name = st
+                    .args
+                    .get("out")
+                    .cloned()
+                    .unwrap_or_else(|| "rusle_mask".to_string());
+                let d = RusleConfig::default();
+                let cfg = RusleConfig {
+                    r_factor: get_f32(&st.args, "r", d.r_factor),
+                    k_factor: get_f32(&st.args, "k", d.k_factor),
+                    c_factor: get_f32(&st.args, "c", d.c_factor),
+                    p_factor: get_f32(&st.args, "p", d.p_factor),
+                    severe_threshold: get_f32(&st.args, "severe", d.severe_threshold),
+                };
+                let (m, rfield) = mask_soil_erosion(&hf, cfg);
+                masks.insert(out_name, m);
+                rusle = Some(rfield);
             }
             "mask_combine" => {
                 let a_name = st
@@ -1675,6 +1698,18 @@ pub fn execute_pipeline(
                 };
                 apply_river_meander(&mut hf, cfg);
             }
+            "sand_dunes" => {
+                let d = SandDunesConfig::default();
+                let cfg = SandDunesConfig {
+                    azimuth_deg: get_f32(&st.args, "azimuth", d.azimuth_deg),
+                    wavelength_m: get_f32(&st.args, "wavelength", d.wavelength_m),
+                    height_m: get_f32(&st.args, "height", d.height_m),
+                    asymmetry: get_f32(&st.args, "asymmetry", d.asymmetry),
+                    barchan: get_f32(&st.args, "barchan", d.barchan),
+                    seed: stage_seed,
+                };
+                apply_sand_dunes(&mut hf, cfg);
+            }
             other => {
                 return Err(format!("unknown DSL stage `{other}`"));
             }
@@ -1726,6 +1761,7 @@ pub fn execute_pipeline(
         wind_exposure,
         tpi,
         wildfire,
+        rusle,
         theme,
         backend_name: format!("{} ({})", dev.name, dev.backend),
         used_gpu,
@@ -1979,6 +2015,12 @@ pub fn inspect_pipeline(pipeline: &Pipeline, res_override: Option<usize>) -> Pip
             }
             "mask_wildfire" => {
                 let n = st.args.get("out").cloned().unwrap_or_else(|| "fire_mask".into());
+                if !masks_created.contains(&n) {
+                    masks_created.push(n);
+                }
+            }
+            "mask_soil_erosion" => {
+                let n = st.args.get("out").cloned().unwrap_or_else(|| "rusle_mask".into());
                 if !masks_created.contains(&n) {
                     masks_created.push(n);
                 }

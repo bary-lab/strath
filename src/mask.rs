@@ -2748,6 +2748,158 @@ pub fn mask_wildfire(hf: &HeightField, cfg: WildfireConfig) -> (MaskField, Wildf
     (mask, field)
 }
 
+/// Configuration for the USDA/FAO Revised Universal Soil Loss Equation (`mask_soil_erosion` / RUSLE).
+///
+/// Computes $A = R \cdot K \cdot LS \cdot C \cdot P$ in $\text{t}\cdot\text{ha}^{-1}\cdot\text{yr}^{-1}$
+/// using Moore & Burch (1986) MFD slope-length & steepness factor:
+/// $$LS = \left(\frac{a}{22.13}\right)^{0.4} \cdot \left(\frac{\sin\beta}{0.0896}\right)^{1.3}$$
+#[derive(Debug, Clone, Copy)]
+pub struct RusleConfig {
+    /// Rainfall-runoff erosivity factor $R$ (MJ·mm/(ha·h·yr), default `250.0`).
+    pub r_factor: f32,
+    /// Soil erodibility factor $K$ (default `0.28`).
+    pub k_factor: f32,
+    /// Cover-management factor $C \in [0, 1]$ (default `0.15`).
+    pub c_factor: f32,
+    /// Conservation support-practice factor $P \in [0, 1]$ (default `1.0`).
+    pub p_factor: f32,
+    /// Severe soil-loss threshold in $\text{t}\cdot\text{ha}^{-1}\cdot\text{yr}^{-1}$ (default `25.0`).
+    pub severe_threshold: f32,
+}
+
+impl Default for RusleConfig {
+    fn default() -> Self {
+        Self {
+            r_factor: 250.0,
+            k_factor: 0.28,
+            c_factor: 0.15,
+            p_factor: 1.0,
+            severe_threshold: 25.0,
+        }
+    }
+}
+
+/// Physical USDA/FAO RUSLE soil-loss field & summary statistics.
+#[derive(Debug, Clone)]
+pub struct RusleField {
+    pub width: usize,
+    pub height: usize,
+    /// Predicted annual soil loss $A$ in $\text{t}\cdot\text{ha}^{-1}\cdot\text{yr}^{-1}$ per cell (`0.0` on water).
+    pub loss_t_ha_yr: Vec<f32>,
+    /// Moore & Burch (1986) dimensionless topographic $LS$ factor per cell.
+    pub ls_factor: Vec<f32>,
+    /// Mean annual soil loss across dry land cells ($\text{t}\cdot\text{ha}^{-1}\cdot\text{yr}^{-1}$).
+    pub mean_loss_t_ha_yr: f32,
+    /// Peak annual soil loss across dry land cells ($\text{t}\cdot\text{ha}^{-1}\cdot\text{yr}^{-1}$).
+    pub max_loss_t_ha_yr: f32,
+    /// Percentage of dry land cells exceeding `cfg.severe_threshold`.
+    pub severe_erosion_pct: f32,
+}
+
+/// Computes the 2D USDA/FAO Revised Universal Soil Loss Equation (RUSLE) using Priority-Flood
+/// conditioned Freeman/Quinn MFD specific upslope catchment area $a$ and Moore & Burch (1986) $LS$.
+pub fn compute_rusle(hf: &HeightField, cfg: RusleConfig) -> RusleField {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    if w < 2 || h < 2 {
+        return RusleField {
+            width: w,
+            height: h,
+            loss_t_ha_yr: vec![0.0; n],
+            ls_factor: vec![0.0; n],
+            mean_loss_t_ha_yr: 0.0,
+            max_loss_t_ha_yr: 0.0,
+            severe_erosion_pct: 0.0,
+        };
+    }
+
+    let twi = compute_twi(hf, TwiConfig::default());
+    let cell_m = hf.cell_size_m().max(0.25);
+    let sea = hf.scale.sea_level_m;
+    let rkcp = cfg.r_factor.max(0.0)
+        * cfg.k_factor.max(0.0)
+        * cfg.c_factor.clamp(0.0, 1.5)
+        * cfg.p_factor.clamp(0.0, 1.5);
+    let severe_thr = cfg.severe_threshold.max(0.1);
+    let heights = hf.combined_heights();
+
+    let mut loss_t_ha_yr = vec![0.0f32; n];
+    let mut ls_factor = vec![0.0f32; n];
+    let mut loss_sum = 0.0f64;
+    let mut max_loss = 0.0f32;
+    let mut land_cells = 0usize;
+    let mut severe_cells = 0usize;
+
+    for y in 0..h {
+        let y0 = y.saturating_sub(1);
+        let y1 = (y + 1).min(h - 1);
+        let dy_m = ((y1 - y0).max(1) as f32) * cell_m;
+        for x in 0..w {
+            let i = y * w + x;
+            let z = heights[i];
+            if !z.is_finite() || z <= sea || hf.lake[i] > 0.25 {
+                continue;
+            }
+            let x0 = x.saturating_sub(1);
+            let x1 = (x + 1).min(w - 1);
+            let dx_m = ((x1 - x0).max(1) as f32) * cell_m;
+            let gx = (heights[y * w + x1] - heights[y * w + x0]) / dx_m;
+            let gy = (heights[y1 * w + x] - heights[y0 * w + x]) / dy_m;
+            let tan_b = gx.hypot(gy);
+            let sin_b = tan_b / (1.0 + tan_b * tan_b).sqrt();
+
+            let a_m = twi.specific_catchment_m[i].max(0.0);
+            let ls = if a_m > 0.0 && sin_b > 1e-6 {
+                (a_m / 22.13).powf(0.4) * (sin_b / 0.0896).powf(1.3)
+            } else {
+                0.0
+            };
+            let loss = if ls.is_finite() { rkcp * ls } else { 0.0 };
+            ls_factor[i] = ls;
+            loss_t_ha_yr[i] = loss;
+
+            land_cells += 1;
+            loss_sum += loss as f64;
+            if loss > max_loss {
+                max_loss = loss;
+            }
+            if loss >= severe_thr {
+                severe_cells += 1;
+            }
+        }
+    }
+
+    let denom = land_cells.max(1) as f32;
+    RusleField {
+        width: w,
+        height: h,
+        loss_t_ha_yr,
+        ls_factor,
+        mean_loss_t_ha_yr: (loss_sum / land_cells.max(1) as f64) as f32,
+        max_loss_t_ha_yr: max_loss,
+        severe_erosion_pct: (severe_cells as f32 * 100.0) / denom,
+    }
+}
+
+/// Procedural selector generating a normalized `[0.0, 1.0]` soil-erosion risk mask
+/// (`loss / (loss + severe_threshold)`) plus full USDA/FAO RUSLE physical metrics.
+pub fn mask_soil_erosion(hf: &HeightField, cfg: RusleConfig) -> (MaskField, RusleField) {
+    let field = compute_rusle(hf, cfg);
+    let thr = cfg.severe_threshold.max(0.1);
+    let values = field
+        .loss_t_ha_yr
+        .iter()
+        .map(|&a| (a / (a + thr)).clamp(0.0, 1.0))
+        .collect();
+    let mask = MaskField {
+        width: field.width,
+        height: field.height,
+        values,
+    };
+    (mask, field)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3635,5 +3787,88 @@ mod tests {
 
         let (m, _) = mask_wildfire(&ridge, WildfireConfig::default());
         assert!(m.values.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+    }
+
+    #[test]
+    fn rusle_soil_erosion_matches_analytical_moore_burch_ls_and_linear_factors() {
+        // Uniform south-sloping plane: h(x, y) = 400 - 0.18 * y_m (cell_m = 20m => tan(beta) = 0.18)
+        let scale = WorldScale {
+            world_size_m: 1280.0, // 65x65 => cell_m = 20m
+            max_elevation_m: 600.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let mut steep = HeightField::new(65, 65, scale);
+        let mut gentle = HeightField::new(65, 65, scale);
+        for y in 0..65 {
+            let ym = y as f32 * 20.0;
+            for x in 0..65 {
+                let i = steep.idx(x, y);
+                steep.bedrock[i] = 400.0 - 0.18 * ym;
+                gentle.bedrock[i] = 400.0 - 0.02 * ym;
+            }
+        }
+
+        let cfg = RusleConfig {
+            r_factor: 250.0,
+            k_factor: 0.28,
+            c_factor: 0.15,
+            p_factor: 1.0,
+            severe_threshold: 25.0,
+        };
+        let (m_steep, r_steep) = mask_soil_erosion(&steep, cfg);
+        let (_, r_gentle) = mask_soil_erosion(&gentle, cfg);
+
+        // At interior cell (32, 20): specific catchment area a = (20 + 1) * 20 = 420m
+        let idx = 20 * 65 + 32;
+        let sin_b = 0.18f32 / (1.0f32 + 0.18 * 0.18).sqrt();
+        let expected_ls = (420.0f32 / 22.13).powf(0.4) * (sin_b / 0.0896).powf(1.3);
+        let expected_a = 250.0 * 0.28 * expected_ls * 0.15 * 1.0;
+        let rel_err = (r_steep.loss_t_ha_yr[idx] - expected_a).abs() / expected_a;
+        assert!(
+            rel_err < 0.02,
+            "RUSLE analytical mismatch: got {:.3}, expected {:.3} (rel_err={rel_err:.4})",
+            r_steep.loss_t_ha_yr[idx],
+            expected_a
+        );
+
+        // Exact linear scaling with R, K, C, P
+        let r_2r = compute_rusle(&steep, RusleConfig { r_factor: 500.0, ..cfg });
+        let r_2k = compute_rusle(&steep, RusleConfig { k_factor: 0.56, ..cfg });
+        let r_2c = compute_rusle(&steep, RusleConfig { c_factor: 0.30, ..cfg });
+        let r_hp = compute_rusle(&steep, RusleConfig { p_factor: 0.50, ..cfg });
+        assert!((r_2r.loss_t_ha_yr[idx] / r_steep.loss_t_ha_yr[idx] - 2.0).abs() < 1e-4);
+        assert!((r_2k.loss_t_ha_yr[idx] / r_steep.loss_t_ha_yr[idx] - 2.0).abs() < 1e-4);
+        assert!((r_2c.loss_t_ha_yr[idx] / r_steep.loss_t_ha_yr[idx] - 2.0).abs() < 1e-4);
+        assert!((r_hp.loss_t_ha_yr[idx] / r_steep.loss_t_ha_yr[idx] - 0.5).abs() < 1e-4);
+
+        // Steep catchment loss vastly exceeds gentle plain loss
+        assert!(
+            r_steep.mean_loss_t_ha_yr > r_gentle.mean_loss_t_ha_yr * 10.0,
+            "steep loss ({:.2}) must greatly exceed gentle ({:.2})",
+            r_steep.mean_loss_t_ha_yr,
+            r_gentle.mean_loss_t_ha_yr
+        );
+        assert!(m_steep.values.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+    }
+
+    #[test]
+    fn rusle_soil_erosion_is_zero_on_flat_plain_and_submerged_water() {
+        let mut flat = HeightField::new(33, 33, WorldScale::default());
+        flat.bedrock.fill(100.0);
+        let r_flat = compute_rusle(&flat, RusleConfig::default());
+        assert_eq!(r_flat.severe_erosion_pct, 0.0);
+        assert_eq!(r_flat.max_loss_t_ha_yr, 0.0);
+
+        // Submerge top half below sea level; verify submerged cells & interior flat plateau are zero
+        for y in 0..16 {
+            for x in 0..33 {
+                let i = flat.idx(x, y);
+                flat.bedrock[i] = -20.0;
+            }
+        }
+        let r = compute_rusle(&flat, RusleConfig::default());
+        assert_eq!(r.loss_t_ha_yr[5 * 33 + 16], 0.0, "submerged cells must have zero soil loss");
+        assert_eq!(r.loss_t_ha_yr[25 * 33 + 16], 0.0, "flat plateau must have zero soil loss");
     }
 }
