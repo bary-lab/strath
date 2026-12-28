@@ -26,14 +26,14 @@ All four worlds below were synthesized purely from `< 240`-token `strath` DSL pi
 
 ## Why `strath`?
 
-| Capability | Houdini HeightFields | QuadSpinner Gaea 2 | World Machine | **`strath` (`v3.5.13`)** |
+| Capability | Houdini HeightFields | QuadSpinner Gaea 2 | World Machine | **`strath` (`v3.5.14`)** |
 | :--- | :--- | :--- | :--- | :--- |
-| **Install Footprint** | 3–5 GB+ | ~10 GB | Hundreds of MB | **`832.4 KiB` (`lite` CPU) / `2.28 MiB` (`full` GPU)** |
+| **Install Footprint** | 3–5 GB+ | ~10 GB | Hundreds of MB | **`848.6 KiB` (`lite` CPU) / `2.28 MiB` (`full` GPU)** |
 | **Platform** | Win / macOS / Linux | **Windows only** | Win (macOS limited) | **Native macOS Metal · Linux Vulkan · Win DX12/Vulkan + Browser `wasm32-unknown-unknown` (`wasm_api`)** |
 | **Licensing** | Subscription (\$269–\$4,495/yr) | Free 1K / \$99–\$299 | Free 1K / \$119–\$1,999 | **MIT / Apache-2.0, zero resolution or core locks** |
-| **GPU Erosion & True 3D** | OpenCL / VDB (heavy) | 2.5D heightfield only | 2.5D heightfield only | **100% GPU Parity 6-Kernel Fused `GpuSession` + Waterfall Plunge Pools, Alluvial Fans, Watershed Basins (`mask_watershed`), Snow Avalanche/Drift (`mask_snow_drift`), 3D Viewshed LOS (`mask_viewshed`), Infinite-Slope Landslide Hazard (`mask_landslide`), 10-Class Geomorphon Landforms (`mask_landform`), Storm-Surge / Priority-Flood (`mask_flood`), Beven-Kirkby TWI (`mask_twi`), Winstral $Sx$ Wind Exposure (`mask_wind_exposure`) & $O(N)$ SAT Multiscale TPI/TRI (`mask_tpi`) + True 3D Volumetric SDF Overhangs, Arches & Caves** |
-| **Solar Ecology, GIS & Level Tools** | Heavy DCC pipeline | PNG16 / RAW / EXR / Mesh | Tiled build (paid) | **Clear-Sky Horizon-Occluded Daily Solar Irradiance (`mask_insolation`, $\text{kWh/m}^2/\text{day}$) + Civil Balanced Cut/Fill Site Grading (`grade_pad`) & Trapezoidal Corridor Excavation (`carve_corridor`) + Strahler Hypsometric Integral (`eval`) + Strict Unit-Partition RGBA Splatmap (`--splatmap`, `R+G+B+A==255`) + A* Switchback Auto-Road Pathfinder (`auto_road` -> `roads.geojson`) + Named Mask Graph + GeoJSON Carving & Contours + Symmetrical GeoTIFF `.tif` / ESRI `.asc` (`import_asc`) / `.r16` (`import_r16`) / PNG16 (`import_png`) / `.raw` + Textured PBR `.glb`, OpenUSD `.usda`, Quantized Web Tile JSON & `LOD0`–`LOD3`** |
-| **AI Native & Safety** | External bridge needing live Houdini | None | None | **Concise `< 250`-token Pipeline DSL (56 ops) + Multi-Seed `--variants N` Batch CLI + Zero-Sim `strath inspect`, Cut/Fill `strath diff` & In-Memory `wasm_api` + `#![forbid(unsafe_code)]` (`0` unsafe, `0` prod unwraps) + Slim 5 MCP Server** |
+| **GPU Erosion & True 3D** | OpenCL / VDB (heavy) | 2.5D heightfield only | 2.5D heightfield only | **100% GPU Parity 6-Kernel Fused `GpuSession` + Karst Limestone Sinkholes & Fissures (`karst_dissolve`), Plunge Pools, Alluvial Fans, Watershed Basins (`mask_watershed`), Snow Avalanche/Drift (`mask_snow_drift`), 3D Viewshed LOS (`mask_viewshed`), Infinite-Slope Landslide Hazard (`mask_landslide`), 10-Class Geomorphon Landforms (`mask_landform`), Storm-Surge / Priority-Flood (`mask_flood`), Beven-Kirkby TWI (`mask_twi`), Winstral $Sx$ Wind Exposure (`mask_wind_exposure`) & $O(N)$ SAT Multiscale TPI/TRI (`mask_tpi`) + True 3D Volumetric SDF Overhangs, Arches & Caves** |
+| **Solar Ecology, GIS & Level Tools** | Heavy DCC pipeline | PNG16 / RAW / EXR / Mesh | Tiled build (paid) | **Clear-Sky Horizon-Occluded Daily Solar Irradiance (`mask_insolation`, $\text{kWh/m}^2/\text{day}$) + Open-World PCG Blue-Noise Poisson Scatter (`scatter_points` -> `scatter.geojson`) + Civil Balanced Cut/Fill Site Grading (`grade_pad`) & Trapezoidal Corridor Excavation (`carve_corridor`) + Strahler Hypsometric Integral (`eval`) + Strict Unit-Partition RGBA Splatmap (`--splatmap`, `R+G+B+A==255`) + A* Switchback Auto-Road Pathfinder (`auto_road` -> `roads.geojson`) + Named Mask Graph + GeoJSON Carving & Contours + Symmetrical GeoTIFF `.tif` / ESRI `.asc` (`import_asc`) / `.r16` (`import_r16`) / PNG16 (`import_png`) / `.raw` + Textured PBR `.glb`, OpenUSD `.usda`, Quantized Web Tile JSON & `LOD0`–`LOD3`** |
+| **AI Native & Safety** | External bridge needing live Houdini | None | None | **Concise `< 250`-token Pipeline DSL (58 ops) + Multi-Seed `--variants N` Batch CLI + Zero-Sim `strath inspect`, Cut/Fill `strath diff` & In-Memory `wasm_api` + `#![forbid(unsafe_code)]` (`0` unsafe, `0` prod unwraps) + Slim 5 MCP Server** |
 
 See [`COMPETITOR_ANALYSIS.md`](./COMPETITOR_ANALYSIS.md) for the full market & architecture breakdown.
 
@@ -42,7 +42,7 @@ See [`COMPETITOR_ANALYSIS.md`](./COMPETITOR_ANALYSIS.md) for the full market & a
 ## Core Architecture
 
 ```
-Concise Pipeline DSL (< 250 tokens, 56 ops) / Zero-Panic CLI (`inspect` / `diff` / `--variants` / `--splatmap`) / In-Memory `wasm_api` / Slim 5 MCP Server (RFC 8259 JSON · #![forbid(unsafe_code)])
+Concise Pipeline DSL (< 250 tokens, 58 ops) / Zero-Panic CLI (`inspect` / `diff` / `--variants` / `--splatmap`) / In-Memory `wasm_api` / Slim 5 MCP Server (RFC 8259 JSON · #![forbid(unsafe_code)])
    │
    ▼
 1. Tectonics, Named Mask Graph, Solar Insolation, GIS DEM/GeoJSON, Level Design & 3D Volumetric SDF (src/tectonics.rs, src/mask.rs, src/io/dem.rs, src/io/geojson.rs, src/level.rs, src/volumetric.rs)
@@ -70,8 +70,8 @@ Concise Pipeline DSL (< 250 tokens, 56 ops) / Zero-Panic CLI (`inspect` / `diff`
    │
    ▼
 4. GIS/Engine Exports, Boundary-Locked LOD0–LOD3, HTML5 Inspector & Raymarcher (src/io/, src/render.rs, src/eval.rs)
-   • 24+ Engine & GIS Exports: GeoTIFF Float32 .tif (EPSG:3857), ESRI ASCII Grid .asc, Float32 .exr, PNG16, UE5 .r16, Unity .raw,
-     Normals, Albedo, ORM (AO/Rough/Wet), 4-ch Erosion Masks, Strict Unit-Partition RGBA Splatmap (`splatmap.png`, Largest-Remainder `R+G+B+A==255` for UE5/Unity/Godot), 8-ch Biome Splatmaps, Named Masks, Scatter CSV,
+   • 25+ Engine & GIS Exports: GeoTIFF Float32 .tif (EPSG:3857), ESRI ASCII Grid .asc, Float32 .exr, PNG16, UE5 .r16, Unity .raw,
+     Normals, Albedo, ORM (AO/Rough/Wet), 4-ch Erosion Masks, Strict Unit-Partition RGBA Splatmap (`splatmap.png`, Largest-Remainder `R+G+B+A==255` for UE5/Unity/Godot), 8-ch Biome Splatmaps, Named Masks, Scatter CSV & PCG 3D Point GeoJSON (`scatter.geojson`),
      River/Road/Contour/Flood-Zone GeoJSON (rivers.geojson, roads.geojson, contours.geojson, flood_zones.geojson), Quantized Web Tile JSON (`strath_web_tile_v1` u16 positions + indices for Three.js/Cesium), Embedded-PBR Textured .glb (terrain_pbr_lod0.glb w/ Albedo+Normal+ORM PNGs, UVs & Tangents),
      PBR OpenUSD .usda (UsdPreviewSurface + UsdUVTexture referencing Albedo/Normal/ORM & primvars:st)
      & Boundary-Locked Watertight RTIN LOD0–LOD3 (.glb/.obj/.usda — zero mixed-LOD tile cracks!)
@@ -94,11 +94,11 @@ Full methodology, fused vs staged GPU timings, UE5 tiling speed, and OS peak RSS
 | **4096 × 4096** | **21.53 s** *(156M cells/s)* | — | 32.79 s → **30.83 s** *(-6.0%)* | **24.7 ms** *(306k tris)* | **3.05 GiB** |
 
 ### Two Ultra-Compact Single-Binary Tiers (`--profile release-lite`)
-- **`lite` tier** (pure multi-core CPU, zero GPU deps, plus `wasm32-unknown-unknown` in-memory `wasm_api`): **`832.4 KiB`** (`852,368 bytes`, target `<= 900 KB`)
+- **`lite` tier** (pure multi-core CPU, zero GPU deps, plus `wasm32-unknown-unknown` in-memory `wasm_api`): **`848.6 KiB`** (`868,960 bytes`, target `<= 900 KB`)
   ```bash
   cargo build --profile release-lite --no-default-features
   ```
-- **`full` tier** (`wgpu 31` Metal/Vulkan/DX12 Compute + CPU fallback): **`2.28 MiB`** (`2,387,872 bytes`, target `<= 2.64 MiB`)
+- **`full` tier** (`wgpu 31` Metal/Vulkan/DX12 Compute + CPU fallback): **`2.28 MiB`** (`2,387,952 bytes`, target `<= 2.64 MiB`)
   ```bash
   cargo build --profile release-lite
   ```
@@ -167,7 +167,7 @@ strath mcp
 
 | # | MCP Tool | Purpose |
 | :---: | :--- | :--- |
-| 1 | `strath_list` | Discover all 56 DSL operators (including $O(N)$ SAT Weiss TPI & Riley TRI `mask_tpi`, Trapezoidal Vector Corridor `carve_corridor`, Civil Balanced Site Grading `grade_pad`, Winstral $Sx$ Wind Exposure `mask_wind_exposure`, Clear-Sky Horizon-Occluded kWh Solar Insolation `mask_insolation`, Game-Engine 16-bit `.r16`/`PNG16` Importers `import_r16`/`import_png`, Beven & Kirkby TWI `mask_twi`, Storm-Surge & Priority-Flood Inundation `mask_flood`, ESRI ASCII DEM `import_asc`, 10-Class Geomorphon Landforms `mask_landform`, Infinite-Slope Landslide Hazard `mask_landslide`, 3D Viewshed LOS `mask_viewshed`, Snow Avalanche/Drift `mask_snow_drift`, Watershed Basins `mask_watershed`, Switchback `auto_road`, Plunge Pools, GeoJSON ingestion, Named Mask Graph & 3D Volumetric SDF), 4 flagship presets, and active GPU/CPU backend |
+| 1 | `strath_list` | Discover all 58 DSL operators (including Karst Limestone Sinkholes `karst_dissolve`, Open-World PCG Blue-Noise Poisson Scatter `scatter_points`, $O(N)$ SAT Weiss TPI & Riley TRI `mask_tpi`, Trapezoidal Vector Corridor `carve_corridor`, Civil Balanced Site Grading `grade_pad`, Winstral $Sx$ Wind Exposure `mask_wind_exposure`, Clear-Sky Horizon-Occluded kWh Solar Insolation `mask_insolation`, Game-Engine 16-bit `.r16`/`PNG16` Importers `import_r16`/`import_png`, Beven & Kirkby TWI `mask_twi`, Storm-Surge & Priority-Flood Inundation `mask_flood`, ESRI ASCII DEM `import_asc`, 10-Class Geomorphon Landforms `mask_landform`, Infinite-Slope Landslide Hazard `mask_landslide`, 3D Viewshed LOS `mask_viewshed`, Snow Avalanche/Drift `mask_snow_drift`, Watershed Basins `mask_watershed`, Switchback `auto_road`, Plunge Pools, GeoJSON ingestion, Named Mask Graph & 3D Volumetric SDF), 4 flagship presets, and active GPU/CPU backend |
 | 2 | `strath_generate` | Synthesize a physically eroded terrain from preset or concise `< 1,000`-token DSL |
 | 3 | `strath_eval` | Audit slope histograms, spikes, NaNs, tileable seams, walkability & water connectivity (`autofix`) |
 | 4 | `strath_render` | Render 3D aerial view (automatic 3D SDF sphere-tracing when volumetric overhangs/arches/caves exist, `lighting`, `sun_az`, `sun_el`, `fog`, `clouds`, `aa=2` 4× RGSS SSAA & true reflections), satellite map & 4-quadrant diagnostic |
@@ -175,12 +175,12 @@ strath mcp
 
 ---
 
-## Verification & 48-Version Evolution (56 DSL Ops · 118/118 Dual-Mode Tests)
+## Verification & 49-Version Evolution (58 DSL Ops · 123/123 Dual-Mode Tests)
 
 - Cross-platform CI (`ubuntu-latest`, `macos-latest`, `windows-latest` + `wasm32-unknown-unknown` browser library target) + automated 6-binary Release workflow (`strath` + `strath-lite` for `macos-arm64`, `linux-x86_64`, `windows-x86_64` with `SHA256SUMS.txt`).
 - **100% Safe & Zero-Panic Production Rust**: crate-wide `#![forbid(unsafe_code)]` (`0` `unsafe` blocks across the entire codebase) + `0` production `.unwrap()/.expect()` calls across `src/`.
-- Dual-mode zero-warning verification: `RUSTFLAGS="-D warnings" cargo test` (both `full` GPU and `lite` `--no-default-features` CPU modes: **118/118** unit + integration tests across **56 DSL operators** — including $O(N)$ `f64` SAT Weiss TPI & Riley TRI `mask_tpi` matching brute-force `< 1e-4`, trapezoidal vector corridor excavation/embankment `carve_corridor` matching analytical prism volume `< 2.5%`, civil cut/fill-balanced site pad grading `grade_pad`, Winstral (2002) $Sx$ windward/leeward exposure & mirror reversal `mask_wind_exposure`, clear-sky horizon-occluded daily solar irradiance $\text{kWh/m}^2/\text{day}$ across seasons & deep E-W canyons, dedicated `.r16` LE/BE & PNG16 engine heightmap import roundtrips `< 0.05 m`, Beven & Kirkby (1979) analytical TWI `mask_twi`, Largest-Remainder strict unit-partition `R+G+B+A==255` RGBA `splatmap.png` exporter, levee-blocking coastal storm-surge & Barnes Priority-Flood analytical bowl volume `< 0.5%`, `flood_zones.geojson` boundary contours, `write_esri_asc` → `import_asc` lossless closed-loop & `NODATA_value` repair, Jasiewicz & Stepinski 10-class Geomorphon landform classification on cones & V-troughs, Strahler Hypsometric Integral & geological stage classification, geotechnical Infinite-Slope landslide Factor-of-Safety critical failure angle, browser-ready quantized terrain tile JSON `export_web_tile_json`, 3D terrain viewshed/LOS wall occlusion, multi-seed `--variants N` batch CLI, pure in-memory `wasm_api` pipeline, mass-conserving physical snow avalanche/wind-drift redistribution, dual-valley watershed basin segmentation, zero-sim `strath inspect`, analytical Cut/Fill earthwork volume `strath diff`, `wasm32-unknown-unknown` browser compilation, A* alpine switchback road pathfinding & lake avoidance, Marching Squares analytical contour radii, waterfall plunge-pool & alluvial-fan geomorphology, 3D SDF sphere-traced arch-sky visibility, PBR OpenUSD `.usda`, GeoJSON carving, embedded-PBR `.glb`, 3D manifold topology, CPU↔GPU parity, GeoTIFF roundtrip, mixed-LOD zero-crack tiling, and Named Mask Graph) and dual-mode `cargo clippy --all-targets -- -D warnings`.
-- Complete evolution chronicle (`v0.1.0` → `v3.5.13`, 6 rounds of visual inspection) in [`ITERATION_LOG.md`](./ITERATION_LOG.md).
+- Dual-mode zero-warning verification: `RUSTFLAGS="-D warnings" cargo test` (both `full` GPU and `lite` `--no-default-features` CPU modes: **123/123** unit + integration tests across **58 DSL operators** — breaking the 120+ dual-mode test milestone, including karst limestone sinkholes & karren fissures `karst_dissolve`, Bridson blue-noise Poisson-disk PCG scatter `scatter_points` -> `scatter.geojson` with strict zero-overlap spacing, $O(N)$ `f64` SAT Weiss TPI & Riley TRI `mask_tpi` matching brute-force `< 1e-4`, trapezoidal vector corridor excavation/embankment `carve_corridor` matching analytical prism volume `< 2.5%`, civil cut/fill-balanced site pad grading `grade_pad`, Winstral (2002) $Sx$ windward/leeward exposure & mirror reversal `mask_wind_exposure`, clear-sky horizon-occluded daily solar irradiance $\text{kWh/m}^2/\text{day}$ across seasons & deep E-W canyons, dedicated `.r16` LE/BE & PNG16 engine heightmap import roundtrips `< 0.05 m`, Beven & Kirkby (1979) analytical TWI `mask_twi`, Largest-Remainder strict unit-partition `R+G+B+A==255` RGBA `splatmap.png` exporter, levee-blocking coastal storm-surge & Barnes Priority-Flood analytical bowl volume `< 0.5%`, `flood_zones.geojson` boundary contours, `write_esri_asc` → `import_asc` lossless closed-loop & `NODATA_value` repair, Jasiewicz & Stepinski 10-class Geomorphon landform classification on cones & V-troughs, Strahler Hypsometric Integral & geological stage classification, geotechnical Infinite-Slope landslide Factor-of-Safety critical failure angle, browser-ready quantized terrain tile JSON `export_web_tile_json`, 3D terrain viewshed/LOS wall occlusion, multi-seed `--variants N` batch CLI, pure in-memory `wasm_api` pipeline, mass-conserving physical snow avalanche/wind-drift redistribution, dual-valley watershed basin segmentation, zero-sim `strath inspect`, analytical Cut/Fill earthwork volume `strath diff`, `wasm32-unknown-unknown` browser compilation, A* alpine switchback road pathfinding & lake avoidance, Marching Squares analytical contour radii, waterfall plunge-pool & alluvial-fan geomorphology, 3D SDF sphere-traced arch-sky visibility, PBR OpenUSD `.usda`, GeoJSON carving, embedded-PBR `.glb`, 3D manifold topology, CPU↔GPU parity, GeoTIFF roundtrip, mixed-LOD zero-crack tiling, and Named Mask Graph) and dual-mode `cargo clippy --all-targets -- -D warnings`.
+- Complete evolution chronicle (`v0.1.0` → `v3.5.14`, 6 rounds of visual inspection) in [`ITERATION_LOG.md`](./ITERATION_LOG.md).
 
 ## License
 

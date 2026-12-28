@@ -1536,7 +1536,7 @@ fn v3513_56_ops_tpi_sat_and_carve_corridor_cli() {
         .get("dsl_ops")
         .and_then(|v| v.as_array())
         .expect("dsl_ops must be a JSON array");
-    assert_eq!(ops.len(), 56, "strath v3.5.13 must expose exact 56 DSL operators");
+    assert!(ops.len() >= 56, "strath must expose >= 56 DSL operators");
     assert!(ops.iter().any(|o| o.as_str() == Some("mask_tpi")));
     assert!(ops.iter().any(|o| o.as_str() == Some("carve_corridor")));
 
@@ -1580,6 +1580,108 @@ world res=64 size=1600 max_h=1200 sea=0 seed=63
         String::from_utf8_lossy(&res.stderr)
     );
     assert!(out_dir.join("masks/tpi_ridge.png").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v3514_58_ops_karst_dissolve_and_pcg_scatter_points_geojson_cli() {
+    let bin = env!("CARGO_BIN_EXE_strath");
+    let dir = std::env::temp_dir().join("strath_integration_v3514_karst_pcg");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Verify MCP `strath_list` advertises exact 58 DSL operators (including karst_dissolve & scatter_points)
+    let mut srv = strath::mcp::McpServer::new();
+    let list_resp = srv
+        .handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"strath_list","arguments":{}}}"#)
+        .unwrap();
+    let outer = parse_json(&list_resp).unwrap();
+    let text = outer
+        .get("result")
+        .and_then(|r| r.get("content"))
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|x| x.get("text"))
+        .and_then(|t| t.as_str())
+        .unwrap();
+    let inner = parse_json(text).unwrap();
+    let ops = inner
+        .get("dsl_ops")
+        .and_then(|v| v.as_array())
+        .expect("dsl_ops must be a JSON array");
+    assert_eq!(ops.len(), 58, "strath v3.5.14 must expose exact 58 DSL operators");
+    assert!(ops.iter().any(|o| o.as_str() == Some("karst_dissolve")));
+    assert!(ops.iter().any(|o| o.as_str() == Some("scatter_points")));
+
+    // 2. Build a karst limestone plateau + TWI mask + blue-noise PCG scatter -> verify scatter.geojson
+    let dsl_path = dir.join("karst_pcg.strath");
+    let dsl = "\
+world res=64 size=1280 max_h=800 sea=0 seed=64
+| fbm freq=1.2 oct=4 amp=140 mode=replace
+| normalize min=220 max=360
+| karst_dissolve count=18 radius=75 depth=35 steepness=2.5 fissures=0.35 seed=64
+| mask_twi min_slope=0.01 out=wet_mask
+| scatter_points mask=wet_mask min_dist=30 threshold=0.25 max_slope=35 max_count=500 tag=trees seed=64
+| hydro fill_lakes=false
+| biome theme=alpine
+";
+    std::fs::write(&dsl_path, dsl).unwrap();
+
+    let out_dir = dir.join("out");
+    let res = Command::new(bin)
+        .args([
+            "build",
+            "--dsl",
+            dsl_path.to_str().unwrap(),
+            "--res",
+            "64",
+            "--cpu",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "v3.5.14 karst + scatter_points CLI build failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+
+    let sc_path = out_dir.join("scatter.geojson");
+    assert!(sc_path.exists(), "missing scatter.geojson");
+    let sc_text = std::fs::read_to_string(&sc_path).unwrap();
+    let sc = parse_json(&sc_text).expect("scatter.geojson must be valid RFC 8259 JSON");
+    assert_eq!(
+        sc.get("type").and_then(|v| v.as_str()),
+        Some("FeatureCollection")
+    );
+    let feats = sc
+        .get("features")
+        .and_then(|v| v.as_array())
+        .expect("features must be an array");
+    assert!(feats.len() >= 25, "expected >= 25 scattered trees, got {}", feats.len());
+
+    // Validate strict blue-noise spacing across all exported GeoJSON points!
+    let mut coords: Vec<[f64; 2]> = Vec::with_capacity(feats.len());
+    for f in feats {
+        let props = f.get("properties").unwrap();
+        assert_eq!(props.get("tag").and_then(|v| v.as_str()), Some("trees"));
+        assert!(props.get("slope_deg").and_then(|v| v.as_f64()).unwrap() <= 35.01);
+        let c = f
+            .get("geometry")
+            .and_then(|g| g.get("coordinates"))
+            .and_then(|v| v.as_array())
+            .unwrap();
+        assert_eq!(c.len(), 3);
+        coords.push([c[0].as_f64().unwrap(), c[1].as_f64().unwrap()]);
+    }
+    for (i, a) in coords.iter().enumerate() {
+        for b in &coords[i + 1..] {
+            let d = (a[0] - b[0]).hypot(a[1] - b[1]);
+            assert!(d >= 30.0 - 0.05, "exported scatter.geojson violated min_dist: {d:.4}");
+        }
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

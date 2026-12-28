@@ -897,6 +897,222 @@ pub fn apply_highland_escarpment(hf: &mut HeightField, relief_m: f32, seed: u32)
     });
 }
 
+/// Configuration for physically driven karst limestone dissolution sinkholes & karren fissures (`karst_dissolve`).
+#[derive(Debug, Clone, Copy)]
+pub struct KarstConfig {
+    /// Number of doline / cenote collapse sinkholes to nucleate (default `24`).
+    pub count: usize,
+    /// Mean sinkhole radius in meters (default `80.0`).
+    pub radius_m: f32,
+    /// Maximum vertical limestone dissolution drop in meters (strict upper bound; default `35.0`).
+    pub depth_m: f32,
+    /// Sinkhole wall steepness exponent (`1.0` = shallow bowl, `2.5` = steep cenote walls + flat floor).
+    pub steepness: f32,
+    /// Directional limestone joint karren fissure intensity in `[0.0, 1.0]` (default `0.35`).
+    pub fissures: f32,
+    pub seed: u32,
+}
+
+impl Default for KarstConfig {
+    fn default() -> Self {
+        Self {
+            count: 24,
+            radius_m: 80.0,
+            depth_m: 35.0,
+            steepness: 2.5,
+            fissures: 0.35,
+            seed: 42,
+        }
+    }
+}
+
+/// Carves physically grounded karst limestone doline/cenote sinkholes biased toward gentler
+/// high-flow plateaus plus directional limestone joint karren fissures, strictly bounded by `cfg.depth_m`.
+pub fn apply_karst_dissolve(hf: &mut HeightField, cfg: KarstConfig) {
+    let w = hf.width;
+    let h = hf.height;
+    if w < 4 || h < 4 || cfg.count == 0 || cfg.depth_m <= 0.0 || cfg.radius_m <= 0.0 {
+        return;
+    }
+
+    let world_m = hf.scale.world_size_m.max(1.0);
+    let cell_m = hf.cell_size_m().max(0.25);
+    let count = cfg.count.clamp(1, 512);
+    let base_r = cfg.radius_m.clamp(cell_m * 1.5, world_m * 0.35);
+    let max_depth = cfg.depth_m.max(0.0);
+    let steepness = cfg.steepness.clamp(0.6, 8.0);
+    let fissure_amp = cfg.fissures.clamp(0.0, 1.0) * max_depth * 0.22;
+
+    // Deterministic SplitMix64 PRNG
+    let mut state = (cfg.seed as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(0x517C_C1B7_2722_0A95);
+    let mut next_f32 = || -> f32 {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        ((z >> 40) as f32) / ((1u32 << 24) as f32)
+    };
+
+    // Margin keeps sinkhole rims strictly interior so depressions form genuine closed basins
+    let margin = (base_r * 1.15).max(cell_m * 2.0).min(world_m * 0.40);
+    let span = (world_m - 2.0 * margin).max(cell_m);
+
+    // Nucleate sinkholes with slope & flow accumulation bias plus soft non-overlap repulsion
+    #[derive(Clone, Copy)]
+    struct Doline {
+        cx_m: f32,
+        cy_m: f32,
+        rx_m: f32,
+        ry_m: f32,
+        cos_a: f32,
+        sin_a: f32,
+        depth_m: f32,
+    }
+
+    let mut dolines: Vec<Doline> = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut best_pos = [margin + next_f32() * span, margin + next_f32() * span];
+        let mut best_score = f32::NEG_INFINITY;
+        for _ in 0..10 {
+            let cx = margin + next_f32() * span;
+            let cy = margin + next_f32() * span;
+            let gx = ((cx / world_m) * (w - 1) as f32).round() as usize;
+            let gy = ((cy / world_m) * (h - 1) as f32).round() as usize;
+            let gx = gx.min(w - 1);
+            let gy = gy.min(h - 1);
+            let idx = gy * w + gx;
+            let slope_deg = hf.slope_rad(gx, gy).to_degrees();
+            let flow_boost = 1.0 + 0.30 * hf.flow[idx].ln_1p();
+            let flat_pref = 1.0 / (1.0 + (slope_deg / 14.0).powi(2));
+
+            let mut min_d = f32::INFINITY;
+            for d in &dolines {
+                let dist = (cx - d.cx_m).hypot(cy - d.cy_m);
+                if dist < min_d {
+                    min_d = dist;
+                }
+            }
+            let sep_pen = if min_d < base_r * 1.15 {
+                0.25 + 0.75 * (min_d / (base_r * 1.15))
+            } else {
+                1.0
+            };
+            let score = flat_pref * flow_boost * sep_pen;
+            if score > best_score {
+                best_score = score;
+                best_pos = [cx, cy];
+            }
+        }
+        let r_scale = 0.72 + next_f32() * 0.56;
+        let aspect = 0.84 + next_f32() * 0.32;
+        let ang = next_f32() * std::f32::consts::TAU;
+        let (sin_a, cos_a) = ang.sin_cos();
+        let d_m = (0.68 + next_f32() * 0.32) * max_depth;
+        dolines.push(Doline {
+            cx_m: best_pos[0],
+            cy_m: best_pos[1],
+            rx_m: base_r * r_scale * aspect,
+            ry_m: base_r * r_scale / aspect,
+            cos_a,
+            sin_a,
+            depth_m: d_m,
+        });
+    }
+
+    let rim_noise = FractalParams {
+        freq: 4.5,
+        octaves: 3,
+        lacunarity: 2.05,
+        gain: 0.5,
+        seed: cfg.seed.wrapping_add(313),
+        tileable: hf.scale.tileable,
+    };
+    let joint_a1 = (next_f32() * std::f32::consts::PI).sin_cos();
+    let joint_a2 = (next_f32() * std::f32::consts::PI + 1.35).sin_cos();
+
+    let inv_wm1 = world_m / (w - 1) as f32;
+    let inv_hm1 = world_m / (h - 1) as f32;
+    let n = w * h;
+    let mut drops = vec![0.0f32; n];
+    let mut floor_sed = vec![0.0f32; n];
+    let dol_ref = &dolines;
+
+    // Pack [total_drop, floor_sediment_deposit] in parallel rows
+    let mut pairs = vec![[0.0f32; 2]; n];
+    par_for_each_row_mut(&mut pairs, w, |y, row| {
+        let wy = y as f32 * inv_hm1;
+        let v = y as f32 / (h - 1).max(1) as f32;
+        for (x, dst) in row.iter_mut().enumerate() {
+            let wx = x as f32 * inv_wm1;
+            let u = x as f32 / (w - 1).max(1) as f32;
+            let n_rim = fbm(u, v, rim_noise);
+
+            let mut max_sink_drop = 0.0f32;
+            let mut floor_weight = 0.0f32;
+            for d in dol_ref {
+                let dx = wx - d.cx_m;
+                let dy = wy - d.cy_m;
+                let bound = d.rx_m.max(d.ry_m) * 1.25;
+                if dx.abs() > bound || dy.abs() > bound {
+                    continue;
+                }
+                let lx = (dx * d.cos_a + dy * d.sin_a) / d.rx_m.max(1.0);
+                let ly = (-dx * d.sin_a + dy * d.cos_a) / d.ry_m.max(1.0);
+                let r_norm = (lx.hypot(ly) * (1.0 + 0.14 * n_rim)).max(0.0);
+                if r_norm < 1.0 {
+                    // Steep-walled cenote/doline funnel with flat collapsed sediment floor
+                    let shaped = r_norm.powf(steepness);
+                    let prof = 1.0 - smoothstep(0.16, 1.0, shaped);
+                    let drop_k = prof * d.depth_m;
+                    if drop_k > max_sink_drop {
+                        max_sink_drop = drop_k;
+                        floor_weight = 1.0 - smoothstep(0.0, 0.45, shaped);
+                    }
+                }
+            }
+
+            // Directional limestone karren joint fissures (subtle narrow solution grooves)
+            let fissure_drop = if fissure_amp > 1e-4 {
+                let edge_fade = smoothstep(0.0, 0.06, u)
+                    * smoothstep(0.0, 0.06, 1.0 - u)
+                    * smoothstep(0.0, 0.06, v)
+                    * smoothstep(0.0, 0.06, 1.0 - v);
+                let p1 = (wx * joint_a1.1 + wy * joint_a1.0) / (base_r * 0.42) + n_rim * 0.85;
+                let p2 = (wx * joint_a2.1 + wy * joint_a2.0) / (base_r * 0.58) - n_rim * 0.70;
+                let g1 = (1.0 - p1.sin().abs()).powi(7);
+                let g2 = (1.0 - p2.sin().abs()).powi(7);
+                fissure_amp * edge_fade * g1.max(g2 * 0.72)
+            } else {
+                0.0
+            };
+
+            let total_drop = (max_sink_drop + fissure_drop).min(max_depth);
+            let sed = floor_weight * max_sink_drop * 0.08;
+            *dst = [total_drop, sed];
+        }
+    });
+
+    for (i, [drop, sed]) in pairs.into_iter().enumerate() {
+        drops[i] = drop;
+        floor_sed[i] = sed;
+    }
+
+    for i in 0..n {
+        let drop = drops[i];
+        if drop > 1e-5 {
+            let from_sed = drop.min(hf.sediment[i]);
+            hf.sediment[i] -= from_sed;
+            hf.bedrock[i] -= drop - from_sed;
+            hf.wear[i] += drop;
+            // Re-deposit thin collapsed talus floor sediment without raising total elevation above drop bound
+            let add_s = floor_sed[i].min(drop * 0.20);
+            hf.bedrock[i] -= add_s;
+            hf.sediment[i] += add_s;
+        }
+    }
+}
+
 #[inline]
 pub fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
@@ -943,5 +1159,62 @@ mod tests {
             let (lo, hi) = hf.elevation_range();
             assert!(hi > lo + 50.0, "kind {kind} flat: {lo}..{hi}");
         }
+    }
+
+    #[test]
+    fn karst_dissolve_creates_bounded_closed_sinkholes_and_is_deterministic() {
+        use crate::mask::{FloodConfig, FloodMode, simulate_flood};
+
+        let scale = WorldScale {
+            world_size_m: 1280.0,
+            max_elevation_m: 600.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let mut a = HeightField::new(65, 65, scale);
+        a.bedrock.fill(300.0);
+        let mut b = a.clone();
+
+        let cfg = KarstConfig {
+            count: 14,
+            radius_m: 75.0,
+            depth_m: 35.0,
+            steepness: 2.5,
+            fissures: 0.35,
+            seed: 77,
+        };
+        apply_karst_dissolve(&mut a, cfg);
+        apply_karst_dissolve(&mut b, cfg);
+
+        // 1. Deterministic bit-exact reproducibility & zero non-finite cells
+        assert_eq!(a.count_non_finite(), 0);
+        assert_eq!(a.bedrock, b.bedrock);
+        assert_eq!(a.sediment, b.sediment);
+
+        // 2. Elevation drop strictly bounded by `cfg.depth_m` and carves genuine dolines
+        let (lo, hi) = a.elevation_range();
+        let max_drop = 300.0 - lo;
+        assert!(
+            max_drop > 18.0 && max_drop <= cfg.depth_m + 1e-3,
+            "karst drop {max_drop:.2}m must be in (18, {}]",
+            cfg.depth_m
+        );
+        assert!((hi - 300.0).abs() < 1e-3);
+
+        // 3. Enclosed karst dolines hold strictly positive Priority-Flood storage volume
+        let fl = simulate_flood(
+            &a,
+            FloodConfig {
+                mode: FloodMode::Lake,
+                level_m: 0.0,
+                max_depth_m: None,
+            },
+        );
+        assert!(
+            fl.total_volume_m3 > 50_000.0 && fl.max_depth_m > 15.0,
+            "expected positive closed-basin karst sinkhole storage, got vol={:.1} max_d={:.2}",
+            fl.total_volume_m3,
+            fl.max_depth_m
+        );
     }
 }

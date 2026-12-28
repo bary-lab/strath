@@ -5,8 +5,8 @@
 //! - `highland`: Scottish Highlands wet peat moors, terraced crags, dark lochs & cascading waterfalls
 
 use crate::biome::{
-    BiomeConfig, BiomeMap, BiomeTheme, ScatterConfig, ScatterInstance, compute_biomes,
-    scatter_vegetation_masked,
+    BiomeConfig, BiomeMap, BiomeTheme, PcgPointInstance, PcgScatterConfig, ScatterConfig,
+    ScatterInstance, compute_biomes, scatter_pcg_points, scatter_vegetation_masked,
 };
 use crate::erosion::{
     CoastalConfig, DropletConfig, GlacialConfig, ShallowWaterConfig, ThermalConfig, WindConfig,
@@ -42,11 +42,11 @@ use crate::mask::{
 };
 use crate::noise::FractalParams;
 use crate::tectonics::{
-    BlendMode, CanyonMeanderConfig, LochConfig, StrataConfig, TectonicConfig, VolcanoConfig,
-    apply_canyon_meander, apply_canyon_river_ribbon, apply_domain_warp, apply_fbm,
-    apply_glacial_valley, apply_highland_escarpment, apply_island_archipelago, apply_ridged,
-    apply_river_or_loch_basin, apply_strata_terrace, apply_swiss, apply_tectonic_voronoi,
-    apply_volcano_caldera,
+    BlendMode, CanyonMeanderConfig, KarstConfig, LochConfig, StrataConfig, TectonicConfig,
+    VolcanoConfig, apply_canyon_meander, apply_canyon_river_ribbon, apply_domain_warp, apply_fbm,
+    apply_glacial_valley, apply_highland_escarpment, apply_island_archipelago,
+    apply_karst_dissolve, apply_ridged, apply_river_or_loch_basin, apply_strata_terrace,
+    apply_swiss, apply_tectonic_voronoi, apply_volcano_caldera,
 };
 use crate::volumetric::{ArchConfig, CaveConfig, OverhangCliffConfig, VolumetricFeature};
 use std::collections::HashMap;
@@ -100,6 +100,8 @@ pub struct TerrainPackage {
     pub biomes: BiomeMap,
     pub hydrology: HydrologyResult,
     pub scatter: Vec<ScatterInstance>,
+    /// Open-world PCG blue-noise Poisson-disk scattered instances (`scatter_points`) exportable as `scatter.geojson`.
+    pub pcg_points: Vec<PcgPointInstance>,
     pub masks: MaskRegister,
     /// True 3D volumetric SDF features (overhangs, natural arches, caves) breaking the 2.5D ceiling.
     pub volumetric_features: Vec<VolumetricFeature>,
@@ -466,6 +468,7 @@ pub fn execute_pipeline(
     let mut scatter_cfg: Option<ScatterConfig> = None;
     let mut scatter_mask_spec: Option<String> = None;
     let mut masks = MaskRegister::new();
+    let mut pcg_points: Vec<PcgPointInstance> = Vec::new();
     let mut volumetric_features: Vec<VolumetricFeature> = Vec::new();
     let mut roads: Vec<RoutedRoad> = Vec::new();
     let mut graded_pads: Vec<GradePadResult> = Vec::new();
@@ -626,6 +629,7 @@ pub fn execute_pipeline(
                 | "fjord"
                 | "island"
                 | "highland"
+                | "karst_dissolve"
                 | "loch"
                 | "normalize"
                 | "flatten_spline"
@@ -1264,6 +1268,20 @@ pub fn execute_pipeline(
             "highland" => {
                 apply_highland_escarpment(&mut hf, get_f32(&st.args, "relief", 1300.0), stage_seed);
             }
+            "karst_dissolve" => {
+                let d = KarstConfig::default();
+                apply_karst_dissolve(
+                    &mut hf,
+                    KarstConfig {
+                        count: get_usize(&st.args, "count", d.count),
+                        radius_m: get_f32(&st.args, "radius", d.radius_m),
+                        depth_m: get_f32(&st.args, "depth", d.depth_m),
+                        steepness: get_f32(&st.args, "steepness", d.steepness),
+                        fissures: get_f32(&st.args, "fissures", d.fissures),
+                        seed: stage_seed,
+                    },
+                );
+            }
             "loch" => {
                 apply_river_or_loch_basin(
                     &mut hf,
@@ -1523,6 +1541,27 @@ pub fn execute_pipeline(
                 });
                 scatter_mask_spec = stage_mask_spec.clone();
             }
+            "scatter_points" => {
+                let d = PcgScatterConfig::default();
+                let mask_vec = match st.args.get("mask") {
+                    Some(mspec) => Some(resolve_mask(&masks, mspec)?),
+                    None => None,
+                };
+                let cfg = PcgScatterConfig {
+                    min_dist_m: get_f32(&st.args, "min_dist", d.min_dist_m),
+                    threshold: get_f32(&st.args, "threshold", d.threshold),
+                    max_slope_deg: get_f32(&st.args, "max_slope", d.max_slope_deg),
+                    max_count: get_usize(&st.args, "max_count", get_usize(&st.args, "max", d.max_count)),
+                    tag: st
+                        .args
+                        .get("tag")
+                        .cloned()
+                        .unwrap_or(d.tag),
+                    seed: stage_seed as u64,
+                };
+                let pts = scatter_pcg_points(&hf, mask_vec.as_deref(), &cfg)?;
+                pcg_points.extend(pts);
+            }
             other => {
                 return Err(format!("unknown DSL stage `{other}`"));
             }
@@ -1562,6 +1601,7 @@ pub fn execute_pipeline(
         biomes,
         hydrology,
         scatter,
+        pcg_points,
         masks,
         volumetric_features,
         roads,

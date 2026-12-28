@@ -582,6 +582,264 @@ pub fn scatter_vegetation(
     scatter_vegetation_masked(hf, biomes, cfg, None)
 }
 
+/// Configuration for Open-World PCG Bridson blue-noise Poisson-disk point scattering (`scatter_points`).
+#[derive(Debug, Clone)]
+pub struct PcgScatterConfig {
+    /// Strict minimum pairwise Euclidean spacing in meters (`> 0`, default `25.0`).
+    pub min_dist_m: f32,
+    /// Minimum mask inclusion value in `[0.0, 1.0]` when a named mask is provided (default `0.35`).
+    pub threshold: f32,
+    /// Maximum allowable terrain slope in degrees (default `35.0`).
+    pub max_slope_deg: f32,
+    /// Maximum number of scattered instances to emit (default `2000`).
+    pub max_count: usize,
+    /// Semantic asset tag attached to every instance (`"trees"`, `"boulders"`, etc.).
+    pub tag: String,
+    pub seed: u64,
+}
+
+impl Default for PcgScatterConfig {
+    fn default() -> Self {
+        Self {
+            min_dist_m: 25.0,
+            threshold: 0.35,
+            max_slope_deg: 35.0,
+            max_count: 2000,
+            tag: "points".to_string(),
+            seed: 42,
+        }
+    }
+}
+
+/// A single PCG scattered world instance with exact 3D position, unit surface normal, slope,
+/// scale, yaw angle, and semantic tag (directly exportable to `scatter.geojson`).
+#[derive(Debug, Clone)]
+pub struct PcgPointInstance {
+    pub x_m: f32,
+    pub y_m: f32,
+    pub z_m: f32,
+    pub normal: [f32; 3],
+    pub slope_deg: f32,
+    pub scale: f32,
+    pub yaw_deg: f32,
+    pub tag: String,
+}
+
+/// Bridson $O(N)$ blue-noise Poisson-disk sampler filtered by an optional `[0, 1]` mask
+/// (`mask >= cfg.threshold`) and strict maximum surface slope (`slope <= cfg.max_slope_deg`).
+/// Guarantees every emitted pair satisfies `dist(i, j) >= cfg.min_dist_m` (zero overlap).
+pub fn scatter_pcg_points(
+    hf: &HeightField,
+    mask: Option<&[f32]>,
+    cfg: &PcgScatterConfig,
+) -> Result<Vec<PcgPointInstance>, String> {
+    if !cfg.min_dist_m.is_finite() || cfg.min_dist_m <= 0.0 {
+        return Err("scatter_points `min_dist` must be finite and > 0".into());
+    }
+    if !cfg.max_slope_deg.is_finite() || cfg.max_slope_deg < 0.0 {
+        return Err("scatter_points `max_slope` must be finite and >= 0".into());
+    }
+    let w = hf.width;
+    let h = hf.height;
+    if w < 2 || h < 2 || cfg.max_count == 0 {
+        return Ok(Vec::new());
+    }
+    if let Some(m) = mask
+        && m.len() != w * h
+    {
+        return Err(format!(
+            "scatter_points mask length {} does not match terrain {}",
+            m.len(),
+            w * h
+        ));
+    }
+
+    let r = cfg.min_dist_m.max(0.5);
+    let r_sq = (r as f64) * (r as f64);
+    let world_m = hf.scale.world_size_m.max(1.0);
+    let grid_cell = r / std::f32::consts::SQRT_2;
+    let gw = (world_m / grid_cell).ceil().clamp(1.0, 4096.0) as usize;
+    let gh = gw;
+    let eff_cell = world_m / gw as f32;
+
+    let thresh = cfg.threshold.clamp(0.0, 1.0);
+    let max_slope = cfg.max_slope_deg.clamp(0.0, 89.9);
+    let sea = hf.scale.sea_level_m;
+
+    let is_eligible = |x_m: f32, y_m: f32| -> Option<(usize, usize, f32)> {
+        if x_m < 0.0 || y_m < 0.0 || x_m > world_m || y_m > world_m {
+            return None;
+        }
+        let fx = (x_m / world_m) * (w - 1) as f32;
+        let fy = (y_m / world_m) * (h - 1) as f32;
+        let gx = (fx.round() as usize).min(w - 1);
+        let gy = (fy.round() as usize).min(h - 1);
+        let idx = gy * w + gx;
+        let elev = hf.elevation_idx(idx);
+        if !elev.is_finite() || elev <= sea || hf.lake[idx] > 0.25 {
+            return None;
+        }
+        if let Some(m) = mask
+            && m[idx] < thresh
+        {
+            return None;
+        }
+        let slope_deg = hf.slope_rad(gx, gy).to_degrees();
+        if !slope_deg.is_finite() || slope_deg > max_slope {
+            return None;
+        }
+        Some((gx, gy, slope_deg))
+    };
+
+    // Collect eligible grid coordinates so even sparse masks seed Bridson reliably
+    let mut eligible_cells: Vec<[f32; 2]> = Vec::new();
+    let inv_wm1 = world_m / (w - 1) as f32;
+    let inv_hm1 = world_m / (h - 1) as f32;
+    for gy in 0..h {
+        let wy = gy as f32 * inv_hm1;
+        for gx in 0..w {
+            let wx = gx as f32 * inv_wm1;
+            if is_eligible(wx, wy).is_some() {
+                eligible_cells.push([wx, wy]);
+            }
+        }
+    }
+    if eligible_cells.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut grid = vec![usize::MAX; gw * gh];
+    let mut points: Vec<[f32; 2]> = Vec::new();
+    let mut active: Vec<usize> = Vec::new();
+    let mut out: Vec<PcgPointInstance> = Vec::new();
+    let mut rng = Rng::new(cfg.seed);
+
+    let fits = |x: f32, y: f32, grid: &[usize], points: &[[f32; 2]]| -> bool {
+        if x < 0.0 || y < 0.0 || x > world_m || y > world_m {
+            return false;
+        }
+        let cx = ((x / eff_cell) as usize).min(gw - 1);
+        let cy = ((y / eff_cell) as usize).min(gh - 1);
+        let x0 = cx.saturating_sub(2);
+        let y0 = cy.saturating_sub(2);
+        let x1 = (cx + 2).min(gw - 1);
+        let y1 = (cy + 2).min(gh - 1);
+        for yy in y0..=y1 {
+            let row_off = yy * gw;
+            for xx in x0..=x1 {
+                let idx = grid[row_off + xx];
+                if idx != usize::MAX {
+                    let p = points[idx];
+                    let dx = (p[0] - x) as f64;
+                    let dy = (p[1] - y) as f64;
+                    if dx * dx + dy * dy < r_sq {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    };
+
+    let push_point = |x: f32,
+                      y: f32,
+                      gx: usize,
+                      gy: usize,
+                      slope_deg: f32,
+                      grid: &mut [usize],
+                      points: &mut Vec<[f32; 2]>,
+                      active: &mut Vec<usize>,
+                      out: &mut Vec<PcgPointInstance>,
+                      rng: &mut Rng| {
+        let idx = points.len();
+        points.push([x, y]);
+        active.push(idx);
+        let cx = ((x / eff_cell) as usize).min(gw - 1);
+        let cy = ((y / eff_cell) as usize).min(gh - 1);
+        grid[cy * gw + cx] = idx;
+
+        let fx = (x / world_m) * (w - 1) as f32;
+        let fy = (y / world_m) * (h - 1) as f32;
+        let z_m = hf.sample_height_and_grad(fx, fy).0;
+        let raw_n = hf.normal_at(gx, gy);
+        let n_len = (raw_n[0] * raw_n[0] + raw_n[1] * raw_n[1] + raw_n[2] * raw_n[2])
+            .sqrt()
+            .max(1e-6);
+        let normal = [raw_n[0] / n_len, raw_n[1] / n_len, raw_n[2] / n_len];
+        out.push(PcgPointInstance {
+            x_m: x,
+            y_m: y,
+            z_m,
+            normal,
+            slope_deg,
+            scale: rng.range_f32(0.75, 1.35),
+            yaw_deg: rng.next_f32() * 360.0,
+            tag: cfg.tag.clone(),
+        });
+    };
+
+    // Multi-seed across eligible regions so disconnected mask islands are all populated
+    let seed_budget = eligible_cells.len().min(64);
+    for _ in 0..seed_budget {
+        if out.len() >= cfg.max_count {
+            break;
+        }
+        let pick = eligible_cells[(rng.next_u64() as usize) % eligible_cells.len()];
+        if fits(pick[0], pick[1], &grid, &points)
+            && let Some((gx, gy, sl)) = is_eligible(pick[0], pick[1])
+        {
+            push_point(
+                pick[0],
+                pick[1],
+                gx,
+                gy,
+                sl,
+                &mut grid,
+                &mut points,
+                &mut active,
+                &mut out,
+                &mut rng,
+            );
+        }
+    }
+
+    let k_attempts = 24;
+    while !active.is_empty() && out.len() < cfg.max_count {
+        let a_i = (rng.next_u64() as usize) % active.len();
+        let base = points[active[a_i]];
+        let mut found = false;
+        for _ in 0..k_attempts {
+            let ang = rng.next_f32() * TAU;
+            let rad = rng.range_f32(r, 2.0 * r);
+            let cx = base[0] + ang.cos() * rad;
+            let cy = base[1] + ang.sin() * rad;
+            if fits(cx, cy, &grid, &points)
+                && let Some((gx, gy, sl)) = is_eligible(cx, cy)
+            {
+                push_point(
+                    cx,
+                    cy,
+                    gx,
+                    gy,
+                    sl,
+                    &mut grid,
+                    &mut points,
+                    &mut active,
+                    &mut out,
+                    &mut rng,
+                );
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            active.swap_remove(a_i);
+        }
+    }
+
+    Ok(out)
+}
+
 #[inline]
 fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
@@ -682,5 +940,68 @@ mod tests {
             north_moss_forest > south_moss_forest + 1.0,
             "shaded north slope must retain richer moss/conifer cover ({north_moss_forest:.2}) than south ({south_moss_forest:.2})"
         );
+    }
+
+    #[test]
+    fn pcg_scatter_enforces_strict_blue_noise_min_dist_mask_threshold_and_slope_cap() {
+        let scale = WorldScale {
+            world_size_m: 1000.0,
+            max_elevation_m: 800.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let mut hf = HeightField::new(65, 65, scale);
+        // Gentle plane on left half (x < 32), steep cliff on right half (x >= 32)
+        for y in 0..65 {
+            for x in 0..65 {
+                let i = hf.idx(x, y);
+                hf.bedrock[i] = if x < 32 {
+                    150.0 + (y as f32) * 1.5
+                } else {
+                    150.0 + ((x - 31) as f32) * 24.0
+                };
+            }
+        }
+        // Mask active only in top-left quadrant (x < 32 && y < 32)
+        let mut mask = vec![0.0f32; 65 * 65];
+        for y in 0..32 {
+            for x in 0..32 {
+                mask[y * 65 + x] = 0.85;
+            }
+        }
+
+        let cfg = PcgScatterConfig {
+            min_dist_m: 25.0,
+            threshold: 0.35,
+            max_slope_deg: 20.0,
+            max_count: 400,
+            tag: "trees".into(),
+            seed: 42,
+        };
+        let pts = scatter_pcg_points(&hf, Some(&mask), &cfg).unwrap();
+        assert!(pts.len() >= 40, "expected dense blue-noise scatter, got {}", pts.len());
+
+        for (i, a) in pts.iter().enumerate() {
+            assert_eq!(a.tag, "trees");
+            assert!(a.slope_deg <= cfg.max_slope_deg + 1e-4);
+            let gx = ((a.x_m / scale.world_size_m) * 64.0).round() as usize;
+            let gy = ((a.y_m / scale.world_size_m) * 64.0).round() as usize;
+            assert!(
+                mask[gy * 65 + gx] >= cfg.threshold,
+                "point ({},{}) fell outside mask threshold",
+                gx,
+                gy
+            );
+            let n_len = (a.normal[0].powi(2) + a.normal[1].powi(2) + a.normal[2].powi(2)).sqrt();
+            assert!((n_len - 1.0).abs() < 1e-4);
+            for b in &pts[i + 1..] {
+                let d = (a.x_m - b.x_m).hypot(a.y_m - b.y_m);
+                assert!(
+                    d >= cfg.min_dist_m - 1e-4,
+                    "pairwise spacing violation: {d:.5} < {}",
+                    cfg.min_dist_m
+                );
+            }
+        }
     }
 }

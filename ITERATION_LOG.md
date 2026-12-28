@@ -486,3 +486,16 @@
   - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
   - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**118/118**（94 单元测试 + 24 集成测试）全绿！
   - 双档 `release-lite` 体积：`lite` = **832.4 KiB (`852,368 B`, `<= 900 KB`)**、`full` = **2.28 MiB (`2,387,872 B`, `<= 2.64 MiB`)**。
+
+## `v3.5.14` — 突破 120+ 双模式测试里程碑：喀斯特溶蚀天坑 (`karst_dissolve`) & PCG 蓝噪声散布 (`scatter_points` → `scatter.geojson`，58 算子)
+- **物理驱动喀斯特溶蚀天坑与裂隙算子 ([`src/tectonics.rs`](./src/tectonics.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs))**：
+  - 新增第 57 个 DSL 算子 `karst_dissolve`（`apply_karst_dissolve`、`KarstConfig`）：结合缓坡台地与汇流偏置选址生成陡壁平底漏斗状天坑（Doline/Cenote）与定向石灰岩节理溶沟（karren fissures），严格限制总高程下切不超 `depth` 且确定性比特级复现。
+  - 单元测试验证平坦石灰岩台地溶蚀后产生正 Priority-Flood 封闭蓄水体积、下切深度严格受 `depth` 约束且双次运行完全一致。
+- **开放世界 PCG Bridson 蓝噪声 Poisson-Disk 散布与 `scatter.geojson` ([`src/biome.rs`](./src/biome.rs), [`src/io/geojson.rs`](./src/io/geojson.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/main.rs`](./src/main.rs), [`src/mcp.rs`](./src/mcp.rs), [`src/wasm_api.rs`](./src/wasm_api.rs))**：
+  - 新增第 58 个 DSL 算子 `scatter_points`（`scatter_pcg_points`、`PcgScatterConfig`、`PcgPointInstance`）：支持任意命名遮罩（`mask >= threshold`）与最大坡度联合过滤，采用 Bridson $O(N)$ 空间哈希网格蓝噪声采样，精确输出 3D 坐标 `(x,y,z)`、单位法线、坡度、随机缩放与偏航角，并自动导出标准 RFC 7946 `scatter.geojson` 与 `wasm_api` `pcg_scatter` 统计。
+  - 单元与端到端 CLI 集成测试逐点校验所有实例对间距严格满足 $d_{ij} \ge \text{min\_dist} - 10^{-4}$（100% 零重叠）、全部满足遮罩阈值与坡度上限、MCP `strath_list` 精确暴露 **58 个 DSL 算子**。
+- **全栈三目标验证、安全审计与体积核验**：
+  - `#![forbid(unsafe_code)]`：`0` `unsafe`、`0` 生产 `.unwrap()/.expect()`。
+  - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
+  - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**123/123**（98 单元测试 + 25 集成测试）全绿，正式突破 120+ 双模式测试里程碑！
+  - 双档 `release-lite` 体积：`lite` = **848.6 KiB (`868,960 B`, `<= 900 KB`)**、`full` = **2.28 MiB (`2,387,952 B`, `<= 2.64 MiB`, 仅增 `+80 B`)**。

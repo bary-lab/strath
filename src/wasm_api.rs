@@ -107,6 +107,14 @@ pub fn generate_and_eval_json(
             )
         })
         .collect();
+    let area_km2 = ((pkg.field.scale.world_size_m.max(1.0) as f64)
+        * (pkg.field.scale.world_size_m.max(1.0) as f64))
+        / 1_000_000.0;
+    let pcg_scatter_json = format!(
+        "{{\"count\":{},\"density_per_km2\":{:.2}}}",
+        pkg.pcg_points.len(),
+        pkg.pcg_points.len() as f64 / area_km2
+    );
     Ok(format!(
         concat!(
             "{{\n",
@@ -121,6 +129,7 @@ pub fn generate_and_eval_json(
             "  \"roads\": {},\n",
             "  \"graded_pads\": [{}],\n",
             "  \"corridors\": [{}],\n",
+            "  \"pcg_scatter\": {},\n",
             "  \"masks\": {},\n",
             "  \"volumetric_features\": {},\n",
             "  \"flood\": {},\n",
@@ -143,6 +152,7 @@ pub fn generate_and_eval_json(
         pkg.roads.len(),
         pads_json.join(","),
         corr_json.join(","),
+        pcg_scatter_json,
         pkg.masks.len(),
         pkg.volumetric_features.len(),
         flood_json,
@@ -417,5 +427,26 @@ world res=64 size=1600 max_h=1000 sea=0 seed=63
         let tpi = parsed.get("tpi").expect("tpi telemetry must exist");
         assert!(tpi.get("mean_tri").and_then(JsonVal::as_f64).unwrap_or(0.0) > 1.0);
         assert!(tpi.get("tpi_std").and_then(JsonVal::as_f64).unwrap_or(0.0) > 1.0);
+    }
+
+    #[test]
+    fn wasm_api_supports_karst_dissolve_and_pcg_scatter_points() {
+        let dsl = "\
+world res=64 size=1280 max_h=800 sea=0 seed=64
+| fbm freq=1.1 oct=3 amp=120 mode=replace
+| normalize min=200 max=320
+| karst_dissolve count=16 radius=75 depth=35 steepness=2.5 fissures=0.35 seed=64
+| mask_twi min_slope=0.01 out=twi_wet
+| scatter_points mask=twi_wet min_dist=28 threshold=0.25 max_slope=35 max_count=400 tag=trees seed=64
+| hydro fill_lakes=false
+| biome theme=alpine
+";
+        let out = generate_and_eval_json(dsl, 64, None).unwrap();
+        let parsed = parse_json(&out).unwrap();
+        let pcg = parsed
+            .get("pcg_scatter")
+            .expect("pcg_scatter telemetry must exist");
+        assert!(pcg.get("count").and_then(JsonVal::as_f64).unwrap_or(0.0) >= 20.0);
+        assert!(pcg.get("density_per_km2").and_then(JsonVal::as_f64).unwrap_or(0.0) > 10.0);
     }
 }

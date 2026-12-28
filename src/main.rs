@@ -15,6 +15,7 @@ use strath::gpu::{
 use strath::hydrology::compute_watersheds;
 use strath::io::geojson::{
     export_contours_geojson, export_flood_zones_geojson, export_roads_geojson,
+    export_scatter_geojson,
 };
 use strath::io::html::write_html_inspector;
 use strath::io::mesh::{
@@ -574,6 +575,15 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
             ffield.flooded_area_pct,
             ffield.total_volume_m3
         ));
+    }
+
+    if !pkg.pcg_points.is_empty() || do_export_all {
+        let p_sc = dir.join("scatter.geojson");
+        let n_sc = export_scatter_geojson(&p_sc, &pkg.pcg_points, pkg.field.scale.world_size_m)
+            .map_err(|e| io_err("write", &p_sc, e))?;
+        if !pkg.pcg_points.is_empty() {
+            mesh_summary.push_str(&format!(" | pcg_scatter={n_sc}pts"));
+        }
     }
 
     if do_volumetric || (do_export_all && !pkg.volumetric_features.is_empty()) {

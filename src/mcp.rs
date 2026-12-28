@@ -12,6 +12,7 @@ use crate::gpu::{ComputeBackend, active_device_info};
 use crate::hydrology::compute_watersheds;
 use crate::io::geojson::{
     export_contours_geojson, export_flood_zones_geojson, export_roads_geojson,
+    export_scatter_geojson,
 };
 use crate::io::html::write_html_inspector;
 use crate::io::mesh::{
@@ -121,10 +122,10 @@ impl McpServer {
                         "{{\"engine\":\"strath {}\",\"device\":\"{} ({})\",\"gpu\":{},",
                         "\"presets\":[\"alpine\",\"canyon\",\"volcanic\",\"highland\"],",
                         "\"dsl_ops\":[\"world\",\"import_dem\",\"import_asc\",\"import_r16\",\"import_png\",\"import_geojson\",\"ridged\",\"swiss\",\"fbm\",\"warp\",\"tectonic\",\"strata\",",
-                        "\"volcano\",\"canyon\",\"canyon_river\",\"glacial_valley\",\"island\",\"highland\",\"loch\",\"normalize\",",
+                        "\"volcano\",\"canyon\",\"canyon_river\",\"glacial_valley\",\"island\",\"highland\",\"karst_dissolve\",\"loch\",\"normalize\",",
                         "\"flatten_spline\",\"stamp_plateau\",\"grade_pad\",\"carve_corridor\",\"auto_road\",\"overhang_cliff\",\"carve_arch\",\"carve_cave\",",
                         "\"mask_height\",\"mask_slope\",\"mask_curvature\",\"mask_flow\",\"mask_cavity\",\"mask_insolation\",\"mask_watershed\",\"mask_snow_drift\",\"mask_viewshed\",\"mask_landslide\",\"mask_landform\",\"mask_flood\",\"mask_twi\",\"mask_wind_exposure\",\"mask_tpi\",\"mask_combine\",\"mask_blur\",\"apply_hardness\",",
-                        "\"erode_sw\",\"erode_drop\",\"thermal\",\"erode_glacial\",\"erode_coastal\",\"erode_wind\",\"hydro\",\"plunge_pools\",\"biome\",\"scatter\"]}}"
+                        "\"erode_sw\",\"erode_drop\",\"thermal\",\"erode_glacial\",\"erode_coastal\",\"erode_wind\",\"hydro\",\"plunge_pools\",\"biome\",\"scatter\",\"scatter_points\"]}}"
                     ),
                     env!("CARGO_PKG_VERSION"),
                     escape_json_str(&dev.name),
@@ -366,6 +367,12 @@ impl McpServer {
                 }
                 export_default_splatmap(&dir.join("splatmap.png"), &pkg.field, &pkg.biomes, 1.0)
                     .map_err(|e| e.to_string())?;
+                export_scatter_geojson(
+                    &dir.join("scatter.geojson"),
+                    &pkg.pcg_points,
+                    pkg.field.scale.world_size_m,
+                )
+                .map_err(|e| e.to_string())?;
 
                 let [mesh0, mesh1, mesh2, mesh3] =
                     build_rtin_lod_pyramid(&pkg.field, lod_err, 513, true);
@@ -432,7 +439,7 @@ impl McpServer {
                         "\"lod_pyramid_triangles\":[{},{},{},{}],\"named_masks\":{},\"volumetric_triangles\":{},",
                         "\"files\":[\"height16.png\",\"height16.r16\",\"height16_unity.raw\",\"height32.exr\",\"height32.tif\",\"height32.asc\",\"normal.png\",",
                         "\"albedo.png\",\"orm.png\",\"erosion_masks.png\",",
-                        "\"splat0.png\",\"splat1.png\",\"splatmap.png\",\"scatter.csv\",\"rivers.geojson\",\"contours.geojson\",\"watersheds.json\",",
+                        "\"splat0.png\",\"splat1.png\",\"splatmap.png\",\"scatter.csv\",\"scatter.geojson\",\"rivers.geojson\",\"contours.geojson\",\"watersheds.json\",",
                         "\"terrain_lod0.glb\",\"terrain_lod1.glb\",\"terrain_lod2.glb\",\"terrain_lod3.glb\",\"terrain_pbr_lod0.glb\",\"terrain_lod0.obj\",\"terrain_lod0.usda\"]}}"
                     ),
                     escape_json_str(out_dir),

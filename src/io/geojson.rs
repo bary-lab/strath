@@ -5,8 +5,9 @@
 //! geometries, automatically projecting normalized UV `[0..1]`, metric `[0..world_size_m]`, or
 //! geographic lon/lat bounding-box coordinates onto the terrain grid.
 
+use crate::biome::PcgPointInstance;
 use crate::field::HeightField;
-use crate::json::{JsonVal, parse_json};
+use crate::json::{JsonVal, escape_json_str, parse_json};
 use crate::level::{
     PlateauConfig, RoutedRoad, SplineFlattenConfig, apply_flatten_spline, apply_stamp_plateau,
 };
@@ -1025,6 +1026,51 @@ pub fn export_flood_zones_geojson(
     Ok(count)
 }
 
+/// Encodes PCG blue-noise scattered instances (`scatter_points`) as a standards-compliant
+/// GeoJSON `FeatureCollection` of 3D `Point` features (`[x_m, y_m, z_m]`, `tag`, `nx`, `ny`,
+/// `nz`, `slope_deg`, `scale`, `yaw_deg`) directly importable by Unreal / Unity / Blender / QGIS.
+pub fn encode_scatter_geojson(points: &[PcgPointInstance], world_size_m: f32) -> String {
+    let area_km2 = ((world_size_m.max(1.0) as f64) * (world_size_m.max(1.0) as f64)) / 1_000_000.0;
+    let density = points.len() as f64 / area_km2;
+    let mut out = String::with_capacity(points.len() * 140 + 200);
+    out.push_str("{\n  \"type\": \"FeatureCollection\",\n");
+    out.push_str(&format!(
+        "  \"properties\": {{\"count\":{},\"density_per_km2\":{:.2}}},\n",
+        points.len(),
+        density
+    ));
+    out.push_str("  \"features\": [\n");
+    for (i, p) in points.iter().enumerate() {
+        let comma = if i + 1 < points.len() { "," } else { "" };
+        out.push_str(&format!(
+            "    {{\"type\":\"Feature\",\"properties\":{{\"tag\":\"{}\",\"nx\":{:.4},\"ny\":{:.4},\"nz\":{:.4},\"slope_deg\":{:.2},\"scale\":{:.3},\"yaw_deg\":{:.2}}},\"geometry\":{{\"type\":\"Point\",\"coordinates\":[{:.2},{:.2},{:.2}]}}}}{comma}\n",
+            escape_json_str(&p.tag),
+            p.normal[0],
+            p.normal[1],
+            p.normal[2],
+            p.slope_deg,
+            p.scale,
+            p.yaw_deg,
+            p.x_m,
+            p.y_m,
+            p.z_m
+        ));
+    }
+    out.push_str("  ]\n}\n");
+    out
+}
+
+/// Writes PCG blue-noise scattered instances to `scatter.geojson`.
+pub fn export_scatter_geojson(
+    path: &Path,
+    points: &[PcgPointInstance],
+    world_size_m: f32,
+) -> io::Result<usize> {
+    let text = encode_scatter_geojson(points, world_size_m);
+    std::fs::write(path, text)?;
+    Ok(points.len())
+}
+
 /// Exports topographic iso-elevation contour lines as a standards-compliant GeoJSON
 /// `FeatureCollection` of `LineString` features (`elevation_m`, `is_index`, `interval_m`).
 pub fn export_contours_geojson(
@@ -1328,5 +1374,43 @@ mod tests {
         assert!(props.get("total_volume_m3").and_then(JsonVal::as_f64).unwrap_or(0.0) > 500_000.0);
         let feats = parsed.get("features").and_then(JsonVal::as_array).unwrap();
         assert_eq!(feats.len(), count);
+    }
+
+    #[test]
+    fn scatter_geojson_encodes_valid_3d_points_and_pcg_properties() {
+        let pts = vec![
+            PcgPointInstance {
+                x_m: 120.5,
+                y_m: 340.25,
+                z_m: 412.75,
+                normal: [0.0, 1.0, 0.0],
+                slope_deg: 0.0,
+                scale: 1.12,
+                yaw_deg: 135.5,
+                tag: "trees".into(),
+            },
+            PcgPointInstance {
+                x_m: 260.0,
+                y_m: 510.0,
+                z_m: 388.5,
+                normal: [0.1, 0.99, 0.1],
+                slope_deg: 8.1,
+                scale: 0.88,
+                yaw_deg: 42.0,
+                tag: "boulders".into(),
+            },
+        ];
+        let text = encode_scatter_geojson(&pts, 1000.0);
+        let parsed = parse_json(&text).expect("scatter.geojson must parse as valid RFC 8259 JSON");
+        assert_eq!(
+            parsed.get("type").and_then(JsonVal::as_str),
+            Some("FeatureCollection")
+        );
+        let feats = parsed.get("features").and_then(JsonVal::as_array).unwrap();
+        assert_eq!(feats.len(), 2);
+        assert_eq!(
+            feats[0].get("properties").and_then(|p| p.get("tag")).and_then(JsonVal::as_str),
+            Some("trees")
+        );
     }
 }
