@@ -2122,6 +2122,219 @@ pub fn mask_twi(hf: &HeightField, cfg: TwiConfig) -> (MaskField, TwiField) {
     (mask, field)
 }
 
+/// Configuration for Winstral (2002) upwind terrain wind exposure & shelter index (`mask_wind_exposure`).
+#[derive(Debug, Clone, Copy)]
+pub struct WindExposureConfig {
+    /// Meteorological direction wind is blowing **FROM** in degrees:
+    /// `0°` = North (`-Z`), `90°` = East (`+X`), `180°` = South (`+Z`), `270°` = West (`-X`).
+    pub azimuth_deg: f32,
+    /// Upwind sector averaging width in degrees (default `30.0`, Winstral 2002 standard; `0` = single ray).
+    pub sector_deg: f32,
+    /// Maximum upwind search distance in meters (default `300.0`).
+    pub max_dist_m: f32,
+}
+
+impl Default for WindExposureConfig {
+    fn default() -> Self {
+        Self {
+            azimuth_deg: 270.0,
+            sector_deg: 30.0,
+            max_dist_m: 300.0,
+        }
+    }
+}
+
+/// Winstral (2002) upwind wind exposure & shelter field ($Sx$ in degrees + normalized `[0, 1]` exposure).
+#[derive(Debug, Clone)]
+pub struct WindExposureField {
+    pub width: usize,
+    pub height: usize,
+    /// Winstral $Sx$ upwind maximum horizon elevation angle in degrees:
+    /// negative = windward exposed ridge, positive = leeward sheltered basin.
+    pub sx_deg: Vec<f32>,
+    /// Normalized `[0.0, 1.0]` wind exposure mask (`1.0` = windward exposed, `0.0` = leeward sheltered).
+    pub exposure: Vec<f32>,
+    /// Spatial mean Winstral $Sx$ angle in degrees.
+    pub mean_sx_deg: f32,
+    /// Percentage of cells classified as wind-exposed (`sx_deg < -2.0°`).
+    pub exposed_pct: f32,
+    /// Percentage of cells classified as leeward-sheltered (`sx_deg > +5.0°`).
+    pub sheltered_pct: f32,
+}
+
+/// Computes Winstral (2002) upwind terrain exposure index $Sx$:
+/// `Sx = max atan2(h_upwind - h0, d)` averaged over an upwind sector `cfg.sector_deg` centered at
+/// meteorological wind-from azimuth `cfg.azimuth_deg` up to `cfg.max_dist_m`.
+pub fn compute_wind_exposure(hf: &HeightField, cfg: WindExposureConfig) -> WindExposureField {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    if w < 2 || h < 2 {
+        return WindExposureField {
+            width: w,
+            height: h,
+            sx_deg: vec![0.0; n],
+            exposure: vec![0.5; n],
+            mean_sx_deg: 0.0,
+            exposed_pct: 0.0,
+            sheltered_pct: 0.0,
+        };
+    }
+
+    let heights = hf.combined_heights();
+    let cell_m = hf.cell_size_m().max(0.25);
+    let max_dist = cfg.max_dist_m.max(cell_m);
+    let max_steps = ((max_dist / cell_m).ceil() as usize).clamp(1, w.max(h));
+    let tileable = hf.scale.tileable;
+
+    // Build upwind sector ray directions (`+X` = East, `-Y` = North, `+Y` = South, `-X` = West)
+    let sector = cfg.sector_deg.clamp(0.0, 120.0);
+    let ray_count = if sector < 1.0 {
+        1usize
+    } else {
+        (((sector / 5.0).round() as usize) | 1).clamp(3, 15)
+    };
+    let mut rays: Vec<[f32; 2]> = Vec::with_capacity(ray_count);
+    for k in 0..ray_count {
+        let offset = if ray_count == 1 {
+            0.0
+        } else {
+            -0.5 * sector + sector * (k as f32 / (ray_count - 1) as f32)
+        };
+        let az_rad = (cfg.azimuth_deg + offset).to_radians();
+        // Meteorological wind-FROM direction: 0° = North (-Y), 90° = East (+X), 270° = West (-X)
+        rays.push([az_rad.sin(), -az_rad.cos()]);
+    }
+
+    // Progressive step distances: 1-cell near-field precision, 2-cell far-field efficiency
+    let mut step_cells: Vec<f32> = Vec::with_capacity(64);
+    let mut s = 1.0f32;
+    let max_s = max_steps as f32;
+    while s <= max_s {
+        step_cells.push(s);
+        s += if s < 24.0 { 1.0 } else { 2.0 };
+    }
+
+    let sample_h = |fx: f32, fy: f32| -> Option<f32> {
+        let (x0, x1, tx) = if tileable {
+            let wf = w as f32;
+            let wx = fx.rem_euclid(wf);
+            let ix = (wx.floor() as usize) % w;
+            (ix, (ix + 1) % w, wx - wx.floor())
+        } else {
+            if fx < 0.0 || fx > (w - 1) as f32 {
+                return None;
+            }
+            let ix = (fx.floor() as usize).min(w - 1);
+            (ix, (ix + 1).min(w - 1), fx - ix as f32)
+        };
+        let (y0, y1, ty) = if tileable {
+            let hf_f = h as f32;
+            let wy = fy.rem_euclid(hf_f);
+            let iy = (wy.floor() as usize) % h;
+            (iy, (iy + 1) % h, wy - wy.floor())
+        } else {
+            if fy < 0.0 || fy > (h - 1) as f32 {
+                return None;
+            }
+            let iy = (fy.floor() as usize).min(h - 1);
+            (iy, (iy + 1).min(h - 1), fy - iy as f32)
+        };
+        let h00 = heights[y0 * w + x0];
+        let h10 = heights[y0 * w + x1];
+        let h01 = heights[y1 * w + x0];
+        let h11 = heights[y1 * w + x1];
+        Some(
+            h00 * (1.0 - tx) * (1.0 - ty)
+                + h10 * tx * (1.0 - ty)
+                + h01 * (1.0 - tx) * ty
+                + h11 * tx * ty,
+        )
+    };
+
+    let mut pairs = vec![[0.0f32, 0.5f32]; n];
+    let rays_ref = &rays;
+    let steps_ref = &step_cells;
+
+    par_for_each_row_mut(&mut pairs, w, |y, row| {
+        for (x, dst) in row.iter_mut().enumerate() {
+            let h0 = heights[y * w + x];
+            let mut sx_sum = 0.0f32;
+            let mut valid_rays = 0u32;
+
+            for &[dx, dy] in rays_ref {
+                let mut max_ang = f32::NEG_INFINITY;
+                for &sc in steps_ref {
+                    let dist_m = sc * cell_m;
+                    if dist_m > max_dist {
+                        break;
+                    }
+                    let Some(hs) = sample_h(x as f32 + dx * sc, y as f32 + dy * sc) else {
+                        break;
+                    };
+                    let ang_deg = (hs - h0).atan2(dist_m).to_degrees();
+                    if ang_deg > max_ang {
+                        max_ang = ang_deg;
+                    }
+                }
+                if max_ang.is_finite() {
+                    sx_sum += max_ang;
+                    valid_rays += 1;
+                }
+            }
+
+            let sx = if valid_rays > 0 {
+                sx_sum / valid_rays as f32
+            } else {
+                0.0
+            };
+            // Map Sx in [-30°, +30°] -> exposure in [1.0 (exposed ridge), 0.0 (sheltered valley)]
+            let exp = ((30.0 - sx) / 60.0).clamp(0.0, 1.0);
+            *dst = [sx, exp];
+        }
+    });
+
+    let mut sx_deg = Vec::with_capacity(n);
+    let mut exposure = Vec::with_capacity(n);
+    let mut sx_sum = 0.0f64;
+    let mut exposed_cells = 0usize;
+    let mut sheltered_cells = 0usize;
+
+    for [sx, exp] in pairs {
+        sx_deg.push(sx);
+        exposure.push(exp);
+        sx_sum += sx as f64;
+        if sx < -2.0 {
+            exposed_cells += 1;
+        }
+        if sx > 5.0 {
+            sheltered_cells += 1;
+        }
+    }
+
+    WindExposureField {
+        width: w,
+        height: h,
+        sx_deg,
+        exposure,
+        mean_sx_deg: (sx_sum / n as f64) as f32,
+        exposed_pct: (exposed_cells as f32 * 100.0) / n as f32,
+        sheltered_pct: (sheltered_cells as f32 * 100.0) / n as f32,
+    }
+}
+
+/// Procedural selector computing a normalized `[0.0, 1.0]` Winstral (2002) wind exposure mask
+/// (`1.0` = windward exposed ridge, `0.0` = leeward sheltered basin) plus full $Sx$ statistics.
+pub fn mask_wind_exposure(hf: &HeightField, cfg: WindExposureConfig) -> (MaskField, WindExposureField) {
+    let field = compute_wind_exposure(hf, cfg);
+    let mask = MaskField {
+        width: field.width,
+        height: field.height,
+        values: field.exposure.clone(),
+    };
+    (mask, field)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2782,5 +2995,59 @@ mod tests {
             "deep E-W canyon floor ({floor_kwh:.2} kWh) must be heavily horizon-shadowed vs flat plane ({flat_kwh:.2} kWh)"
         );
         assert!(can_eq.shadowed_pct > 5.0);
+    }
+
+    #[test]
+    fn winstral_wind_exposure_distinguishes_windward_vs_leeward_and_mirrors_on_reversal() {
+        // Symmetric North-South ridge along x = 32: West flank (x < 32), Crest (x = 32), East flank (x > 32)
+        let scale = WorldScale {
+            world_size_m: 1280.0, // 65x65 => cell_m = 20m
+            max_elevation_m: 1000.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let mut ridge = HeightField::new(65, 65, scale);
+        for y in 0..65 {
+            for x in 0..65 {
+                let d_m = (x as f32 - 32.0).abs() * 20.0;
+                let i = ridge.idx(x, y);
+                ridge.bedrock[i] = (600.0 - 0.55 * d_m).max(50.0);
+            }
+        }
+
+        // 1. West wind (azimuth = 270°, blowing FROM West -X toward East +X)
+        let west_cfg = WindExposureConfig {
+            azimuth_deg: 270.0,
+            sector_deg: 30.0,
+            max_dist_m: 320.0,
+        };
+        let wf = compute_wind_exposure(&ridge, west_cfg);
+        let west_flank_exp = wf.exposure[32 * 65 + 22]; // x=22 (windward)
+        let crest_exp = wf.exposure[32 * 65 + 32];      // x=32 (crest)
+        let east_flank_exp = wf.exposure[32 * 65 + 42]; // x=42 (leeward)
+        assert!(
+            west_flank_exp > east_flank_exp + 0.45 && crest_exp > east_flank_exp + 0.45,
+            "under West wind, windward ({west_flank_exp:.3}) & crest ({crest_exp:.3}) must exceed leeward ({east_flank_exp:.3})"
+        );
+        assert!(wf.sx_deg[32 * 65 + 22] < -10.0 && wf.sx_deg[32 * 65 + 42] > 10.0);
+        assert!(wf.exposed_pct > 25.0 && wf.sheltered_pct > 25.0);
+
+        // 2. Reverse wind to East wind (azimuth = 90°, blowing FROM East +X toward West -X): exact mirror!
+        let east_cfg = WindExposureConfig {
+            azimuth_deg: 90.0,
+            ..west_cfg
+        };
+        let ef = compute_wind_exposure(&ridge, east_cfg);
+        assert!(
+            (ef.exposure[32 * 65 + 42] - west_flank_exp).abs() < 1e-3,
+            "East wind must mirror West flank exposure onto East flank"
+        );
+        assert!(
+            (ef.exposure[32 * 65 + 22] - east_flank_exp).abs() < 1e-3,
+            "East wind must mirror East flank shelter onto West flank"
+        );
+
+        let (m, _) = mask_wind_exposure(&ridge, west_cfg);
+        assert!(m.values.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
     }
 }

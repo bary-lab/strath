@@ -460,3 +460,16 @@
   - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
   - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**110/110**（88 单元测试 + 22 集成测试）全绿！
   - 双档 `release-lite` 体积：`lite` = **816.2 KiB (`835,760 B`, `<= 900 KB`, 仅增 `+64 B`)**、`full` = **2.26 MiB (`2,371,232 B`, `<= 2.64 MiB`)**。
+
+## `v3.5.12` — 土木零净土方场地平整 (`grade_pad`) 与 Winstral (2002) 风暴露指数 (`mask_wind_exposure`，54 算子)
+- **土木场地平整与挖填平衡放坡算子 ([`src/level.rs`](./src/level.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs), [`src/wasm_api.rs`](./src/wasm_api.rs))**：
+  - 新增第 53 个 DSL 算子 `grade_pad`（`apply_grade_pad`、`GradePadConfig`、`GradePadResult`）：支持归一化 `[0,1]` 或物理米定位、圆形与可旋转矩形台地、规范 `1:cut_slope` 挖方边坡与 `1:fill_slope` 填方边坡平滑收口，以及 `elev=balanced` 32 步单调二分零净土方高程求解，记录 `cut_m3`/`fill_m3`/`net_m3`/`elevation_m` 并透传至 `wasm_api::generate_and_eval_json`。
+  - 解析斜坡单元测试严格校验台地内部高程方差 `< 1e-4`、外围挖填边坡不超限且 `|cut_m3 - fill_m3| / (cut_m3 + fill_m3) < 0.02`。
+- **Winstral (2002) 上风向地形风暴露与背风遮蔽指数 ([`src/mask.rs`](./src/mask.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs), [`src/wasm_api.rs`](./src/wasm_api.rs))**：
+  - 新增第 54 个 DSL 算子 `mask_wind_exposure`（`compute_wind_exposure`、`WindExposureConfig`、`WindExposureField`）：沿气象来风方位角 `azimuth` 与扇区 `sector` 在 `max_dist` 内计算 Winstral $Sx = \max \arctan((h_{\text{upwind}} - h_0)/d)$，输出归一化 `[0, 1]` 风暴露遮罩（1=迎风脊，0=背风谷）与 `mean_sx_deg`/`exposed_pct`/`sheltered_pct` 统计。
+  - 对称山脊解析单元测试严格验证西风 (`270°`) 迎风暴露与背风遮蔽及东风 (`90°`) 精确镜像反转。
+- **全栈三目标验证、安全审计与体积核验**：
+  - `#![forbid(unsafe_code)]`：`0` `unsafe`、`0` 生产 `.unwrap()/.expect()`。
+  - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
+  - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**114/114**（91 单元测试 + 23 集成测试）全绿！
+  - 双档 `release-lite` 体积：`lite` = **816.2 KiB (`835,808 B`, `<= 900 KB`, 仅增 `+48 B`)**、`full` = **2.26 MiB (`2,371,280 B`, `<= 2.64 MiB`, 仅增 `+48 B`)**。

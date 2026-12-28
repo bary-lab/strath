@@ -467,6 +467,293 @@ fn commit_graded_heights(hf: &mut HeightField, orig: &[f32], updated: &[f32]) {
     }
 }
 
+/// Footprint geometry for civil-engineering site grading (`grade_pad`).
+#[derive(Debug, Clone, Copy)]
+pub enum PadShape {
+    /// Circular site pad of given radius in meters.
+    Circle { radius_m: f32 },
+    /// Oriented rectangular site pad (`width_m × length_m`, rotated by `angle_deg` degrees).
+    Rect {
+        width_m: f32,
+        length_m: f32,
+        angle_deg: f32,
+    },
+}
+
+/// Target elevation policy for civil site grading (`grade_pad`).
+#[derive(Debug, Clone, Copy)]
+pub enum PadElevation {
+    /// Automatically bisect zero-net-earthwork balanced elevation where `cut_m3 == fill_m3`.
+    Balanced,
+    /// Fixed engineering datum elevation in meters.
+    Fixed(f32),
+}
+
+/// Configuration for civil-engineering / open-world site grading with cut/fill daylight slopes (`grade_pad`).
+#[derive(Debug, Clone, Copy)]
+pub struct GradePadConfig {
+    /// Pad center X: `[0.0, 1.0]` = normalized UV, `> 1.0` = physical meters.
+    pub x: f32,
+    /// Pad center Y: `[0.0, 1.0]` = normalized UV, `> 1.0` = physical meters.
+    pub y: f32,
+    /// Circular or oriented rectangular footprint.
+    pub shape: PadShape,
+    /// Target datum elevation (`Balanced` auto-solves zero net earthwork).
+    pub elevation: PadElevation,
+    /// Civil cut-slope horizontal-to-vertical ratio (`H:V`, e.g. `1.5` = `1:1.5` cut into hillside).
+    pub cut_slope_hv: f32,
+    /// Civil fill-slope horizontal-to-vertical ratio (`H:V`, e.g. `2.0` = `1:2.0` fill across valley).
+    pub fill_slope_hv: f32,
+    /// Smooth daylight rounding collar in meters (default `15.0`).
+    pub blend_m: f32,
+}
+
+impl Default for GradePadConfig {
+    fn default() -> Self {
+        Self {
+            x: 0.5,
+            y: 0.5,
+            shape: PadShape::Circle { radius_m: 150.0 },
+            elevation: PadElevation::Balanced,
+            cut_slope_hv: 1.5,
+            fill_slope_hv: 2.0,
+            blend_m: 15.0,
+        }
+    }
+}
+
+/// Earthwork volume & grading telemetry returned by [`apply_grade_pad`].
+#[derive(Debug, Clone, Copy)]
+pub struct GradePadResult {
+    pub center_m: [f32; 2],
+    pub elevation_m: f32,
+    pub balanced: bool,
+    pub cut_m3: f64,
+    pub fill_m3: f64,
+    pub net_m3: f64,
+    pub graded_cells: usize,
+}
+
+#[inline]
+fn pad_signed_distance_m(wx: f32, wy: f32, cx_m: f32, cy_m: f32, shape: PadShape) -> f32 {
+    let dx = wx - cx_m;
+    let dy = wy - cy_m;
+    match shape {
+        PadShape::Circle { radius_m } => dx.hypot(dy) - radius_m.max(2.0),
+        PadShape::Rect {
+            width_m,
+            length_m,
+            angle_deg,
+        } => {
+            let (sin_a, cos_a) = (-angle_deg.to_radians()).sin_cos();
+            let lx = dx * cos_a - dy * sin_a;
+            let ly = dx * sin_a + dy * cos_a;
+            let qx = lx.abs() - 0.5 * width_m.max(2.0);
+            let qy = ly.abs() - 0.5 * length_m.max(2.0);
+            qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0)
+        }
+    }
+}
+
+#[inline]
+fn civil_daylight_height(
+    cur: f32,
+    pad_z: f32,
+    sd_m: f32,
+    inv_cut: f32,
+    inv_fill: f32,
+    blend_m: f32,
+) -> f32 {
+    if sd_m <= 0.0 {
+        return pad_z;
+    }
+    if cur > pad_z {
+        // Hillside cut: plane rises at `1 : cut_slope_hv` (`inv_cut = 1 / cut_slope_hv`)
+        let cut_env = pad_z + sd_m * inv_cut;
+        let k = (blend_m * inv_cut * 0.25).min((cut_env - pad_z) * 0.45);
+        if k > 1e-4 {
+            // Smooth-min daylight fillet: strictly in [pad_z, min(cur, cut_env)] and never steeper than inv_cut
+            let h = (0.5 + 0.5 * (cut_env - cur) / k).clamp(0.0, 1.0);
+            let sm = cut_env * (1.0 - h) + cur * h - k * h * (1.0 - h);
+            sm.clamp(pad_z, cur.min(cut_env))
+        } else {
+            cur.min(cut_env)
+        }
+    } else if cur < pad_z {
+        // Valley fill: embankment descends at `1 : fill_slope_hv` (`inv_fill = 1 / fill_slope_hv`)
+        let fill_env = pad_z - sd_m * inv_fill;
+        let k = (blend_m * inv_fill * 0.25).min((pad_z - fill_env) * 0.45);
+        if k > 1e-4 {
+            // Smooth-max toe fillet: strictly in [max(cur, fill_env), pad_z] and never steeper than inv_fill
+            let h = (0.5 + 0.5 * (cur - fill_env) / k).clamp(0.0, 1.0);
+            let sm = fill_env * (1.0 - h) + cur * h + k * h * (1.0 - h);
+            sm.clamp(cur.max(fill_env), pad_z)
+        } else {
+            cur.max(fill_env)
+        }
+    } else {
+        cur
+    }
+}
+
+/// Grades a circular or oriented rectangular civil-engineering pad onto `hf` with strict
+/// `1:cut_slope` excavation slopes and `1:fill_slope` embankment slopes.
+/// When `cfg.elevation == PadElevation::Balanced`, bisects the exact zero-net-earthwork datum
+/// (`cut_m3 == fill_m3`) before committing graded heights.
+pub fn apply_grade_pad(hf: &mut HeightField, cfg: &GradePadConfig) -> Result<GradePadResult, String> {
+    let w = hf.width;
+    let h = hf.height;
+    if w < 2 || h < 2 {
+        return Err("heightfield too small for grade_pad".into());
+    }
+    if !cfg.cut_slope_hv.is_finite()
+        || cfg.cut_slope_hv <= 0.05
+        || !cfg.fill_slope_hv.is_finite()
+        || cfg.fill_slope_hv <= 0.05
+    {
+        return Err("grade_pad `cut_slope` and `fill_slope` must be finite and > 0.05".into());
+    }
+
+    let world_m = hf.scale.world_size_m.max(1.0);
+    let resolve_coord = |c: f32| -> f32 {
+        if (0.0..=1.0).contains(&c) {
+            c * world_m
+        } else {
+            c.clamp(0.0, world_m)
+        }
+    };
+    let cx_m = resolve_coord(cfg.x);
+    let cy_m = resolve_coord(cfg.y);
+    let inv_cut = 1.0 / cfg.cut_slope_hv.clamp(0.1, 20.0);
+    let inv_fill = 1.0 / cfg.fill_slope_hv.clamp(0.1, 20.0);
+    let blend_m = cfg.blend_m.clamp(0.0, world_m * 0.25);
+
+    let orig_heights = hf.combined_heights();
+    let dx = (world_m as f64) / (w - 1) as f64;
+    let dy = (world_m as f64) / (h - 1) as f64;
+    let cell_area_m2 = dx * dy;
+    let inv_wm1 = world_m / (w - 1) as f32;
+    let inv_hm1 = world_m / (h - 1) as f32;
+
+    // Precompute signed distance to pad boundary and trapezoidal cell weights once
+    let n = w * h;
+    let mut sds = vec![0.0f32; n];
+    let mut min_pad_h = f32::INFINITY;
+    let mut max_pad_h = f32::NEG_INFINITY;
+    let mut any_in_pad = false;
+    for y in 0..h {
+        let wy = y as f32 * inv_hm1;
+        let row_off = y * w;
+        for x in 0..w {
+            let wx = x as f32 * inv_wm1;
+            let i = row_off + x;
+            let sd = pad_signed_distance_m(wx, wy, cx_m, cy_m, cfg.shape);
+            sds[i] = sd;
+            if sd <= 0.0 {
+                any_in_pad = true;
+                let z = orig_heights[i];
+                if z < min_pad_h {
+                    min_pad_h = z;
+                }
+                if z > max_pad_h {
+                    max_pad_h = z;
+                }
+            }
+        }
+    }
+
+    let eval_earthwork = |pad_z: f32| -> (f64, f64) {
+        let mut cut = 0.0f64;
+        let mut fill = 0.0f64;
+        for y in 0..h {
+            let wy_t = if y == 0 || y + 1 == h { 0.5 } else { 1.0 };
+            let row_off = y * w;
+            for x in 0..w {
+                let wx_t = if x == 0 || x + 1 == w { 0.5 } else { 1.0 };
+                let i = row_off + x;
+                let cur = orig_heights[i];
+                let nh = civil_daylight_height(cur, pad_z, sds[i], inv_cut, inv_fill, blend_m);
+                let dz = (nh - cur) as f64;
+                let vol = dz.abs() * cell_area_m2 * wx_t * wy_t;
+                if dz > 0.0 {
+                    fill += vol;
+                } else if dz < 0.0 {
+                    cut += vol;
+                }
+            }
+        }
+        (cut, fill)
+    };
+
+    let (target_z, balanced) = match cfg.elevation {
+        PadElevation::Fixed(z) => {
+            if !z.is_finite() {
+                return Err("grade_pad fixed `elev` must be finite".into());
+            }
+            (z, false)
+        }
+        PadElevation::Balanced => {
+            let (mut lo, mut hi) = if any_in_pad {
+                (min_pad_h, max_pad_h)
+            } else {
+                hf.elevation_range()
+            };
+            if (hi - lo).abs() > 1e-5 {
+                // Monotonic bisection: `fill(z) - cut(z)` is strictly increasing in `z`
+                for _ in 0..32 {
+                    let mid = 0.5 * (lo + hi);
+                    let (c, f) = eval_earthwork(mid);
+                    if f < c {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+            }
+            (0.5 * (lo + hi), true)
+        }
+    };
+
+    let mut new_heights = orig_heights.clone();
+    let mut cut_m3 = 0.0f64;
+    let mut fill_m3 = 0.0f64;
+    let mut graded_cells = 0usize;
+
+    for y in 0..h {
+        let wy_t = if y == 0 || y + 1 == h { 0.5 } else { 1.0 };
+        let row_off = y * w;
+        for x in 0..w {
+            let wx_t = if x == 0 || x + 1 == w { 0.5 } else { 1.0 };
+            let i = row_off + x;
+            let cur = orig_heights[i];
+            let nh = civil_daylight_height(cur, target_z, sds[i], inv_cut, inv_fill, blend_m);
+            new_heights[i] = nh;
+            let dz = (nh - cur) as f64;
+            if dz.abs() > 1e-5 {
+                graded_cells += 1;
+                let vol = dz.abs() * cell_area_m2 * wx_t * wy_t;
+                if dz > 0.0 {
+                    fill_m3 += vol;
+                } else {
+                    cut_m3 += vol;
+                }
+            }
+        }
+    }
+
+    commit_graded_heights(hf, &orig_heights, &new_heights);
+
+    Ok(GradePadResult {
+        center_m: [cx_m, cy_m],
+        elevation_m: target_z,
+        balanced,
+        cut_m3,
+        fill_m3,
+        net_m3: fill_m3 - cut_m3,
+        graded_cells,
+    })
+}
+
 /// Configuration for least-cost 8-neighbor A* switchback terrain road pathfinding (`auto_road`).
 #[derive(Debug, Clone, Copy)]
 pub struct AutoRoadConfig {
@@ -1103,5 +1390,115 @@ mod tests {
             wet_hits, 0,
             "auto_road must route cleanly around deep central lake"
         );
+    }
+
+    #[test]
+    fn grade_pad_balances_cut_fill_flattens_interior_and_respects_civil_slopes() {
+        // Uniform tilted hillside: 81x81 grid over 800m x 800m (cell_m = 10.0m), 18% slope along X
+        let scale = WorldScale {
+            world_size_m: 800.0,
+            max_elevation_m: 500.0,
+            sea_level_m: -50.0,
+            tileable: false,
+        };
+        let mut hf = HeightField::new(81, 81, scale);
+        for y in 0..81 {
+            for x in 0..81 {
+                let i = hf.idx(x, y);
+                hf.bedrock[i] = 100.0 + (x as f32) * 10.0 * 0.18;
+            }
+        }
+
+        let cfg = GradePadConfig {
+            x: 0.5,
+            y: 0.5,
+            shape: PadShape::Rect {
+                width_m: 200.0,
+                length_m: 160.0,
+                angle_deg: 0.0,
+            },
+            elevation: PadElevation::Balanced,
+            cut_slope_hv: 1.5,
+            fill_slope_hv: 2.0,
+            blend_m: 15.0,
+        };
+        let res = apply_grade_pad(&mut hf, &cfg).unwrap();
+        assert!(res.balanced);
+        assert!(res.cut_m3 > 10_000.0 && res.fill_m3 > 10_000.0);
+
+        // 1. Balanced cut/fill earthwork error strictly < 2%
+        let imbalance = (res.cut_m3 - res.fill_m3).abs() / (res.cut_m3 + res.fill_m3);
+        assert!(
+            imbalance < 0.02,
+            "expected cut/fill balance < 2%, got {:.4}% (cut={:.1}, fill={:.1})",
+            imbalance * 100.0,
+            res.cut_m3,
+            res.fill_m3
+        );
+
+        // 2. Pad interior elevation variance strictly < 1e-4 and every cell matches target datum
+        let mut pad_vals = Vec::new();
+        for y in 33..=47 {
+            for x in 31..=49 {
+                let z = hf.elevation(x, y);
+                assert!(
+                    (z - res.elevation_m).abs() < 1e-4,
+                    "pad cell ({x},{y}) = {z:.5}m deviates from target {:.5}m",
+                    res.elevation_m
+                );
+                pad_vals.push(z as f64);
+            }
+        }
+        let mean = pad_vals.iter().sum::<f64>() / pad_vals.len() as f64;
+        let var = pad_vals
+            .iter()
+            .map(|&v| (v - mean) * (v - mean))
+            .sum::<f64>()
+            / pad_vals.len() as f64;
+        assert!(var < 1e-4, "pad interior variance {var:.6} exceeds 1e-4");
+        assert!((mean - res.elevation_m as f64).abs() < 1e-4);
+
+        // 3. Exterior graded slopes strictly obey cut_slope (1:1.5 -> tan <= 0.667) & fill_slope (1:2.0 -> tan <= 0.500)
+        let max_cut_tan = 1.0 / cfg.cut_slope_hv + 0.03;
+        let max_fill_tan = 1.0 / cfg.fill_slope_hv + 0.03;
+        for y in 20..60 {
+            for x in 52..75 {
+                // Cut side (+X)
+                let tan_s = hf.slope_rad(x, y).tan();
+                assert!(
+                    tan_s <= max_cut_tan,
+                    "cut slope tan={tan_s:.3} at ({x},{y}) exceeds 1:1.5 ({max_cut_tan:.3})"
+                );
+            }
+            for x in 6..29 {
+                // Fill side (-X)
+                let tan_s = hf.slope_rad(x, y).tan();
+                assert!(
+                    tan_s <= max_fill_tan,
+                    "fill slope tan={tan_s:.3} at ({x},{y}) exceeds 1:2.0 ({max_fill_tan:.3})"
+                );
+            }
+        }
+
+        // Also verify circular pad in physical meter coordinates
+        let mut hf_circ = HeightField::new(65, 65, scale);
+        for y in 0..65 {
+            for x in 0..65 {
+                let i = hf_circ.idx(x, y);
+                hf_circ.bedrock[i] = 100.0 + (y as f32) * 12.5 * 0.15;
+            }
+        }
+        let rc = apply_grade_pad(
+            &mut hf_circ,
+            &GradePadConfig {
+                x: 400.0,
+                y: 400.0,
+                shape: PadShape::Circle { radius_m: 120.0 },
+                elevation: PadElevation::Balanced,
+                ..GradePadConfig::default()
+            },
+        )
+        .unwrap();
+        assert!((rc.cut_m3 - rc.fill_m3).abs() / (rc.cut_m3 + rc.fill_m3) < 0.02);
     }
 }

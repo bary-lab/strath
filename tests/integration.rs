@@ -1347,7 +1347,7 @@ fn v3511_52_ops_clear_sky_insolation_and_r16_png_import_closed_loop() {
         .get("dsl_ops")
         .and_then(|v| v.as_array())
         .expect("dsl_ops must be a JSON array");
-    assert_eq!(ops.len(), 52, "strath v3.5.11 must expose exact 52 DSL operators");
+    assert!(ops.len() >= 52, "strath must expose >= 52 DSL operators");
     assert!(ops.iter().any(|o| o.as_str() == Some("import_r16")));
     assert!(ops.iter().any(|o| o.as_str() == Some("import_png")));
     assert!(ops.iter().any(|o| o.as_str() == Some("mask_insolation")));
@@ -1432,6 +1432,80 @@ world res=64 size=2048 max_h=1000 sea=0 seed=61
             "import_png DSL roundtrip exceeded 0.05m"
         );
     }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v3512_54_ops_grade_pad_balanced_and_winstral_wind_exposure_cli() {
+    let bin = env!("CARGO_BIN_EXE_strath");
+    let dir = std::env::temp_dir().join("strath_integration_v3512_pad_wind");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Verify MCP `strath_list` advertises exact 54 DSL operators (including grade_pad & mask_wind_exposure)
+    let mut srv = strath::mcp::McpServer::new();
+    let list_resp = srv
+        .handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"strath_list","arguments":{}}}"#)
+        .unwrap();
+    let outer = parse_json(&list_resp).unwrap();
+    let text = outer
+        .get("result")
+        .and_then(|r| r.get("content"))
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|x| x.get("text"))
+        .and_then(|t| t.as_str())
+        .unwrap();
+    let inner = parse_json(text).unwrap();
+    let ops = inner
+        .get("dsl_ops")
+        .and_then(|v| v.as_array())
+        .expect("dsl_ops must be a JSON array");
+    assert_eq!(ops.len(), 54, "strath v3.5.12 must expose exact 54 DSL operators");
+    assert!(ops.iter().any(|o| o.as_str() == Some("grade_pad")));
+    assert!(ops.iter().any(|o| o.as_str() == Some("mask_wind_exposure")));
+
+    // 2. End-to-end CLI build + inspect with grade_pad (balanced) + mask_wind_exposure
+    let dsl_path = dir.join("site_wind.strath");
+    let dsl = "\
+world res=64 size=1600 max_h=1200 sea=0 seed=62
+| ridged freq=1.4 oct=5 sharp=2.0 amp=950 mode=replace
+| grade_pad x=0.5 y=0.5 width=240 length=180 angle=20 elev=balanced cut_slope=1.5 fill_slope=2.0 blend=15
+| mask_wind_exposure azimuth=270 sector=30 max_dist=320 out=wind_mask
+| hydro fill_lakes=false
+| biome theme=alpine
+";
+    std::fs::write(&dsl_path, dsl).unwrap();
+
+    let insp = Command::new(bin)
+        .args(["inspect", dsl_path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(insp.status.success());
+    assert!(String::from_utf8_lossy(&insp.stdout).contains("\"wind_mask\""));
+
+    let out_dir = dir.join("out");
+    let res = Command::new(bin)
+        .args([
+            "build",
+            "--dsl",
+            dsl_path.to_str().unwrap(),
+            "--res",
+            "64",
+            "--cpu",
+            "--export-masks",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "v3.5.12 build failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert!(out_dir.join("masks/wind_mask.png").exists());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

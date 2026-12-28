@@ -26,15 +26,17 @@ use crate::io::geojson::{
     GeoCoordSpace, GeoJsonImportConfig, GeoJsonMode, import_geojson_file,
 };
 use crate::level::{
-    AutoRoadConfig, PlateauConfig, RoutedRoad, SplineFlattenConfig, apply_flatten_spline,
-    apply_stamp_plateau, route_road,
+    AutoRoadConfig, GradePadConfig, GradePadResult, PadElevation, PadShape, PlateauConfig,
+    RoutedRoad, SplineFlattenConfig, apply_flatten_spline, apply_grade_pad, apply_stamp_plateau,
+    route_road,
 };
 use crate::mask::{
     CurvatureMode, FloodConfig, FloodField, FloodMode, GeomorphonConfig, InsolationConfig,
     InsolationField, LandslideConfig, MaskCombineOp, MaskRegister, SnowDriftConfig, SolarSeason,
-    TwiConfig, TwiField, ViewshedConfig, apply_hardness_mask, mask_blur, mask_cavity, mask_combine,
-    mask_curvature, mask_flood, mask_flow, mask_height, mask_insolation_with_config, mask_landform,
-    mask_landslide, mask_slope, mask_snow_drift, mask_twi, mask_viewshed, mask_watershed,
+    TwiConfig, TwiField, ViewshedConfig, WindExposureConfig, WindExposureField,
+    apply_hardness_mask, mask_blur, mask_cavity, mask_combine, mask_curvature, mask_flood,
+    mask_flow, mask_height, mask_insolation_with_config, mask_landform, mask_landslide, mask_slope,
+    mask_snow_drift, mask_twi, mask_viewshed, mask_watershed, mask_wind_exposure,
 };
 use crate::noise::FractalParams;
 use crate::tectonics::{
@@ -101,12 +103,16 @@ pub struct TerrainPackage {
     pub volumetric_features: Vec<VolumetricFeature>,
     /// Least-cost A* routed terrain roads (`auto_road`) exportable as `roads.geojson`.
     pub roads: Vec<RoutedRoad>,
+    /// Civil-engineering cut/fill graded site pads (`grade_pad`).
+    pub graded_pads: Vec<GradePadResult>,
     /// Optional physical flood inundation simulation (`mask_flood` / `flood_sim`) exportable as `flood_zones.geojson`.
     pub flood: Option<FloodField>,
     /// Optional Beven & Kirkby Topographic Wetness Index (`mask_twi`) statistics.
     pub twi: Option<TwiField>,
     /// Optional clear-sky horizon-occluded solar irradiance (`mask_insolation`) statistics.
     pub insolation: Option<InsolationField>,
+    /// Optional Winstral (2002) upwind wind exposure & shelter (`mask_wind_exposure`) statistics.
+    pub wind_exposure: Option<WindExposureField>,
     pub theme: BiomeTheme,
     pub backend_name: String,
     pub used_gpu: bool,
@@ -421,9 +427,11 @@ pub fn execute_pipeline(
     let mut masks = MaskRegister::new();
     let mut volumetric_features: Vec<VolumetricFeature> = Vec::new();
     let mut roads: Vec<RoutedRoad> = Vec::new();
+    let mut graded_pads: Vec<GradePadResult> = Vec::new();
     let mut flood: Option<FloodField> = None;
     let mut twi: Option<TwiField> = None;
     let mut insolation: Option<InsolationField> = None;
+    let mut wind_exposure: Option<WindExposureField> = None;
     let mut used_gpu = false;
     let mut stage_timings_ms = Vec::new();
 
@@ -801,6 +809,22 @@ pub fn execute_pipeline(
                 let (m, tfield) = mask_twi(&hf, cfg);
                 masks.insert(out_name, m);
                 twi = Some(tfield);
+            }
+            "mask_wind_exposure" => {
+                let out_name = st
+                    .args
+                    .get("out")
+                    .cloned()
+                    .unwrap_or_else(|| "wind_mask".to_string());
+                let d = WindExposureConfig::default();
+                let cfg = WindExposureConfig {
+                    azimuth_deg: get_f32(&st.args, "azimuth", d.azimuth_deg),
+                    sector_deg: get_f32(&st.args, "sector", d.sector_deg),
+                    max_dist_m: get_f32(&st.args, "max_dist", d.max_dist_m),
+                };
+                let (m, wfield) = mask_wind_exposure(&hf, cfg);
+                masks.insert(out_name, m);
+                wind_exposure = Some(wfield);
             }
             "mask_combine" => {
                 let a_name = st
@@ -1213,6 +1237,50 @@ pub fn execute_pipeline(
                 };
                 apply_flatten_spline(&mut hf, &cfg)?;
             }
+            "grade_pad" => {
+                let shape = if let (Some(w_m), Some(l_m)) = (
+                    get_opt_f32(&st.args, "width"),
+                    get_opt_f32(&st.args, "length"),
+                ) {
+                    PadShape::Rect {
+                        width_m: w_m,
+                        length_m: l_m,
+                        angle_deg: get_f32(&st.args, "angle", 0.0),
+                    }
+                } else {
+                    PadShape::Circle {
+                        radius_m: get_f32(&st.args, "radius", 150.0),
+                    }
+                };
+                let elevation = match st.args.get("elev").map(|s| s.trim()) {
+                    None => PadElevation::Balanced,
+                    Some(s) if s.eq_ignore_ascii_case("balanced") || s.eq_ignore_ascii_case("auto") => {
+                        PadElevation::Balanced
+                    }
+                    Some(s) => {
+                        let z = s.parse::<f32>().map_err(|_| {
+                            format!("invalid grade_pad `elev` `{s}` (expected `balanced` or finite meters)")
+                        })?;
+                        PadElevation::Fixed(z)
+                    }
+                };
+                let d = GradePadConfig::default();
+                let cfg = GradePadConfig {
+                    x: get_opt_f32(&st.args, "x")
+                        .or_else(|| get_opt_f32(&st.args, "cx"))
+                        .unwrap_or(d.x),
+                    y: get_opt_f32(&st.args, "y")
+                        .or_else(|| get_opt_f32(&st.args, "cy"))
+                        .unwrap_or(d.y),
+                    shape,
+                    elevation,
+                    cut_slope_hv: get_f32(&st.args, "cut_slope", d.cut_slope_hv),
+                    fill_slope_hv: get_f32(&st.args, "fill_slope", d.fill_slope_hv),
+                    blend_m: get_f32(&st.args, "blend", d.blend_m),
+                };
+                let res = apply_grade_pad(&mut hf, &cfg)?;
+                graded_pads.push(res);
+            }
             "stamp_plateau" => {
                 let cfg = PlateauConfig {
                     cx: get_f32(&st.args, "cx", 0.5),
@@ -1395,9 +1463,11 @@ pub fn execute_pipeline(
         masks,
         volumetric_features,
         roads,
+        graded_pads,
         flood,
         twi,
         insolation,
+        wind_exposure,
         theme,
         backend_name: format!("{} ({})", dev.name, dev.backend),
         used_gpu,
@@ -1633,6 +1703,12 @@ pub fn inspect_pipeline(pipeline: &Pipeline, res_override: Option<usize>) -> Pip
             }
             "mask_twi" => {
                 let n = st.args.get("out").cloned().unwrap_or_else(|| "twi_mask".into());
+                if !masks_created.contains(&n) {
+                    masks_created.push(n);
+                }
+            }
+            "mask_wind_exposure" => {
+                let n = st.args.get("out").cloned().unwrap_or_else(|| "wind_mask".into());
                 if !masks_created.contains(&n) {
                     masks_created.push(n);
                 }

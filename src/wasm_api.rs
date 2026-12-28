@@ -61,6 +61,30 @@ pub fn generate_and_eval_json(
         ),
         None => "null".to_string(),
     };
+    let wind_json = match &pkg.wind_exposure {
+        Some(we) => format!(
+            "{{\"mean_sx_deg\":{:.3},\"exposed_pct\":{:.2},\"sheltered_pct\":{:.2}}}",
+            we.mean_sx_deg, we.exposed_pct, we.sheltered_pct
+        ),
+        None => "null".to_string(),
+    };
+    let pads_json: Vec<String> = pkg
+        .graded_pads
+        .iter()
+        .map(|p| {
+            format!(
+                "{{\"center_m\":[{:.1},{:.1}],\"elevation_m\":{:.3},\"balanced\":{},\"cut_m3\":{:.2},\"fill_m3\":{:.2},\"net_m3\":{:.2},\"graded_cells\":{}}}",
+                p.center_m[0],
+                p.center_m[1],
+                p.elevation_m,
+                p.balanced,
+                p.cut_m3,
+                p.fill_m3,
+                p.net_m3,
+                p.graded_cells
+            )
+        })
+        .collect();
     Ok(format!(
         concat!(
             "{{\n",
@@ -73,11 +97,13 @@ pub fn generate_and_eval_json(
             "  \"rivers\": {},\n",
             "  \"waterfalls\": {},\n",
             "  \"roads\": {},\n",
+            "  \"graded_pads\": [{}],\n",
             "  \"masks\": {},\n",
             "  \"volumetric_features\": {},\n",
             "  \"flood\": {},\n",
             "  \"twi\": {},\n",
             "  \"insolation\": {},\n",
+            "  \"wind_exposure\": {},\n",
             "  \"eval\": {}\n",
             "}}"
         ),
@@ -91,11 +117,13 @@ pub fn generate_and_eval_json(
         pkg.hydrology.rivers.len(),
         pkg.hydrology.waterfalls.len(),
         pkg.roads.len(),
+        pads_json.join(","),
         pkg.masks.len(),
         pkg.volumetric_features.len(),
         flood_json,
         twi_json,
         insol_json,
+        wind_json,
         eval.to_json()
     ))
 }
@@ -310,5 +338,34 @@ world res=64 size=2048 max_h=1400 sea=0 seed=61
             mean_kwh > 2.0 && max_kwh >= mean_kwh,
             "expected physical kWh/m^2/day stats, got mean={mean_kwh} max={max_kwh}"
         );
+    }
+
+    #[test]
+    fn wasm_api_supports_grade_pad_balanced_and_wind_exposure() {
+        let dsl = "\
+world res=64 size=1280 max_h=1200 sea=0 seed=62
+| ridged freq=1.4 oct=5 sharp=2.0 amp=900 mode=replace
+| grade_pad x=0.5 y=0.5 width=200 length=160 angle=15 elev=balanced cut_slope=1.5 fill_slope=2.0 blend=15
+| mask_wind_exposure azimuth=270 sector=30 max_dist=300 out=wind_mask
+| hydro fill_lakes=false
+| biome theme=alpine
+";
+        let out = generate_and_eval_json(dsl, 64, None).unwrap();
+        let parsed = parse_json(&out).unwrap();
+        let pads = parsed
+            .get("graded_pads")
+            .and_then(JsonVal::as_array)
+            .expect("graded_pads must be an array");
+        assert_eq!(pads.len(), 1);
+        let cut = pads[0].get("cut_m3").and_then(JsonVal::as_f64).unwrap_or(0.0);
+        let fill = pads[0].get("fill_m3").and_then(JsonVal::as_f64).unwrap_or(0.0);
+        assert!(cut > 1000.0 && fill > 1000.0);
+        assert!((cut - fill).abs() / (cut + fill) < 0.02);
+
+        let wind = parsed
+            .get("wind_exposure")
+            .expect("wind_exposure telemetry must be present");
+        assert!(wind.get("mean_sx_deg").and_then(JsonVal::as_f64).is_some());
+        assert!(wind.get("exposed_pct").and_then(JsonVal::as_f64).unwrap_or(0.0) > 1.0);
     }
 }
