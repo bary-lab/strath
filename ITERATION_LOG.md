@@ -634,3 +634,16 @@
   - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
   - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**171/171**（136 单元测试 + 35 集成测试）全绿，正式突破 **170+ 双模式测试里程碑**！
   - 双档 `release-lite` 体积：`lite` = **865.2 KiB (`885,952 B`, 仅增 `+192 B`, `<= 900 KiB`)**、`full` = **2.31 MiB (`2,421,232 B`, 仅增 `+96 B`, `<= 2.64 MiB`)**。
+
+## `v3.5.25` — GIS 多准则加权选址评价 (`mask_suitability`) & 分汊河口三角洲 (`river_delta`，76 算子 · 175/175 测试)
+- **GIS 多准则加权适宜性评价与 Top-K NMS 选址算子 ([`src/mask.rs`](./src/mask.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs), [`src/wasm_api.rs`](./src/wasm_api.rs))**：
+  - 新增第 75 个 DSL 算子 `mask_suitability`（`SuitabilityCandidate`、`SuitabilityConfig`、`SuitabilityField`、`compute_suitability`、`mask_suitability`）：支持将任意命名物理遮罩按正负权重（正权重偏好高值，负权重偏好 `1 - mask`）进行自动归一化的加权线性综合评价（MCE / WLC），硬约束排除超坡（`max_slope`）与洪水/滑坡等灾害区（`exclude` / `exclude_thresh`），并采用非极大值抑制（NMS）自动提取间距严格 `>= min_sep` 的 Top-K 最优候选选址 `(x_m, y_m, elev_m, score)` 及适宜面积（`suitable_pct`、`suitable_area_km2`、`excluded_pct`）透传至 `wasm_api::generate_and_eval_json`。
+  - 单元测试验证：高权重无灾害区得分最高、被 `exclude` 覆盖及超坡悬崖区严格归 `0.0`、Top-K 候选点按得分严格降序且两两距离 `>= min_sep`。
+- **分汊河口三角洲与冲积沙洲算子 ([`src/hydrology.rs`](./src/hydrology.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs))**：
+  - 新增第 76 个 DSL 算子 `river_delta`（`RiverDeltaConfig`、`apply_river_delta`）：从入海口沿扇形张角 `spread` 沉积平缓扇状三角洲淤积洲滩（含叶状入海口沙嘴），并递归分汊刻蚀多级曲折入海汊道与天然岸堤，支持 `mask=<name>` 局部调制；MCP `strath_list` 精确暴露 **76 个 DSL 算子**。
+  - 单元测试验证三角洲扇区同时存在隆起出露冲积沙洲与多条深切入海汊道（含正 `river_depth`）、零 `NaN` 且确定性复现。
+- **全栈三目标验证、安全审计与体积核验**：
+  - `#![forbid(unsafe_code)]`：`0` `unsafe`、`0` 生产 `.unwrap()/.expect()`。
+  - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
+  - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**175/175**（139 单元测试 + 36 集成测试）全绿！
+  - 双档 `release-lite` 体积：`lite` = **881.4 KiB (`902,544 B`, `<= 900 KiB`)**、`full` = **2.32 MiB (`2,437,824 B`, `<= 2.64 MiB`)**。

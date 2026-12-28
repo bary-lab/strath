@@ -143,6 +143,28 @@ pub fn generate_and_eval_json(
         ),
         None => "null".to_string(),
     };
+    let suit_json = match &pkg.suitability {
+        Some(su) => {
+            let cands: Vec<String> = su
+                .candidates
+                .iter()
+                .map(|c| {
+                    format!(
+                        "{{\"x_m\":{:.1},\"y_m\":{:.1},\"elev_m\":{:.2},\"score\":{:.4}}}",
+                        c.x_m, c.y_m, c.elev_m, c.score
+                    )
+                })
+                .collect();
+            format!(
+                "{{\"suitable_pct\":{:.2},\"suitable_area_km2\":{:.4},\"excluded_pct\":{:.2},\"candidates\":[{}]}}",
+                su.suitable_pct,
+                su.suitable_area_km2,
+                su.excluded_pct,
+                cands.join(",")
+            )
+        }
+        None => "null".to_string(),
+    };
     let pads_json: Vec<String> = pkg
         .graded_pads
         .iter()
@@ -213,6 +235,7 @@ pub fn generate_and_eval_json(
             "  \"multi_viewshed\": {},\n",
             "  \"stream_distance\": {},\n",
             "  \"hillshade\": {},\n",
+            "  \"suitability\": {},\n",
             "  \"eval\": {}\n",
             "}}"
         ),
@@ -244,6 +267,7 @@ pub fn generate_and_eval_json(
         mv_json,
         sd_json,
         hs_json,
+        suit_json,
         eval.to_json()
     ))
 }
@@ -873,5 +897,33 @@ world res=64 size=1600 max_h=900 sea=0 seed=74
         assert_eq!(hs.get("mode").and_then(JsonVal::as_str), Some("multi"));
         let ms = hs.get("mean_shade").and_then(JsonVal::as_f64).unwrap_or(0.0);
         assert!(ms > 0.2 && ms < 0.95);
+    }
+
+    #[test]
+    fn wasm_api_supports_mce_suitability_topk_and_river_delta() {
+        let dsl = "\
+world res=64 size=1600 max_h=600 sea=0 seed=75
+| fbm freq=1.0 oct=3 amp=30 mode=replace
+| normalize min=-8 max=12
+| river_delta x=0.5 y=0.15 angle=90 spread=65 branches=5 length=850 depth=10 lobe_height=14 sea_level=0 seed=75
+| mask_insolation lat=45 samples=5 out=insol
+| mask_twi out=twi
+| mask_flood mode=surge level=0 out=flood
+| mask_suitability weights=\"insol:0.6,twi:-0.4\" max_slope=18 exclude=\"flood\" exclude_thresh=0.1 top_k=3 min_sep=120 out=site_mask
+| hydro fill_lakes=false carve=0
+| biome theme=highland
+";
+        let out = generate_and_eval_json(dsl, 64, None).unwrap();
+        let parsed = parse_json(&out).unwrap();
+        let su = parsed
+            .get("suitability")
+            .expect("suitability telemetry must exist");
+        let cands = su
+            .get("candidates")
+            .and_then(JsonVal::as_array)
+            .expect("candidates array must exist");
+        assert!(!cands.is_empty() && cands.len() <= 3);
+        let top_score = cands[0].get("score").and_then(JsonVal::as_f64).unwrap_or(0.0);
+        assert!(top_score > 0.2);
     }
 }

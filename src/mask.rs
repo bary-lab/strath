@@ -4067,6 +4067,234 @@ pub fn mask_hillshade(hf: &HeightField, cfg: HillshadeConfig) -> (MaskField, Hil
     (mask, field)
 }
 
+/// Optimal site candidate extracted via non-maximum suppression from MCE suitability scoring.
+#[derive(Debug, Clone, Copy)]
+pub struct SuitabilityCandidate {
+    /// Physical X coordinate in meters.
+    pub x_m: f32,
+    /// Physical Y coordinate in meters.
+    pub y_m: f32,
+    /// Normalized `[0, 1]` X coordinate.
+    pub u: f32,
+    /// Normalized `[0, 1]` Y coordinate.
+    pub v: f32,
+    /// Ground elevation at candidate site in meters.
+    pub elev_m: f32,
+    /// Composite MCE suitability score in `[0.0, 1.0]`.
+    pub score: f32,
+}
+
+/// Configuration for GIS Multi-Criteria Evaluation (MCE Weighted Linear Combination) & Top-K
+/// optimal site selection (`mask_suitability`).
+#[derive(Debug, Clone)]
+pub struct SuitabilityConfig {
+    /// `(mask_name, signed_weight)` criteria pairs: positive prefers high mask values, negative
+    /// prefers low mask values (`1 - mask`), normalized automatically by `sum(|w_k|)`.
+    pub weights: Vec<(String, f32)>,
+    /// Hard engineering slope limit in degrees; cells exceeding `max_slope_deg` score `0.0`.
+    pub max_slope_deg: f32,
+    /// Hard exclusion mask names (e.g., `["flood", "landslide"]`).
+    pub exclude: Vec<String>,
+    /// Hard exclusion threshold: any cell with `exclude_mask >= exclude_thresh` scores `0.0`.
+    pub exclude_thresh: f32,
+    /// Suitability threshold used to compute `suitable_pct` & `suitable_area_km2` (default `0.5`).
+    pub suitable_threshold: f32,
+    /// Number of Top-K non-overlapping optimal candidate sites to extract (`0..=32`, default `3`).
+    pub top_k: usize,
+    /// Minimum Euclidean separation between Top-K candidate sites in meters (default `150.0`).
+    pub min_sep_m: f32,
+}
+
+impl Default for SuitabilityConfig {
+    fn default() -> Self {
+        Self {
+            weights: Vec::new(),
+            max_slope_deg: 15.0,
+            exclude: Vec::new(),
+            exclude_thresh: 0.1,
+            suitable_threshold: 0.5,
+            top_k: 3,
+            min_sep_m: 150.0,
+        }
+    }
+}
+
+/// GIS Multi-Criteria Evaluation suitability map, Top-K NMS candidates, and area telemetry.
+#[derive(Debug, Clone)]
+pub struct SuitabilityField {
+    pub width: usize,
+    pub height: usize,
+    /// Composite MCE suitability score `[0.0, 1.0]` per cell (`0.0` in excluded or over-slope zones).
+    pub scores: Vec<f32>,
+    /// Top-K NMS optimal sites sorted strictly descending by score and separated by `>= min_sep_m`.
+    pub candidates: Vec<SuitabilityCandidate>,
+    /// Percentage of terrain scoring `>= suitable_threshold` (`0.0..=100.0`).
+    pub suitable_pct: f32,
+    /// Total suitable footprint area in square kilometers.
+    pub suitable_area_km2: f64,
+    /// Percentage of terrain rejected by hard slope or hazard exclusion constraints.
+    pub excluded_pct: f32,
+}
+
+/// Evaluates GIS Multi-Criteria Evaluation (Weighted Linear Combination) across named masks with
+/// hard slope & hazard exclusions and greedy NMS Top-K candidate site extraction.
+#[inline(never)]
+pub fn compute_suitability(
+    hf: &HeightField,
+    reg: &MaskRegister,
+    cfg: &SuitabilityConfig,
+) -> Result<SuitabilityField, String> {
+    if cfg.weights.is_empty() {
+        return Err("mask_suitability requires at least one `name:weight` entry in `weights`".into());
+    }
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+
+    let mut resolved_w: Vec<(&[f32], f32)> = Vec::with_capacity(cfg.weights.len());
+    let mut sum_abs_w = 0.0f64;
+    for (name, weight) in &cfg.weights {
+        if !weight.is_finite() {
+            return Err(format!("non-finite suitability weight for mask `{name}`"));
+        }
+        let m = reg
+            .get(name)
+            .ok_or_else(|| format!("mask_suitability unknown weight mask `{name}`"))?;
+        if m.values.len() != n {
+            return Err(format!("mask_suitability dimension mismatch for `{name}`"));
+        }
+        sum_abs_w += (*weight as f64).abs();
+        resolved_w.push((&m.values, *weight));
+    }
+    if sum_abs_w <= 1e-9 {
+        return Err("mask_suitability total absolute weight must be > 0".into());
+    }
+
+    let mut resolved_ex: Vec<&[f32]> = Vec::with_capacity(cfg.exclude.len());
+    for name in &cfg.exclude {
+        let m = reg
+            .get(name)
+            .ok_or_else(|| format!("mask_suitability unknown exclude mask `{name}`"))?;
+        if m.values.len() != n {
+            return Err(format!("mask_suitability dimension mismatch for `{name}`"));
+        }
+        resolved_ex.push(&m.values);
+    }
+
+    let inv_w = (1.0 / sum_abs_w) as f32;
+    let max_slope_rad = cfg.max_slope_deg.clamp(0.1, 89.9).to_radians();
+    let ex_thr = cfg.exclude_thresh.clamp(0.0, 1.0);
+    let suit_thr = cfg.suitable_threshold.clamp(0.0, 1.0);
+    let cell_m = hf.cell_size_m().max(0.25);
+
+    let mut scores = vec![0.0f32; n];
+    let mut excluded_cells = 0usize;
+    let mut suitable_cells = 0usize;
+    let mut ranked: Vec<(f32, usize)> = Vec::new();
+
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let z = hf.bedrock[i] + hf.sediment[i];
+            let mut blocked = !z.is_finite() || hf.slope_rad(x, y) > max_slope_rad;
+            if !blocked {
+                for ex in &resolved_ex {
+                    if ex[i] >= ex_thr {
+                        blocked = true;
+                        break;
+                    }
+                }
+            }
+            if blocked {
+                excluded_cells += 1;
+                scores[i] = 0.0;
+                continue;
+            }
+            let mut acc = 0.0f32;
+            for &(vals, wt) in &resolved_w {
+                let v = vals[i].clamp(0.0, 1.0);
+                if wt >= 0.0 {
+                    acc += wt * v;
+                } else {
+                    acc += (-wt) * (1.0 - v);
+                }
+            }
+            let s = (acc * inv_w).clamp(0.0, 1.0);
+            scores[i] = s;
+            if s >= suit_thr {
+                suitable_cells += 1;
+            }
+            if s > 1e-5 {
+                ranked.push((s, i));
+            }
+        }
+    }
+
+    let top_k = cfg.top_k.min(32);
+    let mut candidates: Vec<SuitabilityCandidate> = Vec::with_capacity(top_k);
+    if top_k > 0 && !ranked.is_empty() {
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let min_sep_sq = (cfg.min_sep_m.max(0.0) as f64).powi(2);
+        let inv_w_uv = 1.0 / (w.saturating_sub(1).max(1) as f32);
+        let inv_h_uv = 1.0 / (h.saturating_sub(1).max(1) as f32);
+        for (sc, idx) in ranked {
+            let cx = idx % w;
+            let cy = idx / w;
+            let xm = cx as f32 * cell_m;
+            let ym = cy as f32 * cell_m;
+            let mut too_close = false;
+            for prev in &candidates {
+                let dx = (xm - prev.x_m) as f64;
+                let dy = (ym - prev.y_m) as f64;
+                if dx * dx + dy * dy < min_sep_sq {
+                    too_close = true;
+                    break;
+                }
+            }
+            if !too_close {
+                candidates.push(SuitabilityCandidate {
+                    x_m: xm,
+                    y_m: ym,
+                    u: cx as f32 * inv_w_uv,
+                    v: cy as f32 * inv_h_uv,
+                    elev_m: hf.elevation_idx(idx),
+                    score: sc,
+                });
+                if candidates.len() >= top_k {
+                    break;
+                }
+            }
+        }
+    }
+
+    let total = n.max(1) as f32;
+    let cell_area_km2 = ((cell_m as f64) * (cell_m as f64)) / 1_000_000.0;
+    Ok(SuitabilityField {
+        width: w,
+        height: h,
+        scores,
+        candidates,
+        suitable_pct: (suitable_cells as f32 * 100.0) / total,
+        suitable_area_km2: suitable_cells as f64 * cell_area_km2,
+        excluded_pct: (excluded_cells as f32 * 100.0) / total,
+    })
+}
+
+/// Procedural selector running MCE weighted suitability analysis & Top-K candidate site extraction.
+pub fn mask_suitability(
+    hf: &HeightField,
+    reg: &MaskRegister,
+    cfg: &SuitabilityConfig,
+) -> Result<(MaskField, SuitabilityField), String> {
+    let field = compute_suitability(hf, reg, cfg)?;
+    let mask = MaskField {
+        width: field.width,
+        height: field.height,
+        values: field.scores.clone(),
+    };
+    Ok((mask, field))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5572,5 +5800,89 @@ mod tests {
         let m_ew = compute_hillshade(&ew_ridge, HillshadeConfig::default());
         assert!((m_ns.shade[32 * 65 + 20] - m_ns.shade[32 * 65 + 44]).abs() > 0.35);
         assert!((m_ew.shade[20 * 65 + 32] - m_ew.shade[44 * 65 + 32]).abs() > 0.25);
+    }
+
+    #[test]
+    fn suitability_mce_enforces_weights_slope_exclusions_and_topk_nms_separation() {
+        let scale = WorldScale {
+            world_size_m: 1280.0, // 65x65 => cell_m = 20m
+            max_elevation_m: 600.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        // Flat plain with a steep cliff strip along x in [50..65) (> 30° slope)
+        let mut hf = HeightField::new(65, 65, scale);
+        for y in 0..65 {
+            for x in 0..65 {
+                let i = hf.idx(x, y);
+                hf.bedrock[i] = if x >= 50 {
+                    100.0 + (x - 50) as f32 * 16.0 // 16/20 = 0.80 => 38.7° cliff
+                } else {
+                    100.0
+                };
+            }
+        }
+        let n = 65 * 65;
+        let mut insol = vec![0.2f32; n];
+        let mut twi = vec![0.8f32; n];
+        let mut flood = vec![0.0f32; n];
+        // Three well-separated prime solar/dry pads:
+        // Pad A (12, 12) = best, Pad B (30, 30) = second, Pad C (14, 48) = third
+        // Plus Pad D (15, 15) = inside flood exclusion zone (must score exact 0.0!)
+        for y in 0..65 {
+            for x in 0..65 {
+                let i = y * 65 + x;
+                let d_a = ((x as f32 - 12.0).hypot(y as f32 - 12.0)) / 5.0;
+                let d_b = ((x as f32 - 30.0).hypot(y as f32 - 30.0)) / 5.0;
+                let d_c = ((x as f32 - 14.0).hypot(y as f32 - 48.0)) / 5.0;
+                let peak = (0.98 * (-d_a * d_a).exp())
+                    .max(0.86 * (-d_b * d_b).exp())
+                    .max(0.74 * (-d_c * d_c).exp());
+                insol[i] = (0.2 + 0.8 * peak).clamp(0.0, 1.0);
+                twi[i] = (0.8 - 0.75 * peak).clamp(0.0, 1.0);
+                if (x as isize - 40).abs() <= 4 && (y as isize - 40).abs() <= 4 {
+                    flood[i] = 0.5;
+                    insol[i] = 1.0;
+                    twi[i] = 0.0;
+                }
+            }
+        }
+        let mut reg = MaskRegister::new();
+        reg.insert("insolation", MaskField { width: 65, height: 65, values: insol });
+        reg.insert("twi", MaskField { width: 65, height: 65, values: twi });
+        reg.insert("flood", MaskField { width: 65, height: 65, values: flood });
+
+        let (mask, field) = mask_suitability(
+            &hf,
+            &reg,
+            &SuitabilityConfig {
+                weights: vec![("insolation".into(), 0.6), ("twi".into(), -0.4)],
+                max_slope_deg: 15.0,
+                exclude: vec!["flood".into()],
+                exclude_thresh: 0.1,
+                suitable_threshold: 0.5,
+                top_k: 3,
+                min_sep_m: 150.0,
+            },
+        )
+        .unwrap();
+
+        // 1. Steep cliff cells (x >= 52) and flood cells (40, 40) strictly score 0.0
+        assert_eq!(mask.values[32 * 65 + 56], 0.0);
+        assert_eq!(mask.values[40 * 65 + 40], 0.0);
+        // 2. Top-K candidates: exactly 3, strictly descending scores, pairwise distance >= 150m
+        assert_eq!(field.candidates.len(), 3);
+        assert!(field.candidates[0].score > field.candidates[1].score);
+        assert!(field.candidates[1].score > field.candidates[2].score);
+        assert!(field.candidates[0].score > 0.90);
+        for a in 0..field.candidates.len() {
+            for b in (a + 1)..field.candidates.len() {
+                let d = (field.candidates[a].x_m - field.candidates[b].x_m)
+                    .hypot(field.candidates[a].y_m - field.candidates[b].y_m);
+                assert!(d >= 150.0 - 1e-3, "Top-K candidates too close: {d:.1}m < 150m");
+            }
+        }
+        assert!(field.suitable_pct > 0.0 && field.suitable_area_km2 > 0.0);
+        assert!(field.excluded_pct > 15.0);
     }
 }

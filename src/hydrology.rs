@@ -1192,6 +1192,231 @@ pub fn apply_river_meander(hf: &mut HeightField, cfg: RiverMeanderConfig) {
     }
 }
 
+/// Configuration for Bifurcating River Delta & Alluvial Distributary Lobes (`river_delta`).
+#[derive(Debug, Clone, Copy)]
+pub struct RiverDeltaConfig {
+    /// Delta apex X (`[0, 1]` UV or `> 1.0` physical meters; default `0.5`).
+    pub x: f32,
+    /// Delta apex Y (`[0, 1]` UV or `> 1.0` physical meters; default `0.2`).
+    pub y: f32,
+    /// Seaward progradation compass/math angle in degrees (`0° = +X`, `90° = +Y`; default `90.0`).
+    pub angle_deg: f32,
+    /// Total fan opening spread angle in degrees (`15..=170`, default `65.0`).
+    pub spread_deg: f32,
+    /// Number of primary bifurcating distributary channels (`2..=12`, default `5`).
+    pub branches: u32,
+    /// Seaward delta fan length in meters (default `800.0`).
+    pub length_m: f32,
+    /// Distributary channel cut depth below sea level in meters (default `12.0`).
+    pub depth_m: f32,
+    /// Prograding alluvial delta shoal/lobe height above `sea_level_m` in meters (default `14.0`).
+    pub lobe_height_m: f32,
+    /// Base sea or lake level in meters (default `0.0`).
+    pub sea_level_m: f32,
+    /// Deterministic distributary sinuosity & sub-bifurcation seed (default `42`).
+    pub seed: u32,
+}
+
+impl Default for RiverDeltaConfig {
+    fn default() -> Self {
+        Self {
+            x: 0.5,
+            y: 0.2,
+            angle_deg: 90.0,
+            spread_deg: 65.0,
+            branches: 5,
+            length_m: 800.0,
+            depth_m: 12.0,
+            lobe_height_m: 14.0,
+            sea_level_m: 0.0,
+            seed: 42,
+        }
+    }
+}
+
+/// Sculpts a prograding bifurcating river delta (`river_delta`): deposits a fan-shaped alluvial
+/// shoal apron radiating seaward from `(x, y)` and carves multi-level sinuous distributary channels
+/// bordered by subtle natural levees.
+#[inline(never)]
+pub fn apply_river_delta(hf: &mut HeightField, cfg: RiverDeltaConfig) {
+    let w = hf.width;
+    let h = hf.height;
+    if w < 3 || h < 3 || cfg.length_m <= 1.0 {
+        return;
+    }
+
+    let world = hf.scale.world_size_m.max(1.0);
+    let cell_m = hf.cell_size_m().max(0.25);
+    let ax = if (0.0..=1.0).contains(&cfg.x) {
+        cfg.x * world
+    } else {
+        cfg.x.clamp(0.0, world)
+    };
+    let ay = if (0.0..=1.0).contains(&cfg.y) {
+        cfg.y * world
+    } else {
+        cfg.y.clamp(0.0, world)
+    };
+    let len = cfg.length_m.clamp(cell_m * 4.0, world * 1.5);
+    let depth = cfg.depth_m.clamp(0.5, 250.0);
+    let lobe_h = cfg.lobe_height_m.clamp(0.5, 300.0);
+    let sea = cfg.sea_level_m;
+    let half_spread = (cfg.spread_deg.clamp(15.0, 170.0) * 0.5).to_radians();
+    let base_ang = cfg.angle_deg.to_radians();
+    let branches = cfg.branches.clamp(2, 12) as usize;
+    let phase = ((cfg.seed.wrapping_mul(1664525) & 0xFFFF) as f32 / 65536.0) * std::f32::consts::TAU;
+
+    let smoothstep = |e0: f32, e1: f32, x: f32| -> f32 {
+        let t = ((x - e0) / (e1 - e0).max(1e-5)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+
+    // Build multi-level distributary channel segments: (p0, p1, half_width_m, cut_depth_m)
+    let mut segs: Vec<([f32; 2], [f32; 2], f32, f32)> = Vec::new();
+    let trunk_w = (len * 0.042).max(cell_m * 1.15);
+    let split_r = len * 0.16;
+    let split_pt = [ax + split_r * base_ang.cos(), ay + split_r * base_ang.sin()];
+    segs.push(([ax, ay], split_pt, trunk_w, depth));
+
+    let steps = 8usize;
+    for b in 0..branches {
+        let frac = if branches > 1 {
+            (b as f32 / (branches - 1) as f32) * 2.0 - 1.0
+        } else {
+            0.0
+        };
+        let b_ang = base_ang + frac * half_spread * 0.86;
+        let b_phase = phase + (b as f32) * 1.73;
+        let b_len = len * (0.94 + 0.10 * (b_phase * 1.3).sin());
+        let b_w = (trunk_w * 0.66).max(cell_m * 0.9);
+
+        let mut prev = split_pt;
+        let mut mid_pt = split_pt;
+        for s in 1..=steps {
+            let t = s as f32 / steps as f32;
+            let r = split_r + (b_len - split_r) * t;
+            let wiggle = (len * 0.032) * (t * std::f32::consts::TAU + b_phase).sin() * t;
+            let (sa, ca) = b_ang.sin_cos();
+            let cur = [ax + r * ca - wiggle * sa, ay + r * sa + wiggle * ca];
+            let local_w = b_w * (1.0 - 0.35 * t);
+            let local_d = depth * (0.92 - 0.32 * t);
+            segs.push((prev, cur, local_w, local_d));
+            if s == steps / 2 {
+                mid_pt = cur;
+            }
+            prev = cur;
+        }
+
+        // Secondary seaward sub-bifurcation on alternating primary distributaries
+        if b % 2 == 0 {
+            let sub_sign = if (b / 2).is_multiple_of(2) { 1.0f32 } else { -1.0f32 };
+            let sub_ang = b_ang + sub_sign * (half_spread * 0.24 / (branches as f32 * 0.35).max(1.0));
+            let sub_w = (b_w * 0.62).max(cell_m * 0.75);
+            let mut sprev = mid_pt;
+            for s in 1..=4 {
+                let t = s as f32 / 4.0;
+                let dr = (b_len * 0.50) * t;
+                let swig = (len * 0.018) * (t * std::f32::consts::PI + b_phase).sin();
+                let (sa, ca) = sub_ang.sin_cos();
+                let scur = [mid_pt[0] + dr * ca - swig * sa, mid_pt[1] + dr * sa + swig * ca];
+                segs.push((sprev, scur, sub_w * (1.0 - 0.30 * t), depth * (0.62 - 0.22 * t)));
+                sprev = scur;
+            }
+        }
+    }
+
+    let max_r = len * 1.24;
+    let x_min = ((ax - max_r) / cell_m).floor().max(0.0) as usize;
+    let x_max = (((ax + max_r) / cell_m).ceil() as usize).min(w - 1);
+    let y_min = ((ay - max_r) / cell_m).floor().max(0.0) as usize;
+    let y_max = (((ay + max_r) / cell_m).ceil() as usize).min(h - 1);
+
+    for y in y_min..=y_max {
+        let wy = y as f32 * cell_m;
+        for x in x_min..=x_max {
+            let wx = x as f32 * cell_m;
+            let dx = wx - ax;
+            let dy = wy - ay;
+            let r = dx.hypot(dy);
+            if r > max_r {
+                continue;
+            }
+            let i = y * w + x;
+            let z_cur = hf.bedrock[i] + hf.sediment[i];
+            if !z_cur.is_finite() {
+                continue;
+            }
+
+            // Relative angle wrapped cleanly into [-PI, PI]
+            let mut d_ang = dy.atan2(dx) - base_ang;
+            while d_ang > std::f32::consts::PI {
+                d_ang -= std::f32::consts::TAU;
+            }
+            while d_ang < -std::f32::consts::PI {
+                d_ang += std::f32::consts::TAU;
+            }
+            let u_r = r / len;
+            let u_ang = d_ang.abs() / half_spread.max(0.05);
+
+            // 1. Prograding alluvial delta fan shoal deposition with lobate shoreline scalloping
+            let lobe_mod = 1.0 + 0.08 * ((branches as f32) * d_ang + phase).cos();
+            let rad_env = 1.0 - smoothstep(0.06, 1.08 * lobe_mod, u_r);
+            let ang_env = 1.0 - smoothstep(0.68, 1.22, u_ang);
+            let fan_w = rad_env * ang_env;
+            if fan_w > 1e-4 {
+                let z_shoal = sea + lobe_h * (0.28 + 0.72 * rad_env) * ang_env;
+                if z_shoal > z_cur {
+                    hf.deposit_cell(i, z_shoal - z_cur);
+                }
+            }
+
+            // 2. Nearest distributary channel distance for carving & natural levee berms
+            let mut best_norm = f32::INFINITY;
+            let mut best_depth = 0.0f32;
+            for &(p0, p1, hw, cd) in &segs {
+                let vx = p1[0] - p0[0];
+                let vy = p1[1] - p0[1];
+                let l2 = vx * vx + vy * vy;
+                let t = if l2 > 1e-6 {
+                    (((wx - p0[0]) * vx + (wy - p0[1]) * vy) / l2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let px = p0[0] + t * vx;
+                let py = p0[1] + t * vy;
+                let d_norm = (wx - px).hypot(wy - py) / hw.max(0.5);
+                if d_norm < best_norm {
+                    best_norm = d_norm;
+                    best_depth = cd;
+                }
+            }
+
+            if best_norm < 2.2 {
+                let z_now = hf.bedrock[i] + hf.sediment[i];
+                if best_norm < 1.15 {
+                    let bank = smoothstep(0.25, 1.15, best_norm);
+                    let z_bed = sea - best_depth * (1.0 - bank) + lobe_h * 0.12 * bank;
+                    if z_bed < z_now {
+                        let rem = z_now - z_bed;
+                        let take_sed = hf.sediment[i].min(rem);
+                        hf.sediment[i] -= take_sed;
+                        hf.bedrock[i] -= rem - take_sed;
+                        hf.wear[i] += rem;
+                    }
+                    if z_bed < sea {
+                        hf.river_depth[i] = hf.river_depth[i].max(sea - z_bed);
+                        hf.flow[i] = hf.flow[i].max(320.0);
+                    }
+                } else if fan_w > 0.08 {
+                    // Subtle raised natural sandy levee along channel banks
+                    let lev = 1.0 - ((best_norm - 1.55) / 0.65).abs().clamp(0.0, 1.0);
+                    hf.deposit_cell(i, lobe_h * 0.14 * lev * fan_w);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1496,5 +1721,60 @@ mod tests {
             }
             prev_z = Some(z);
         }
+    }
+
+    #[test]
+    fn river_delta_deposits_prograding_shoals_carves_distributaries_and_is_deterministic() {
+        let scale = WorldScale {
+            world_size_m: 1600.0, // 65x65 => cell_m = 25m
+            max_elevation_m: 600.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        // Shallow coastal shelf at -6m sloping slightly seaward
+        let mut a = HeightField::new(65, 65, scale);
+        a.bedrock.fill(-6.0);
+        let mut b = a.clone();
+
+        let cfg = RiverDeltaConfig {
+            x: 0.5,
+            y: 0.15,
+            angle_deg: 90.0,
+            spread_deg: 70.0,
+            branches: 5,
+            length_m: 900.0,
+            depth_m: 12.0,
+            lobe_height_m: 14.0,
+            sea_level_m: 0.0,
+            seed: 42,
+        };
+        apply_river_delta(&mut a, cfg);
+        apply_river_delta(&mut b, cfg);
+
+        assert_eq!(a.count_non_finite(), 0);
+        assert_eq!(a.bedrock, b.bedrock);
+        assert_eq!(a.sediment, b.sediment);
+
+        // Inside the delta fan (mid-fan row y = 28): must have BOTH emergent deposited shoals (> +4m)
+        // AND carved sub-sea distributary channels (< -2m with positive river_depth)
+        let mut shoal_cells = 0usize;
+        let mut channel_cells = 0usize;
+        for x in 12..53 {
+            let z = a.elevation(x, 28);
+            if z > 4.0 {
+                shoal_cells += 1;
+            }
+            if z < -2.0 && a.river_depth[a.idx(x, 28)] > 2.0 {
+                channel_cells += 1;
+            }
+        }
+        assert!(
+            shoal_cells >= 6,
+            "delta fan must deposit emergent alluvial shoals (>4m), got {shoal_cells}"
+        );
+        assert!(
+            channel_cells >= 3,
+            "delta fan must carve multiple bifurcating distributary channels (<-2m), got {channel_cells}"
+        );
     }
 }

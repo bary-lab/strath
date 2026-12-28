@@ -2627,7 +2627,7 @@ fn v3524_74_ops_171_tests_milestone_distance_to_stream_and_hillshade_cli() {
         .get("dsl_ops")
         .and_then(|v| v.as_array())
         .expect("dsl_ops must be a JSON array");
-    assert_eq!(ops.len(), 74, "strath v3.5.24 must expose exact 74 DSL operators");
+    assert!(ops.len() >= 74, "strath v3.5.24 must expose >= 74 DSL operators");
     assert!(ops.iter().any(|o| o.as_str() == Some("mask_distance_to_stream")));
     assert!(ops.iter().any(|o| o.as_str() == Some("mask_hillshade")));
 
@@ -2675,6 +2675,85 @@ world res=64 size=1600 max_h=1000 sea=0 seed=74
     assert!(out_dir.join("masks/riparian_mask.png").exists());
     assert!(out_dir.join("masks/shade_multi.png").exists());
     assert!(out_dir.join("masks/shade_single.png").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v3525_76_ops_mce_suitability_and_river_delta_cli() {
+    let bin = env!("CARGO_BIN_EXE_strath");
+    let dir = std::env::temp_dir().join("strath_integration_v3525_suitability_delta");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Verify MCP `strath_list` advertises exact 76 DSL operators
+    let mut srv = strath::mcp::McpServer::new();
+    let list_resp = srv
+        .handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"strath_list","arguments":{}}}"#)
+        .unwrap();
+    let outer = parse_json(&list_resp).unwrap();
+    let text = outer
+        .get("result")
+        .and_then(|r| r.get("content"))
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|x| x.get("text"))
+        .and_then(|t| t.as_str())
+        .unwrap();
+    let inner = parse_json(text).unwrap();
+    let ops = inner
+        .get("dsl_ops")
+        .and_then(|v| v.as_array())
+        .expect("dsl_ops must be a JSON array");
+    assert_eq!(ops.len(), 76, "strath v3.5.25 must expose exact 76 DSL operators");
+    assert!(ops.iter().any(|o| o.as_str() == Some("mask_suitability")));
+    assert!(ops.iter().any(|o| o.as_str() == Some("river_delta")));
+
+    // 2. End-to-end CLI inspect + build combining river_delta -> insolation/twi/flood -> mask_suitability
+    let dsl_path = dir.join("delta_site_selection.strath");
+    let dsl = "\
+world res=64 size=1600 max_h=600 sea=0 seed=75
+| fbm freq=1.0 oct=3 amp=25 mode=replace
+| normalize min=-8 max=10
+| river_delta x=0.5 y=0.15 angle=90 spread=65 branches=5 length=800 depth=10 lobe_height=14 sea_level=0 seed=75
+| mask_insolation lat=45 samples=5 out=insol
+| mask_twi out=twi
+| mask_flood mode=surge level=0 out=flood
+| mask_suitability weights=\"insol:0.6,twi:-0.4\" max_slope=18 exclude=\"flood\" exclude_thresh=0.1 top_k=3 min_sep=120 out=site_mask
+| hydro fill_lakes=false carve=0
+| biome theme=highland
+";
+    std::fs::write(&dsl_path, dsl).unwrap();
+
+    let insp = Command::new(bin)
+        .args(["inspect", dsl_path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(insp.status.success());
+    let insp_txt = String::from_utf8_lossy(&insp.stdout);
+    assert!(insp_txt.contains("\"site_mask\"") && insp_txt.contains("\"flood\""));
+
+    let out_dir = dir.join("out");
+    let build = Command::new(bin)
+        .args([
+            "build",
+            "--dsl",
+            dsl_path.to_str().unwrap(),
+            "--res",
+            "64",
+            "--cpu",
+            "--export-masks",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "v3.5.25 build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    assert!(out_dir.join("masks/site_mask.png").exists());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

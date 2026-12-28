@@ -17,8 +17,8 @@ use crate::gpu::{
     ComputeBackend, GpuErosionOp, active_device_info, erode_fused_sequence,
 };
 use crate::hydrology::{
-    HydrologyConfig, HydrologyResult, RiverMeanderConfig, apply_plunge_pools_standalone,
-    apply_river_meander, solve_hydrology,
+    HydrologyConfig, HydrologyResult, RiverDeltaConfig, RiverMeanderConfig,
+    apply_plunge_pools_standalone, apply_river_delta, apply_river_meander, solve_hydrology,
 };
 use crate::io::dem::{
     DemFormat, DemImportConfig, import_dem_file, import_esri_asc_file, import_geotiff_file,
@@ -39,13 +39,14 @@ use crate::mask::{
     InsolationField, LandslideConfig, MaskCombineOp, MaskRegister, MultiViewshedConfig,
     MultiViewshedField, MultiViewshedMode, OpennessConfig, OpennessField, OpennessMode,
     RusleConfig, RusleField, SnowDriftConfig, SolarSeason, StreamDistanceConfig,
-    StreamDistanceField, SvfConfig, SvfField, TpiConfig, TpiField, TpiMode, TwiConfig, TwiField,
-    ViewshedConfig, WildfireConfig, WildfireField, WindExposureConfig, WindExposureField,
-    apply_hardness_mask, mask_blur, mask_cavity, mask_combine, mask_curvature, mask_curvature_zt,
-    mask_distance_to_stream, mask_flood, mask_flow, mask_height, mask_hillshade,
-    mask_insolation_with_config, mask_landform, mask_landslide, mask_openness, mask_slope,
-    mask_snow_drift, mask_soil_erosion, mask_svf, mask_tpi, mask_twi, mask_viewshed,
-    mask_viewshed_multi, mask_watershed, mask_wildfire, mask_wind_exposure,
+    StreamDistanceField, SuitabilityConfig, SuitabilityField, SvfConfig, SvfField, TpiConfig,
+    TpiField, TpiMode, TwiConfig, TwiField, ViewshedConfig, WildfireConfig, WildfireField,
+    WindExposureConfig, WindExposureField, apply_hardness_mask, mask_blur, mask_cavity,
+    mask_combine, mask_curvature, mask_curvature_zt, mask_distance_to_stream, mask_flood,
+    mask_flow, mask_height, mask_hillshade, mask_insolation_with_config, mask_landform,
+    mask_landslide, mask_openness, mask_slope, mask_snow_drift, mask_soil_erosion,
+    mask_suitability, mask_svf, mask_tpi, mask_twi, mask_viewshed, mask_viewshed_multi,
+    mask_watershed, mask_wildfire, mask_wind_exposure,
 };
 use crate::noise::FractalParams;
 use crate::tectonics::{
@@ -146,6 +147,8 @@ pub struct TerrainPackage {
     pub stream_distance: Option<StreamDistanceField>,
     /// Optional USGS / Swiss multidirectional or single-azimuth hillshade (`mask_hillshade`) metrics.
     pub hillshade: Option<HillshadeField>,
+    /// Optional GIS Multi-Criteria Evaluation suitability map & Top-K optimal sites (`mask_suitability`).
+    pub suitability: Option<SuitabilityField>,
     pub theme: BiomeTheme,
     pub backend_name: String,
     pub used_gpu: bool,
@@ -513,6 +516,7 @@ pub fn execute_pipeline(
     let mut multi_viewshed: Option<MultiViewshedField> = None;
     let mut stream_distance: Option<StreamDistanceField> = None;
     let mut hillshade: Option<HillshadeField> = None;
+    let mut suitability: Option<SuitabilityField> = None;
     let mut used_gpu = false;
     let mut stage_timings_ms = Vec::new();
 
@@ -671,6 +675,7 @@ pub fn execute_pipeline(
                 | "coastal_erosion"
                 | "glacial_carve"
                 | "river_meander"
+                | "river_delta"
                 | "sand_dunes"
                 | "loch"
                 | "normalize"
@@ -1021,6 +1026,50 @@ pub fn execute_pipeline(
                 let (m, hfield) = mask_hillshade(&hf, cfg);
                 masks.insert(out_name, m);
                 hillshade = Some(hfield);
+            }
+            "mask_suitability" => {
+                let out_name = arg_out(&st.args, "site_mask");
+                let w_spec = st
+                    .args
+                    .get("weights")
+                    .ok_or_else(|| "mask_suitability requires `weights=\"m1:0.5,m2:-0.3,...\"`".to_string())?;
+                let mut weights = Vec::new();
+                for entry in w_spec.split([',', ';']) {
+                    let e = entry.trim();
+                    if e.is_empty() {
+                        continue;
+                    }
+                    let (mname, wval) = e.split_once(':').ok_or_else(|| {
+                        format!("invalid mask_suitability weight `{e}` (expected `name:weight`)")
+                    })?;
+                    let wf = wval.trim().parse::<f32>().map_err(|err| {
+                        format!("invalid mask_suitability weight `{wval}` for `{mname}`: {err}")
+                    })?;
+                    weights.push((mname.trim().to_string(), wf));
+                }
+                let exclude: Vec<String> = st
+                    .args
+                    .get("exclude")
+                    .map(|ex| {
+                        ex.split([',', ';', '|'])
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let d = SuitabilityConfig::default();
+                let cfg = SuitabilityConfig {
+                    weights,
+                    max_slope_deg: get_f32(&st.args, "max_slope", d.max_slope_deg),
+                    exclude,
+                    exclude_thresh: get_f32(&st.args, "exclude_thresh", d.exclude_thresh),
+                    suitable_threshold: get_f32(&st.args, "threshold", d.suitable_threshold),
+                    top_k: get_usize(&st.args, "top_k", d.top_k),
+                    min_sep_m: get_f32(&st.args, "min_sep", d.min_sep_m),
+                };
+                let (m, sfield) = mask_suitability(&hf, &masks, &cfg)?;
+                masks.insert(out_name, m);
+                suitability = Some(sfield);
             }
             "mask_combine" => {
                 let a_name = st
@@ -1824,6 +1873,22 @@ pub fn execute_pipeline(
                 };
                 apply_river_meander(&mut hf, cfg);
             }
+            "river_delta" => {
+                let d = RiverDeltaConfig::default();
+                let cfg = RiverDeltaConfig {
+                    x: get_f32(&st.args, "x", d.x),
+                    y: get_f32(&st.args, "y", d.y),
+                    angle_deg: get_f32(&st.args, "angle", d.angle_deg),
+                    spread_deg: get_f32(&st.args, "spread", d.spread_deg),
+                    branches: get_u32(&st.args, "branches", d.branches),
+                    length_m: get_f32(&st.args, "length", d.length_m),
+                    depth_m: get_f32(&st.args, "depth", d.depth_m),
+                    lobe_height_m: get_f32(&st.args, "lobe_height", d.lobe_height_m),
+                    sea_level_m: get_f32(&st.args, "sea_level", hf.scale.sea_level_m),
+                    seed: stage_seed,
+                };
+                apply_river_delta(&mut hf, cfg);
+            }
             "sand_dunes" => {
                 let d = SandDunesConfig::default();
                 let cfg = SandDunesConfig {
@@ -1920,6 +1985,7 @@ pub fn execute_pipeline(
         multi_viewshed,
         stream_distance,
         hillshade,
+        suitability,
         theme,
         backend_name: format!("{} ({})", dev.name, dev.backend),
         used_gpu,
@@ -2130,6 +2196,34 @@ pub fn inspect_pipeline(pipeline: &Pipeline, res_override: Option<usize>) -> Pip
                     && !masks_created.contains(out)
                 {
                     masks_created.push(out.clone());
+                }
+            }
+            "mask_suitability" => {
+                if let Some(ws) = st.args.get("weights") {
+                    for entry in ws.split([',', ';']) {
+                        if let Some((mname, _)) = entry.trim().split_once(':') {
+                            record_consume(
+                                mname.trim(),
+                                &masks_created,
+                                &mut masks_consumed,
+                                &mut unresolved_masks,
+                            );
+                        }
+                    }
+                }
+                if let Some(ex) = st.args.get("exclude") {
+                    for mname in ex.split([',', ';', '|']) {
+                        record_consume(
+                            mname.trim(),
+                            &masks_created,
+                            &mut masks_consumed,
+                            &mut unresolved_masks,
+                        );
+                    }
+                }
+                let out = arg_out(&st.args, "site_mask");
+                if !masks_created.contains(&out) {
+                    masks_created.push(out);
                 }
             }
             "mask_blur" => {
