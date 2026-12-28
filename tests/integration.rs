@@ -1712,7 +1712,7 @@ fn v3515_60_op_milestone_stratovolcano_and_rothermel_wildfire_cli() {
         .get("dsl_ops")
         .and_then(|v| v.as_array())
         .expect("dsl_ops must be a JSON array");
-    assert_eq!(ops.len(), 60, "strath v3.5.15 must expose exact 60 DSL operators");
+    assert!(ops.len() >= 60, "strath must expose >= 60 DSL operators");
     assert!(ops.iter().any(|o| o.as_str() == Some("stratovolcano")));
     assert!(ops.iter().any(|o| o.as_str() == Some("mask_wildfire")));
 
@@ -1759,6 +1759,183 @@ world res=64 size=3200 max_h=2000 sea=0 seed=65
     assert!(out_dir.join("masks/fire_mask.png").exists());
     assert!(out_dir.join("masks/crater_lake.png").exists());
     assert!(out_dir.join("flood_zones.geojson").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v3516_61_ops_coastal_erosion_usda_and_profile_cli() {
+    let bin = env!("CARGO_BIN_EXE_strath");
+    let dir = std::env::temp_dir().join("strath_integration_v3516_coast_usda_profile");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Verify MCP `strath_list` exposes exact 61 DSL operators including `coastal_erosion`
+    let mut srv = strath::mcp::McpServer::new();
+    let list_resp = srv
+        .handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"strath_list","arguments":{}}}"#)
+        .unwrap();
+    let outer = parse_json(&list_resp).unwrap();
+    let text = outer
+        .get("result")
+        .and_then(|r| r.get("content"))
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|x| x.get("text"))
+        .and_then(|t| t.as_str())
+        .unwrap();
+    let inner = parse_json(text).unwrap();
+    let ops = inner
+        .get("dsl_ops")
+        .and_then(|v| v.as_array())
+        .expect("dsl_ops must be a JSON array");
+    assert_eq!(ops.len(), 61, "strath v3.5.16 must expose exact 61 DSL operators");
+    assert!(ops.iter().any(|o| o.as_str() == Some("coastal_erosion")));
+
+    // 2. End-to-end CLI `strath build --usda` with `coastal_erosion`
+    let dsl_path = dir.join("coast.strath");
+    let dsl = "\
+world res=64 size=1600 max_h=1000 sea=220 seed=66
+| ridged freq=1.4 oct=4 sharp=2.0 amp=800 mode=replace
+| coastal_erosion sea_level=220 wave_energy=1.3 beach_width=90 cliff_steepness=1.9 iterations=8
+| hydro fill_lakes=false
+| biome theme=volcanic
+";
+    std::fs::write(&dsl_path, dsl).unwrap();
+
+    let out_dir = dir.join("out");
+    let res = Command::new(bin)
+        .args([
+            "build",
+            "--dsl",
+            dsl_path.to_str().unwrap(),
+            "--res",
+            "64",
+            "--cpu",
+            "--usda",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "v3.5.16 build --usda failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let usda = std::fs::read_to_string(out_dir.join("terrain_lod0.usda"))
+        .expect("missing terrain_lod0.usda");
+    assert!(usda.starts_with("#usda 1.0"));
+    assert!(usda.contains("metersPerUnit = 1.0"));
+    assert!(usda.contains("upAxis = \"Y\""));
+    assert!(usda.contains("UsdPreviewSurface"));
+    assert!(out_dir.join("albedo.png").exists());
+    assert!(out_dir.join("normal.png").exists());
+    assert!(out_dir.join("orm.png").exists());
+
+    // 3. End-to-end CLI `strath profile` in JSON, CSV, and SVG formats
+    let pj = Command::new(bin)
+        .args([
+            "profile",
+            dsl_path.to_str().unwrap(),
+            "--from",
+            "0.1,0.5",
+            "--to",
+            "0.9,0.5",
+            "--res",
+            "64",
+            "--cpu",
+            "--samples",
+            "64",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pj.status.success(),
+        "strath profile json failed: {}",
+        String::from_utf8_lossy(&pj.stderr)
+    );
+    let pj_val = parse_json(&String::from_utf8_lossy(&pj.stdout))
+        .expect("profile JSON output must be valid RFC 8259");
+    assert_eq!(pj_val.get("samples").and_then(|v| v.as_f64()), Some(64.0));
+    assert!(
+        pj_val
+            .get("surface_length_3d_m")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0)
+            >= 1280.0
+    );
+
+    let csv_path = dir.join("profile.csv");
+    let pcsv = Command::new(bin)
+        .args([
+            "profile",
+            dsl_path.to_str().unwrap(),
+            "--from",
+            "0.1,0.5",
+            "--to",
+            "0.9,0.5",
+            "--res",
+            "64",
+            "--cpu",
+            "--samples",
+            "32",
+            "--format",
+            "csv",
+            "--out",
+            csv_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(pcsv.status.success());
+    let csv_txt = std::fs::read_to_string(&csv_path).unwrap();
+    assert!(csv_txt.starts_with("distance_m,x_m,y_m,elevation_m,slope_deg\n"));
+    assert_eq!(csv_txt.lines().count(), 33);
+
+    let svg_path = dir.join("profile.svg");
+    let psvg = Command::new(bin)
+        .args([
+            "profile",
+            dsl_path.to_str().unwrap(),
+            "--from",
+            "0.1,0.5",
+            "--to",
+            "0.9,0.5",
+            "--res",
+            "64",
+            "--cpu",
+            "--samples",
+            "64",
+            "--format",
+            "svg",
+            "--out",
+            svg_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(psvg.status.success());
+    let svg_txt = std::fs::read_to_string(&svg_path).unwrap();
+    assert!(svg_txt.starts_with("<svg") && svg_txt.contains("<polyline") && svg_txt.contains("</svg>"));
+
+    // Invalid profile format must return clean error without panic
+    let bad = Command::new(bin)
+        .args([
+            "profile",
+            dsl_path.to_str().unwrap(),
+            "--from",
+            "0.1,0.5",
+            "--to",
+            "0.9,0.5",
+            "--format",
+            "xml",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(!stderr.contains("panicked") && stderr.contains("error:"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -512,3 +512,19 @@
   - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
   - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**127/127**（101 单元测试 + 26 集成测试）全绿，正式达成 **60 DSL 算子里程碑**！
   - 双档 `release-lite` 体积：`lite` = **848.6 KiB (`868,992 B`, `<= 900 KB`, 仅增 `+32 B`)**、`full` = **2.29 MiB (`2,404,496 B`, `<= 2.64 MiB`)**。
+
+## `v3.5.16` — 突破 130+ 双模式测试里程碑：海岸波浪海蚀崖与沙滩 (`coastal_erosion`, 61 算子)、OpenUSD `--usda` & 工程纵断面 (`strath profile`)
+- **物理海岸波浪海蚀崖与缓坡沙滩沉积算子 ([`src/erosion.rs`](./src/erosion.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs))**：
+  - 新增第 61 个 DSL 算子 `coastal_erosion`（`CoastalErosionConfig`、`apply_coastal_erosion`）：基于两遍 Chamfer 海岸带距离场区分陡岸岬角与缓坡海湾，陡岸侧下切海蚀平台并加陡海蚀崖壁，缓坡低能区按 Bruun/Dean 凹平衡剖面沉积砂质海滩与潮间浅滩；接入 MCP `strath_list`（精确 **61** 算子）。
+  - 双海岸单元测试验证岬角坡脚下切海蚀平台、海蚀崖最大坡度严格增大、缓坡海湾沙滩沉积显著增加且全图零 `NaN`/越界。
+- **OpenUSD `#usda 1.0` 3D 地形网格与 PBR 材质导出 ([`src/io/mesh.rs`](./src/io/mesh.rs), [`src/main.rs`](./src/main.rs), [`src/wasm_api.rs`](./src/wasm_api.rs))**：
+  - 提取纯内存零文件 I/O `encode_terrain_usda`（声明 `metersPerUnit = 1.0`、`upAxis = "Y"`、`points`/`faceVertexCounts`/`faceVertexIndices`/`normals`/`primvars:st` 与 `UsdPreviewSurface` + `UsdUVTexture` PBR 绑定）与 `export_terrain_usda`，接入独立 CLI 标志 `strath build --usda` 及 `wasm_api::export_terrain_usda_str`。
+  - 单元测试校验水密闭合索引拓扑、所有顶点法线单位长度（误差 `< 1e-3`）与 OpenUSD 语法括号平衡完整性。
+- **工程级纵断面地形剖面提取工具 ([`src/eval.rs`](./src/eval.rs), [`src/main.rs`](./src/main.rs), [`src/wasm_api.rs`](./src/wasm_api.rs))**：
+  - 新增 `extract_profile`、`TerrainProfile`（`to_json`/`to_csv`/`to_svg`）、CLI 子命令 `strath profile`（支持 `--from`/`--to`/`--samples`/`--format json|csv|svg`/`--out`）与 `wasm_api::extract_profile_json`，精确计算 3D 地表路径长度、累计爬升/下降、最大纵坡（%）并生成零依赖清晰矢量 SVG 高程图。
+  - 解析斜坡单元测试校验 25% 倾斜平面爬升量、最大纵坡与 3D 地表路径长度与解析解误差严格 `< 0.5%`。
+- **全栈三目标验证、安全审计与体积核验**：
+  - `#![forbid(unsafe_code)]`：`0` `unsafe`、`0` 生产 `.unwrap()/.expect()`。
+  - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
+  - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**132/132**（105 单元测试 + 27 集成测试）全绿，正式突破 **130+ 双模式测试里程碑**！
+  - 双档 `release-lite` 体积：`lite` = **864.9 KiB (`885,664 B`, `<= 900 KB`)**、`full` = **2.29 MiB (`2,404,592 B`, `<= 2.64 MiB`, 仅增 `+96 B`)**。

@@ -5,7 +5,8 @@ use std::time::Instant;
 use strath::dsl::{execute_pipeline, inspect_pipeline, parse_dsl, preset_dsl, preset_names};
 use strath::erosion::{DropletConfig, ShallowWaterConfig, ThermalConfig};
 use strath::eval::{
-    compute_terrain_diff, evaluate_and_autofix, evaluate_terrain, render_diff_heatmap_rgb,
+    compute_terrain_diff, evaluate_and_autofix, evaluate_terrain, extract_profile,
+    render_diff_heatmap_rgb,
 };
 use strath::field::{HeightField, WorldScale};
 use strath::gpu::{
@@ -19,8 +20,8 @@ use strath::io::geojson::{
 };
 use strath::io::html::write_html_inspector;
 use strath::io::mesh::{
-    build_rtin_lod_mesh, build_rtin_lod_pyramid, write_glb, write_glb_textured, write_obj,
-    write_usda,
+    build_rtin_lod_mesh, build_rtin_lod_pyramid, export_terrain_usda, write_glb,
+    write_glb_textured, write_obj, write_usda,
 };
 use strath::io::png::write_rgb8_png;
 use strath::io::raster::{
@@ -52,12 +53,14 @@ fn print_usage() {
             "               [--autofix] [--out <dir>] [--render] [--render-size <WxH>] [--aa <1|2>]\n",
             "               [--lighting <golden_hour|noon|alpenglow|overcast>] [--sun-az <deg>] [--sun-el <deg>]\n",
             "               [--fog <0..2>] [--clouds <0..1>] [--export-all] [--export-masks] [--textured-glb]\n",
-            "               [--volumetric-mesh] [--volumetric-render] [--contours <m>] [--export-roads]\n",
-            "               [--export-asc] [--variants <1..32>] [--html] [--lod-error <m>]\n",
+            "               [--usda] [--volumetric-mesh] [--volumetric-render] [--contours <m>] [--export-roads]\n",
+            "               [--export-asc] [--splatmap <auto|r,g,b,a>] [--variants <1..32>] [--html] [--lod-error <m>]\n",
             "  strath tile  [--preset <name> | --dsl <file>] [--res <N>] [--seed <S>] [--cpu]\n",
             "               [--grid <GxG>] [--lods <1..4>] [--out <dir>] [--lod-error <m>] [--no-glb]\n",
             "  strath eval    [--preset <name> | --dsl <file>] [--res <N>] [--seed <S>] [--cpu] [--autofix]\n",
             "  strath diff    <before.strath> <after.strath> [--res <N>] [--cpu] [--json] [--out-png <file>]\n",
+            "  strath profile [<file.strath> | --dsl <file> | --preset <name>] --from x0,y0 --to x1,y1\n",
+            "                 [--res <N>] [--seed <S>] [--cpu] [--samples 128] [--format json|csv|svg] [--out <file>]\n",
             "  strath inspect [<file.strath> | --dsl <file> | --preset <name>] [--res <N>] [--json]\n",
             "  strath bench   [--sizes 1024,2048,4096] [--iters 200] [--droplets 250000] [--cpu-compare]\n",
             "  strath mcp\n"
@@ -321,6 +324,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
             "--export-roads",
             "--export-asc",
             "--textured-glb",
+            "--usda",
             "--volumetric-mesh",
             "--volumetric-render",
             "--html",
@@ -338,6 +342,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     let do_export_roads = parsed.has("--export-roads");
     let do_export_asc = parsed.has("--export-asc");
     let do_textured_glb = parsed.has("--textured-glb");
+    let do_usda = parsed.has("--usda");
     let do_volumetric = parsed.has("--volumetric-mesh");
     let do_html = parsed.has("--html");
     let lod_err = parsed.parse_f32("--lod-error", 4.5)?;
@@ -537,6 +542,27 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
             t_exp.elapsed().as_secs_f64() * 1000.0,
             mesh0.triangle_count()
         );
+    }
+
+    if !do_export_all && do_usda {
+        let t_usd = Instant::now();
+        let mesh0 = build_rtin_lod_mesh(&pkg.field, lod_err, 513);
+        mesh0
+            .verify_watertight()
+            .map_err(|e| format!("LOD0 watertight check failed: {e}"))?;
+        let p_alb = dir.join("albedo.png");
+        let p_nrm = dir.join("normal.png");
+        let p_orm = dir.join("orm.png");
+        write_albedo_png(&p_alb, &pkg.field, &pkg.biomes).map_err(|e| io_err("write", &p_alb, e))?;
+        write_normal_map_png(&p_nrm, &pkg.field).map_err(|e| io_err("write", &p_nrm, e))?;
+        write_orm_png(&p_orm, &pkg.field, &pkg.biomes).map_err(|e| io_err("write", &p_orm, e))?;
+        let p_usd = dir.join("terrain_lod0.usda");
+        export_terrain_usda(&p_usd, &mesh0).map_err(|e| io_err("write", &p_usd, e))?;
+        mesh_summary.push_str(&format!(
+            " | usda={:.1}ms LOD0={}tris (OpenUSD PBR)",
+            t_usd.elapsed().as_secs_f64() * 1000.0,
+            mesh0.triangle_count()
+        ));
     }
 
     if !do_export_all
@@ -972,6 +998,145 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_xy_pair(flag: &str, raw: &str) -> Result<[f32; 2], String> {
+    let (xs, ys) = raw
+        .split_once(',')
+        .ok_or_else(|| format!("invalid `{flag}` `{raw}` (expected `x,y`, e.g. `0.1,0.5`)"))?;
+    let x = xs
+        .trim()
+        .parse::<f32>()
+        .map_err(|_| format!("invalid X coordinate `{xs}` in `{flag}`"))?;
+    let y = ys
+        .trim()
+        .parse::<f32>()
+        .map_err(|_| format!("invalid Y coordinate `{ys}` in `{flag}`"))?;
+    if !x.is_finite() || !y.is_finite() {
+        return Err(format!("non-finite coordinates `{raw}` in `{flag}`"));
+    }
+    Ok([x, y])
+}
+
+fn cmd_profile(args: &[String]) -> Result<(), String> {
+    let mut positional: Option<&str> = None;
+    let mut flag_args: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if matches!(
+            tok,
+            "--preset" | "--dsl" | "--res" | "--seed" | "--from" | "--to" | "--samples" | "--format" | "--out"
+        ) {
+            flag_args.push(args[i].clone());
+            if let Some(v) = args.get(i + 1) {
+                flag_args.push(v.clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else if tok.starts_with("--") {
+            flag_args.push(args[i].clone());
+            i += 1;
+        } else if positional.is_none() {
+            positional = Some(tok);
+            i += 1;
+        } else {
+            return Err(format!(
+                "unexpected extra positional argument `{tok}` for `strath profile`"
+            ));
+        }
+    }
+
+    let parsed = ParsedArgs::parse(
+        "profile",
+        &flag_args,
+        &[
+            "--preset",
+            "--dsl",
+            "--res",
+            "--seed",
+            "--from",
+            "--to",
+            "--samples",
+            "--format",
+            "--out",
+        ],
+        &["--cpu"],
+    )?;
+
+    let from_raw = parsed
+        .str_opt("--from")
+        .ok_or_else(|| "missing required `--from x0,y0` in `strath profile`".to_string())?;
+    let to_raw = parsed
+        .str_opt("--to")
+        .ok_or_else(|| "missing required `--to x1,y1` in `strath profile`".to_string())?;
+    let from_xy = parse_xy_pair("--from", from_raw)?;
+    let to_xy = parse_xy_pair("--to", to_raw)?;
+    let samples = parsed.parse_usize("--samples", 128, 2, 4096)?;
+    let fmt = parsed
+        .str_opt("--format")
+        .unwrap_or("json")
+        .to_ascii_lowercase();
+    if !matches!(fmt.as_str(), "json" | "csv" | "svg") {
+        return Err(format!(
+            "unknown `--format` `{fmt}` in `strath profile` (expected: json, csv, svg)"
+        ));
+    }
+
+    let res = parsed.parse_usize("--res", 256, 32, 4096)?;
+    let dsl_src = if let Some(pos) = positional {
+        std::fs::read_to_string(pos).map_err(|e| format!("failed to read `{pos}`: {e}"))?
+    } else if parsed.str_opt("--dsl").is_some() || parsed.str_opt("--preset").is_some() {
+        load_dsl(&parsed, res)?
+    } else {
+        return Err(
+            "usage: `strath profile [<file.strath> | --dsl <file> | --preset <name>] --from x0,y0 --to x1,y1 [--samples 128] [--format json|csv|svg] [--out <file>]`"
+                .into(),
+        );
+    };
+
+    let pipe = parse_dsl(&dsl_src).map_err(|e| format!("DSL parse error: {e}"))?;
+    let pref = if parsed.has("--cpu") {
+        ComputeBackend::Cpu
+    } else {
+        ComputeBackend::Auto
+    };
+    let pkg = execute_pipeline(&pipe, pref, Some(res))
+        .map_err(|e| format!("pipeline execution error: {e}"))?;
+    let prof = extract_profile(&pkg.field, from_xy, to_xy, samples)?;
+
+    let payload = match fmt.as_str() {
+        "csv" => prof.to_csv(),
+        "svg" => prof.to_svg(),
+        _ => prof.to_json(),
+    };
+
+    if let Some(out_path) = parsed.str_opt("--out") {
+        let p = Path::new(out_path);
+        if let Some(parent) = p.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| io_err("create directory", parent, e))?;
+        }
+        std::fs::write(p, &payload).map_err(|e| io_err("write", p, e))?;
+        println!(
+            "Profile written to {} ({} samples | L={:.1}m | 3D={:.1}m | +{:.1}m / -{:.1}m | max_grade={:.1}%)",
+            p.display(),
+            prof.points.len(),
+            prof.horizontal_length_m,
+            prof.surface_length_3d_m,
+            prof.total_ascent_m,
+            prof.total_descent_m,
+            prof.max_grade_pct
+        );
+    } else {
+        print!("{payload}");
+        if !payload.ends_with('\n') {
+            println!();
+        }
+    }
+    Ok(())
+}
+
 fn cmd_inspect(args: &[String]) -> Result<(), String> {
     let mut positional: Option<&str> = None;
     let mut flag_args: Vec<String> = Vec::new();
@@ -1229,6 +1394,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "tile" => cmd_tile(rest),
         "eval" => cmd_eval(rest),
         "diff" => cmd_diff(rest),
+        "profile" => cmd_profile(rest),
         "inspect" => cmd_inspect(rest),
         "bench" => cmd_bench(rest),
         "mcp" => {

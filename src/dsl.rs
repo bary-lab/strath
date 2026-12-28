@@ -9,7 +9,8 @@ use crate::biome::{
     ScatterInstance, compute_biomes, scatter_pcg_points, scatter_vegetation_masked,
 };
 use crate::erosion::{
-    CoastalConfig, DropletConfig, GlacialConfig, ShallowWaterConfig, ThermalConfig, WindConfig,
+    CoastalConfig, CoastalErosionConfig, DropletConfig, GlacialConfig, ShallowWaterConfig,
+    ThermalConfig, WindConfig, apply_coastal_erosion,
 };
 use crate::field::{HeightField, WorldScale};
 use crate::gpu::{
@@ -635,6 +636,7 @@ pub fn execute_pipeline(
                 | "island"
                 | "highland"
                 | "karst_dissolve"
+                | "coastal_erosion"
                 | "loch"
                 | "normalize"
                 | "flatten_spline"
@@ -1640,6 +1642,23 @@ pub fn execute_pipeline(
                 };
                 let pts = scatter_pcg_points(&hf, mask_vec.as_deref(), &cfg)?;
                 pcg_points.extend(pts);
+            }
+            "coastal_erosion" => {
+                let d = CoastalErosionConfig::default();
+                let sea_level = st
+                    .args
+                    .get("sea_level")
+                    .or_else(|| st.args.get("sea"))
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .filter(|v| v.is_finite());
+                let cfg = CoastalErosionConfig {
+                    sea_level,
+                    wave_energy: get_f32(&st.args, "wave_energy", d.wave_energy),
+                    beach_width_m: get_f32(&st.args, "beach_width", d.beach_width_m),
+                    cliff_steepness: get_f32(&st.args, "cliff_steepness", d.cliff_steepness),
+                    iterations: get_u32(&st.args, "iterations", get_u32(&st.args, "iters", d.iterations)),
+                };
+                apply_coastal_erosion(&mut hf, cfg);
             }
             other => {
                 return Err(format!("unknown DSL stage `{other}`"));

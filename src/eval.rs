@@ -761,6 +761,312 @@ pub fn render_diff_heatmap_rgb(
     Ok(rgb)
 }
 
+/// A single sampled station along an engineering longitudinal terrain profile transect.
+#[derive(Debug, Clone, Copy)]
+pub struct ProfilePoint {
+    /// Cumulative horizontal distance from start `(x0, y0)` in meters.
+    pub distance_m: f32,
+    /// World X coordinate in meters.
+    pub x_m: f32,
+    /// World Y coordinate in meters.
+    pub y_m: f32,
+    /// Bilinearly interpolated terrain elevation in meters.
+    pub elevation_m: f32,
+    /// Signed longitudinal slope along the transect in degrees (`+` ascending, `-` descending).
+    pub slope_deg: f32,
+}
+
+/// Engineering longitudinal terrain profile transect (QGIS Profile Tool / Civil 3D equivalent).
+#[derive(Debug, Clone)]
+pub struct TerrainProfile {
+    pub from_m: [f32; 2],
+    pub to_m: [f32; 2],
+    pub horizontal_length_m: f32,
+    pub surface_length_3d_m: f32,
+    pub total_ascent_m: f32,
+    pub total_descent_m: f32,
+    pub min_elevation_m: f32,
+    pub max_elevation_m: f32,
+    pub net_elevation_change_m: f32,
+    pub max_grade_pct: f32,
+    pub points: Vec<ProfilePoint>,
+}
+
+impl TerrainProfile {
+    /// Serializes the longitudinal profile and all sampled stations as RFC 8259 JSON.
+    pub fn to_json(&self) -> String {
+        use std::fmt::Write as _;
+        let mut pts = String::with_capacity(self.points.len() * 80);
+        for (i, p) in self.points.iter().enumerate() {
+            if i > 0 {
+                pts.push(',');
+            }
+            let _ = write!(
+                pts,
+                "{{\"distance_m\":{:.3},\"x_m\":{:.3},\"y_m\":{:.3},\"elevation_m\":{:.3},\"slope_deg\":{:.3}}}",
+                p.distance_m, p.x_m, p.y_m, p.elevation_m, p.slope_deg
+            );
+        }
+        format!(
+            concat!(
+                "{{\n",
+                "  \"from_m\": [{:.3}, {:.3}],\n",
+                "  \"to_m\": [{:.3}, {:.3}],\n",
+                "  \"samples\": {},\n",
+                "  \"horizontal_length_m\": {:.3},\n",
+                "  \"surface_length_3d_m\": {:.3},\n",
+                "  \"total_ascent_m\": {:.3},\n",
+                "  \"total_descent_m\": {:.3},\n",
+                "  \"min_elevation_m\": {:.3},\n",
+                "  \"max_elevation_m\": {:.3},\n",
+                "  \"net_elevation_change_m\": {:.3},\n",
+                "  \"max_grade_pct\": {:.3},\n",
+                "  \"points\": [{}]\n",
+                "}}"
+            ),
+            self.from_m[0],
+            self.from_m[1],
+            self.to_m[0],
+            self.to_m[1],
+            self.points.len(),
+            self.horizontal_length_m,
+            self.surface_length_3d_m,
+            self.total_ascent_m,
+            self.total_descent_m,
+            self.min_elevation_m,
+            self.max_elevation_m,
+            self.net_elevation_change_m,
+            self.max_grade_pct,
+            pts
+        )
+    }
+
+    /// Serializes the longitudinal profile stations as standard RFC 4180 CSV.
+    pub fn to_csv(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(64 + self.points.len() * 48);
+        out.push_str("distance_m,x_m,y_m,elevation_m,slope_deg\n");
+        for p in &self.points {
+            let _ = writeln!(
+                out,
+                "{:.3},{:.3},{:.3},{:.3},{:.3}",
+                p.distance_m, p.x_m, p.y_m, p.elevation_m, p.slope_deg
+            );
+        }
+        out
+    }
+
+    /// Renders a crisp, zero-dependency engineering SVG longitudinal elevation profile chart.
+    pub fn to_svg(&self) -> String {
+        use std::fmt::Write as _;
+        let w = 800.0f32;
+        let h = 360.0f32;
+        let pad_l = 72.0f32;
+        let pad_r = 28.0f32;
+        let pad_t = 48.0f32;
+        let pad_b = 46.0f32;
+        let plot_w = w - pad_l - pad_r;
+        let plot_h = h - pad_t - pad_b;
+
+        let d_max = self.horizontal_length_m.max(1e-3);
+        let z_span = (self.max_elevation_m - self.min_elevation_m).max(1.0);
+        let z_lo = self.min_elevation_m - z_span * 0.08;
+        let z_hi = self.max_elevation_m + z_span * 0.08;
+        let z_rng = (z_hi - z_lo).max(1.0);
+
+        let mut poly = String::with_capacity(self.points.len() * 18);
+        for (i, p) in self.points.iter().enumerate() {
+            let sx = pad_l + (p.distance_m / d_max) * plot_w;
+            let sy = pad_t + (1.0 - (p.elevation_m - z_lo) / z_rng) * plot_h;
+            if i > 0 {
+                poly.push(' ');
+            }
+            let _ = write!(poly, "{sx:.1},{sy:.1}");
+        }
+        let base_y = pad_t + plot_h;
+        let x_end = pad_l + plot_w;
+
+        let mut svg = String::with_capacity(poly.len() * 2 + 2048);
+        let _ = writeln!(
+            svg,
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"800\" height=\"360\" viewBox=\"0 0 800 360\">"
+        );
+        let _ = writeln!(
+            svg,
+            "  <rect width=\"800\" height=\"360\" fill=\"#0f172a\"/>"
+        );
+        let _ = writeln!(
+            svg,
+            "  <text x=\"72\" y=\"26\" fill=\"#e2e8f0\" font-family=\"monospace\" font-size=\"13\">strath profile | L={:.1}m | 3D={:.1}m | +{:.1}m / -{:.1}m | max_grade={:.1}%</text>",
+            self.horizontal_length_m,
+            self.surface_length_3d_m,
+            self.total_ascent_m,
+            self.total_descent_m,
+            self.max_grade_pct
+        );
+
+        // Horizontal elevation gridlines & labels
+        for step in 0..=4 {
+            let frac = step as f32 / 4.0;
+            let gy = pad_t + frac * plot_h;
+            let elev = z_hi - frac * z_rng;
+            let _ = writeln!(
+                svg,
+                "  <line x1=\"{pad_l:.1}\" y1=\"{gy:.1}\" x2=\"{x_end:.1}\" y2=\"{gy:.1}\" stroke=\"#334155\" stroke-dasharray=\"4,4\"/>"
+            );
+            let _ = writeln!(
+                svg,
+                "  <text x=\"64\" y=\"{:.1}\" text-anchor=\"end\" fill=\"#94a3b8\" font-family=\"monospace\" font-size=\"11\">{elev:.0}m</text>",
+                gy + 4.0
+            );
+        }
+        // Vertical distance ticks
+        for step in 0..=4 {
+            let frac = step as f32 / 4.0;
+            let gx = pad_l + frac * plot_w;
+            let dist = frac * d_max;
+            let _ = writeln!(
+                svg,
+                "  <line x1=\"{gx:.1}\" y1=\"{pad_t:.1}\" x2=\"{gx:.1}\" y2=\"{base_y:.1}\" stroke=\"#1e293b\"/>"
+            );
+            let _ = writeln!(
+                svg,
+                "  <text x=\"{gx:.1}\" y=\"{:.1}\" text-anchor=\"middle\" fill=\"#94a3b8\" font-family=\"monospace\" font-size=\"11\">{dist:.0}m</text>",
+                base_y + 18.0
+            );
+        }
+
+        // Filled terrain section & elevation profile polyline
+        let _ = writeln!(
+            svg,
+            "  <polygon points=\"{pad_l:.1},{base_y:.1} {poly} {x_end:.1},{base_y:.1}\" fill=\"#38bdf8\" fill-opacity=\"0.22\"/>"
+        );
+        let _ = writeln!(
+            svg,
+            "  <polyline points=\"{poly}\" fill=\"none\" stroke=\"#38bdf8\" stroke-width=\"2.2\"/>"
+        );
+        let _ = writeln!(
+            svg,
+            "  <rect x=\"{pad_l:.1}\" y=\"{pad_t:.1}\" width=\"{plot_w:.1}\" height=\"{plot_h:.1}\" fill=\"none\" stroke=\"#475569\"/>"
+        );
+        let _ = writeln!(svg, "</svg>");
+        svg
+    }
+}
+
+/// Extracts an engineering longitudinal elevation profile along `(x0, y0) -> (x1, y1)` using
+/// exact bilinear heightfield interpolation.
+/// Coordinates are interpreted as normalized `[0..1]` UV coordinates if all 4 values lie within
+/// `[0.0, 1.0]`, or as physical meters within `[0.0, world_size_m]` otherwise.
+pub fn extract_profile(
+    hf: &HeightField,
+    from_xy: [f32; 2],
+    to_xy: [f32; 2],
+    samples: usize,
+) -> Result<TerrainProfile, String> {
+    if hf.width < 2 || hf.height < 2 {
+        return Err("heightfield must be at least 2x2 to extract a profile".into());
+    }
+    if !from_xy.iter().chain(to_xy.iter()).all(|v| v.is_finite()) {
+        return Err("profile endpoints must be finite numbers".into());
+    }
+    if !(2..=4096).contains(&samples) {
+        return Err(format!(
+            "profile `samples` ({samples}) must be in range [2..=4096]"
+        ));
+    }
+
+    let world = hf.scale.world_size_m.max(1.0);
+    let is_normalized = from_xy
+        .iter()
+        .chain(to_xy.iter())
+        .all(|&v| (0.0..=1.0).contains(&v));
+    let scale_xy = if is_normalized { world } else { 1.0 };
+
+    let x0 = (from_xy[0] * scale_xy).clamp(0.0, world);
+    let y0 = (from_xy[1] * scale_xy).clamp(0.0, world);
+    let x1 = (to_xy[0] * scale_xy).clamp(0.0, world);
+    let y1 = (to_xy[1] * scale_xy).clamp(0.0, world);
+
+    let dx_total = x1 - x0;
+    let dy_total = y1 - y0;
+    let horiz_len = dx_total.hypot(dy_total);
+    if horiz_len <= 1e-4 {
+        return Err("profile start and end points must be distinct".into());
+    }
+
+    let gx_scale = (hf.width - 1) as f32 / world;
+    let gy_scale = (hf.height - 1) as f32 / world;
+
+    let mut raw: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(samples);
+    let mut min_e = f32::INFINITY;
+    let mut max_e = f32::NEG_INFINITY;
+    for i in 0..samples {
+        let t = i as f32 / (samples - 1) as f32;
+        let xm = x0 + dx_total * t;
+        let ym = y0 + dy_total * t;
+        let (elev, _, _) = hf.sample_height_and_grad(xm * gx_scale, ym * gy_scale);
+        let z = if elev.is_finite() { elev } else { 0.0 };
+        min_e = min_e.min(z);
+        max_e = max_e.max(z);
+        raw.push((t * horiz_len, xm, ym, z));
+    }
+
+    let mut surface_len_3d = 0.0f64;
+    let mut total_ascent = 0.0f64;
+    let mut total_descent = 0.0f64;
+    let mut max_grade_pct = 0.0f32;
+
+    for pair in raw.windows(2) {
+        let dd = (pair[1].0 - pair[0].0) as f64;
+        let dz = (pair[1].3 - pair[0].3) as f64;
+        surface_len_3d += dd.hypot(dz);
+        if dz > 0.0 {
+            total_ascent += dz;
+        } else {
+            total_descent += -dz;
+        }
+        if dd > 1e-6 {
+            let grade_pct = ((dz.abs() / dd) * 100.0) as f32;
+            if grade_pct > max_grade_pct {
+                max_grade_pct = grade_pct;
+            }
+        }
+    }
+
+    let mut points = Vec::with_capacity(samples);
+    for i in 0..samples {
+        let i0 = i.saturating_sub(1);
+        let i1 = (i + 1).min(samples - 1);
+        let dd = (raw[i1].0 - raw[i0].0).max(1e-5);
+        let dz = raw[i1].3 - raw[i0].3;
+        let slope_deg = (dz / dd).atan().to_degrees();
+        points.push(ProfilePoint {
+            distance_m: raw[i].0,
+            x_m: raw[i].1,
+            y_m: raw[i].2,
+            elevation_m: raw[i].3,
+            slope_deg,
+        });
+    }
+
+    let net_change = raw.last().map(|p| p.3).unwrap_or(0.0) - raw.first().map(|p| p.3).unwrap_or(0.0);
+
+    Ok(TerrainProfile {
+        from_m: [x0, y0],
+        to_m: [x1, y1],
+        horizontal_length_m: horiz_len,
+        surface_length_3d_m: surface_len_3d as f32,
+        total_ascent_m: total_ascent as f32,
+        total_descent_m: total_descent as f32,
+        min_elevation_m: min_e,
+        max_elevation_m: max_e,
+        net_elevation_change_m: net_change,
+        max_grade_pct,
+        points,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -915,5 +1221,51 @@ mod tests {
         assert!(json.contains("\"hypsometric_integral\":"));
         assert!(json.contains("\"geological_stage\": \"mature\""));
         assert!(json.contains("\"hypsometric_curve\": ["));
+    }
+
+    #[test]
+    fn extract_profile_matches_analytical_slope_ascent_3d_length_and_formats() {
+        // Exact tilted plane: h(x, y) = 100 + 0.25 * x (exact 25.0% grade, 14.0362° slope)
+        let scale = WorldScale {
+            world_size_m: 1000.0,
+            max_elevation_m: 500.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let mut hf = HeightField::new(101, 101, scale);
+        for y in 0..101 {
+            for x in 0..101 {
+                let xm = (x as f32 / 100.0) * 1000.0;
+                let i = hf.idx(x, y);
+                hf.bedrock[i] = 100.0 + 0.25 * xm;
+            }
+        }
+
+        let prof = extract_profile(&hf, [100.0, 500.0], [900.0, 500.0], 128).unwrap();
+        assert_eq!(prof.points.len(), 128);
+        assert!((prof.horizontal_length_m - 800.0).abs() < 1e-3);
+        let ascent_rel = (prof.total_ascent_m - 200.0).abs() / 200.0;
+        let grade_rel = (prof.max_grade_pct - 25.0).abs() / 25.0;
+        let expected_3d = 800.0f32.hypot(200.0);
+        let len3d_rel = (prof.surface_length_3d_m - expected_3d).abs() / expected_3d;
+        assert!(ascent_rel < 0.005, "ascent error {ascent_rel}");
+        assert!(prof.total_descent_m < 1e-4);
+        assert!(grade_rel < 0.005, "grade error {grade_rel}");
+        assert!(len3d_rel < 0.005, "3D length error {len3d_rel}");
+        assert!((prof.points[64].slope_deg - (0.25f32).atan().to_degrees()).abs() < 0.05);
+
+        let csv = prof.to_csv();
+        assert!(csv.starts_with("distance_m,x_m,y_m,elevation_m,slope_deg\n"));
+        assert_eq!(csv.lines().count(), 129);
+
+        let json = prof.to_json();
+        assert!(json.contains("\"max_grade_pct\": 25.000"));
+        assert!(json.contains("\"total_ascent_m\": 200.000"));
+
+        let svg = prof.to_svg();
+        assert!(svg.starts_with("<svg") && svg.contains("<polyline") && svg.contains("</svg>"));
+
+        // Degenerate identical endpoints rejected cleanly
+        assert!(extract_profile(&hf, [0.5, 0.5], [0.5, 0.5], 32).is_err());
     }
 }

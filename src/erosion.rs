@@ -901,6 +901,206 @@ pub fn erode_coastal_cpu(hf: &mut HeightField, wave_band_m: f32, strength: f32, 
     }
 }
 
+/// Configuration for Geomorphological Coastal Wave-Cut Cliff & Graded Beach Erosion (`coastal_erosion`).
+#[derive(Debug, Clone, Copy)]
+pub struct CoastalErosionConfig {
+    /// Optional sea-level override in meters (`None` = use `hf.scale.sea_level_m`).
+    pub sea_level: Option<f32>,
+    /// Wave energy multiplier (`>= 0.05`, default `1.0`).
+    pub wave_energy: f32,
+    /// Characteristic beach & wave-cut surf-zone width in meters (default `80.0`).
+    pub beach_width_m: f32,
+    /// Cliff undercutting & steepening factor (`>= 0.3`, default `1.8`).
+    pub cliff_steepness: f32,
+    /// Number of coastal wave & longshore redistribution passes (default `8`).
+    pub iterations: u32,
+}
+
+impl Default for CoastalErosionConfig {
+    fn default() -> Self {
+        Self {
+            sea_level: None,
+            wave_energy: 1.0,
+            beach_width_m: 80.0,
+            cliff_steepness: 1.8,
+            iterations: 8,
+        }
+    }
+}
+
+/// Geomorphological coastal wave-cut cliff, platform & graded sandy beach solver:
+/// - Steep headlands (`tan(beta) > 0.22`): wave abrasion carves a flat wave-cut platform near
+///   `sea_level` and undercuts the cliff toe to steepen the sea-cliff face.
+/// - Gentle embayments (`tan(beta) <= 0.22`): wave swash deposits mobilized sand toward a smooth
+///   Bruun/Dean concave equilibrium sandy beach and shallow intertidal shoal.
+pub fn apply_coastal_erosion(hf: &mut HeightField, cfg: CoastalErosionConfig) {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    if w < 3 || h < 3 || cfg.iterations == 0 {
+        return;
+    }
+
+    let sl = cfg.sea_level.unwrap_or(hf.scale.sea_level_m);
+    let energy = cfg.wave_energy.clamp(0.05, 5.0);
+    let beach_w = cfg.beach_width_m.clamp(5.0, 2000.0);
+    let cliff_k = cfg.cliff_steepness.clamp(0.3, 6.0);
+    let iters = cfg.iterations.min(64);
+    let cell_m = hf.cell_size_m().max(0.25);
+    let reach_m = (beach_w * 2.2).max(cell_m * 4.0);
+    let diag_m = cell_m * std::f32::consts::SQRT_2;
+
+    let mut sea_dist = vec![0.0f32; n];
+    let mut land_dist = vec![0.0f32; n];
+    let mut delta_cut = vec![0.0f32; n];
+    let mut delta_dep = vec![0.0f32; n];
+
+    let chamfer_dist = |dist: &mut [f32]| {
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                let mut d = dist[i];
+                if x > 0 {
+                    d = d.min(dist[i - 1] + cell_m);
+                }
+                if y > 0 {
+                    d = d.min(dist[i - w] + cell_m);
+                    if x > 0 {
+                        d = d.min(dist[i - w - 1] + diag_m);
+                    }
+                    if x + 1 < w {
+                        d = d.min(dist[i - w + 1] + diag_m);
+                    }
+                }
+                dist[i] = d;
+            }
+        }
+        for y in (0..h).rev() {
+            for x in (0..w).rev() {
+                let i = y * w + x;
+                let mut d = dist[i];
+                if x + 1 < w {
+                    d = d.min(dist[i + 1] + cell_m);
+                }
+                if y + 1 < h {
+                    d = d.min(dist[i + w] + cell_m);
+                    if x > 0 {
+                        d = d.min(dist[i + w - 1] + diag_m);
+                    }
+                    if x + 1 < w {
+                        d = d.min(dist[i + w + 1] + diag_m);
+                    }
+                }
+                dist[i] = d;
+            }
+        }
+    };
+
+    for _ in 0..iters {
+        let heights = hf.combined_heights();
+        for (i, &z) in heights.iter().enumerate() {
+            let finite_z = if z.is_finite() { z } else { sl };
+            if finite_z <= sl {
+                sea_dist[i] = 0.0;
+                land_dist[i] = reach_m * 2.0;
+            } else {
+                sea_dist[i] = reach_m * 2.0;
+                land_dist[i] = 0.0;
+            }
+        }
+        chamfer_dist(&mut sea_dist);
+        chamfer_dist(&mut land_dist);
+
+        delta_cut.fill(0.0);
+        delta_dep.fill(0.0);
+
+        for y in 1..h - 1 {
+            for x in 1..w - 1 {
+                let i = y * w + x;
+                let z = heights[i];
+                if !z.is_finite() {
+                    continue;
+                }
+                let sd = sea_dist[i];
+                let ld = land_dist[i];
+                if sd > reach_m && ld > beach_w {
+                    continue;
+                }
+
+                let gx = (heights[i + 1] - heights[i - 1]) / (2.0 * cell_m);
+                let gy = (heights[i + w] - heights[i - w]) / (2.0 * cell_m);
+                let tan_b = gx.hypot(gy);
+
+                // Find steepest seaward neighbor for nearshore sand transport
+                let mut sea_ni = i;
+                let mut min_z = z;
+                for &(ox, oy, _, _) in &OFFSETS_8 {
+                    let ni = ((y as isize + oy) as usize) * w + ((x as isize + ox) as usize);
+                    if heights[ni] < min_z {
+                        min_z = heights[ni];
+                        sea_ni = ni;
+                    }
+                }
+
+                if z > sl && sd <= reach_m {
+                    let elev_above = z - sl;
+                    let platform_reach = (beach_w * 0.65).max(cell_m * 1.5);
+                    let toe_max_h = (22.0 * energy * (0.6 + 0.4 * cliff_k)).max(6.0);
+
+                    if tan_b > 0.22 {
+                        // Steep rocky headland: carve wave-cut platform & undercut cliff toe
+                        if sd <= platform_reach && elev_above < toe_max_h * 1.6 {
+                            let target_platform = sl + 0.025 * sd;
+                            let excess = (z - target_platform).max(0.0);
+                            let prox = (1.0 - sd / platform_reach).clamp(0.0, 1.0);
+                            let rate = (0.12 + 0.16 * prox) * energy.min(2.5) * (0.65 + 0.35 * cliff_k);
+                            let cut = (excess * rate.min(0.45)).min(cell_m * 0.45 * energy);
+                            delta_cut[i] += cut;
+                            delta_dep[sea_ni] += cut * 0.45;
+                        } else if sd > platform_reach * 0.8 && sd <= beach_w * 1.35 && elev_above < toe_max_h * 2.2 {
+                            // Undercut lower cliff face to sharpen steepness without collapsing upper crest
+                            let toe_w = (1.0 - (elev_above / (toe_max_h * 2.2))).clamp(0.0, 1.0);
+                            let cut = (elev_above * 0.05 * toe_w * cliff_k * energy).min(cell_m * 0.25);
+                            delta_cut[i] += cut;
+                            delta_dep[sea_ni] += cut * 0.40;
+                        }
+                    } else if sd <= beach_w {
+                        // Gentle embayment: Bruun/Dean concave sandy beach equilibrium grading
+                        let u = (sd / beach_w).clamp(0.0, 1.0);
+                        let eq_h = sl + 0.045 * beach_w * u.powf(0.85);
+                        let diff = eq_h - z;
+                        let swash_w = (1.0 - u).powf(0.6) * (0.14 * energy).clamp(0.04, 0.30);
+                        if diff > 0.0 {
+                            delta_dep[i] += (diff * swash_w).min(cell_m * 0.18);
+                        } else {
+                            let cut = ((-diff) * swash_w * 0.65).min(cell_m * 0.14);
+                            delta_cut[i] += cut;
+                            delta_dep[sea_ni] += cut * 0.80;
+                        }
+                    }
+                } else if z <= sl && ld <= beach_w * 0.85 {
+                    // Shallow intertidal shoal & submarine sandbar deposition
+                    let u = (ld / (beach_w * 0.85)).clamp(0.0, 1.0);
+                    let eq_sub = sl - 0.032 * beach_w * u.powf(0.85);
+                    if z < eq_sub && z > sl - beach_w * 0.22 {
+                        let dep = ((eq_sub - z) * (0.12 * energy).clamp(0.04, 0.28)).min(cell_m * 0.16);
+                        delta_dep[i] += dep;
+                    }
+                }
+            }
+        }
+
+        for i in 0..n {
+            if delta_cut[i] > 0.0 {
+                hf.erode_cell(i, delta_cut[i]);
+            }
+            if delta_dep[i] > 0.0 {
+                hf.deposit_cell(i, delta_dep[i]);
+            }
+        }
+    }
+}
+
 /// Configuration for directional Aeolian (wind) erosion & leeward drift/dune deposition.
 #[derive(Debug, Clone, Copy)]
 pub struct WindConfig {
@@ -1125,5 +1325,72 @@ mod tests {
         assert!(rel < 1e-4, "wind erosion mass drift {rel}");
         assert_eq!(hf.count_non_finite(), 0);
         assert!(hf.deposition.iter().copied().sum::<f32>() > 1.0);
+    }
+
+    #[test]
+    fn coastal_erosion_cuts_steep_cliff_platform_and_deposits_graded_beach() {
+        // 65x65 coast: y < 22 open sea, y >= 22 rising shore:
+        // Left half (x < 32): steep rocky headland (~32° slope); Right half (x >= 32): gentle embayment (~6° slope).
+        let scale = WorldScale {
+            world_size_m: 1280.0, // cell_m = 20m
+            max_elevation_m: 500.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let mut hf = HeightField::new(65, 65, scale);
+        for y in 0..65 {
+            let dy_m = (y as f32 - 22.0) * 20.0;
+            for x in 0..65 {
+                let i = hf.idx(x, y);
+                if x < 32 {
+                    // Steep headland: drops below sea for y < 22, rises sharply at 0.62 m/m for y >= 22
+                    hf.bedrock[i] = if dy_m <= 0.0 { dy_m * 0.35 } else { dy_m * 0.62 };
+                } else {
+                    // Gentle sheltered embayment: shallow bay & low 0.025 m/m shoreline
+                    hf.bedrock[i] = if dy_m <= 0.0 { dy_m * 0.12 - 2.0 } else { dy_m * 0.025 };
+                }
+            }
+        }
+
+        let cliff_toe_before = hf.elevation(14, 24);
+        let max_cliff_slope_before = (22..34)
+            .map(|y| hf.slope_rad(14, y).to_degrees())
+            .fold(0.0f32, f32::max);
+        let bay_sed_before: f32 = (20..28)
+            .map(|y| hf.sediment[hf.idx(48, y)])
+            .sum();
+
+        apply_coastal_erosion(
+            &mut hf,
+            CoastalErosionConfig {
+                sea_level: Some(0.0),
+                wave_energy: 1.4,
+                beach_width_m: 100.0,
+                cliff_steepness: 2.0,
+                iterations: 10,
+            },
+        );
+
+        assert_eq!(hf.count_non_finite(), 0);
+        let cliff_toe_after = hf.elevation(14, 24);
+        let max_cliff_slope_after = (22..34)
+            .map(|y| hf.slope_rad(14, y).to_degrees())
+            .fold(0.0f32, f32::max);
+        let bay_sed_after: f32 = (20..28)
+            .map(|y| hf.sediment[hf.idx(48, y)])
+            .sum();
+
+        assert!(
+            cliff_toe_after < cliff_toe_before - 2.0,
+            "expected wave-cut platform lowering at headland toe: before={cliff_toe_before:.2} after={cliff_toe_after:.2}"
+        );
+        assert!(
+            max_cliff_slope_after > max_cliff_slope_before + 1.0,
+            "expected steepened sea cliff face: before={max_cliff_slope_before:.2}° after={max_cliff_slope_after:.2}°"
+        );
+        assert!(
+            bay_sed_after > bay_sed_before + 1.0,
+            "expected graded sandy beach sediment deposition in gentle bay: before={bay_sed_before:.2} after={bay_sed_after:.2}"
+        );
     }
 }

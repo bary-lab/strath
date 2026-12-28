@@ -5,9 +5,11 @@
 //! with zero filesystem calls, zero `unsafe`, and zero panics on malformed user input.
 
 use crate::dsl::{execute_pipeline, inspect_pipeline, parse_dsl, preset_dsl};
-use crate::eval::{compute_terrain_diff, evaluate_terrain};
+use crate::eval::{compute_terrain_diff, evaluate_terrain, extract_profile};
 use crate::gpu::ComputeBackend;
-use crate::io::mesh::{build_rtin_lod_mesh, encode_glb_textured, encode_web_tile_json};
+use crate::io::mesh::{
+    build_rtin_lod_mesh, encode_glb_textured, encode_terrain_usda, encode_web_tile_json,
+};
 use crate::io::png::encode_rgb8_png;
 use crate::io::raster::{encode_albedo_png, encode_normal_map_png, encode_orm_png};
 use crate::json::escape_json_str;
@@ -272,6 +274,48 @@ pub fn export_web_tile_json_str(
     Ok(encode_web_tile_json(&mesh))
 }
 
+/// Generates a terrain world in memory, builds a watertight RTIN LOD0 mesh, and encodes a
+/// Pixar OpenUSD `#usda 1.0` ASCII 3D scene (`metersPerUnit = 1.0`, `upAxis = "Y"`,
+/// `UsdPreviewSurface` PBR material bindings) with zero file I/O.
+pub fn export_terrain_usda_str(
+    dsl_or_preset: &str,
+    resolution: usize,
+    lod_error_m: f32,
+) -> Result<String, String> {
+    if !lod_error_m.is_finite() || lod_error_m <= 0.0 {
+        return Err("`lod_error_m` must be finite and > 0".into());
+    }
+    let res = resolution.clamp(32, 4096);
+    let src = resolve_dsl_source(dsl_or_preset, res, None)?;
+    let pipe = parse_dsl(&src)?;
+    let pkg = execute_pipeline(&pipe, ComputeBackend::Auto, Some(res))?;
+    let mesh = build_rtin_lod_mesh(&pkg.field, lod_error_m, 513);
+    mesh.verify_watertight()?;
+    Ok(encode_terrain_usda(
+        &mesh,
+        "./albedo.png",
+        "./normal.png",
+        "./orm.png",
+    ))
+}
+
+/// Generates a terrain world in memory and extracts a longitudinal engineering elevation profile
+/// between `from_xy` and `to_xy`, returning RFC 8259 JSON with stations, ascent/descent & max grade.
+pub fn extract_profile_json(
+    dsl_or_preset: &str,
+    resolution: usize,
+    from_xy: [f32; 2],
+    to_xy: [f32; 2],
+    samples: usize,
+) -> Result<String, String> {
+    let res = resolution.clamp(32, 4096);
+    let src = resolve_dsl_source(dsl_or_preset, res, None)?;
+    let pipe = parse_dsl(&src)?;
+    let pkg = execute_pipeline(&pipe, ComputeBackend::Auto, Some(res))?;
+    let prof = extract_profile(&pkg.field, from_xy, to_xy, samples)?;
+    Ok(prof.to_json())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -478,5 +522,34 @@ world res=64 size=3200 max_h=2000 sea=0 seed=65
         let mh = wf.get("mean_hazard").and_then(JsonVal::as_f64).unwrap_or(0.0);
         assert!(mh > 0.15 && mh < 0.99, "unexpected mean wildfire hazard {mh}");
         assert!(wf.get("high_risk_pct").and_then(JsonVal::as_f64).unwrap_or(0.0) > 5.0);
+    }
+
+    #[test]
+    fn wasm_api_exports_openusd_usda_and_extracts_longitudinal_profile() {
+        let dsl = "\
+world res=64 size=1600 max_h=1200 sea=250 seed=66
+| ridged freq=1.4 oct=4 sharp=2.0 amp=900 mode=replace
+| coastal_erosion sea_level=250 wave_energy=1.2 beach_width=80 cliff_steepness=1.8 iterations=6
+| hydro fill_lakes=false
+| biome theme=volcanic
+";
+        let usda = export_terrain_usda_str(dsl, 64, 8.0).unwrap();
+        assert!(usda.starts_with("#usda 1.0"));
+        assert!(usda.contains("metersPerUnit = 1.0"));
+        assert!(usda.contains("UsdPreviewSurface"));
+
+        let prof_json = extract_profile_json(dsl, 64, [0.1, 0.5], [0.9, 0.5], 64).unwrap();
+        let parsed = parse_json(&prof_json).unwrap();
+        assert_eq!(parsed.get("samples").and_then(JsonVal::as_f64), Some(64.0));
+        let hlen = parsed
+            .get("horizontal_length_m")
+            .and_then(JsonVal::as_f64)
+            .unwrap_or(0.0);
+        assert!((hlen - 1280.0).abs() < 1.0, "unexpected profile length {hlen}");
+        let slen = parsed
+            .get("surface_length_3d_m")
+            .and_then(JsonVal::as_f64)
+            .unwrap_or(0.0);
+        assert!(slen >= hlen, "3D surface length must be >= horizontal length");
     }
 }

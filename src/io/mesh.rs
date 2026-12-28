@@ -356,6 +356,184 @@ pub fn write_obj(path: &Path, mesh: &TerrainMesh) -> io::Result<()> {
     Ok(())
 }
 
+/// Encodes a Pixar OpenUSD `#usda 1.0` ASCII 3D terrain mesh with `metersPerUnit = 1.0`,
+/// `upAxis = "Y"`, watertight `points`/`faceVertexCounts`/`faceVertexIndices`/`normals`/`primvars:st`,
+/// and full `UsdPreviewSurface` + `UsdUVTexture` PBR material bindings (compatible with
+/// Houdini Solaris, Unreal Engine 5, Omniverse, and Blender 4+ out of the box).
+pub fn encode_terrain_usda(
+    mesh: &TerrainMesh,
+    albedo_rel: &str,
+    normal_rel: &str,
+    orm_rel: &str,
+) -> String {
+    use std::fmt::Write as _;
+
+    let tri_count = mesh.triangle_count();
+    let mut out = String::with_capacity(
+        mesh.positions.len() * 48 + mesh.indices.len() * 8 + 2048,
+    );
+    let _ = writeln!(out, "#usda 1.0");
+    let _ = writeln!(out, "(");
+    let _ = writeln!(out, "    defaultPrim = \"TerrainRoot\"");
+    let _ = writeln!(out, "    metersPerUnit = 1.0");
+    let _ = writeln!(out, "    upAxis = \"Y\"");
+    let _ = writeln!(out, ")\n");
+    let _ = writeln!(out, "def Xform \"TerrainRoot\" {{");
+    let _ = writeln!(
+        out,
+        "    def Mesh \"Terrain\" (\n        prepend apiSchemas = [\"MaterialBindingAPI\"]\n    ) {{"
+    );
+    let _ = writeln!(
+        out,
+        "        rel material:binding = </TerrainRoot/Looks/TerrainPBR>"
+    );
+
+    let _ = write!(out, "        int[] faceVertexCounts = [");
+    for i in 0..tri_count {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push('3');
+    }
+    let _ = writeln!(out, "]");
+
+    let _ = write!(out, "        int[] faceVertexIndices = [");
+    for (i, &idx) in mesh.indices.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{idx}");
+    }
+    let _ = writeln!(out, "]");
+
+    let _ = write!(out, "        point3f[] points = [");
+    for (i, p) in mesh.positions.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "({:.3},{:.3},{:.3})", p[0], p[1], p[2]);
+    }
+    let _ = writeln!(out, "]");
+
+    let _ = write!(out, "        normal3f[] normals = [");
+    for (i, n) in mesh.normals.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "({:.4},{:.4},{:.4})", n[0], n[1], n[2]);
+    }
+    let _ = writeln!(out, "] ( interpolation = \"vertex\" )");
+
+    let _ = write!(out, "        texCoord2f[] primvars:st = [");
+    for (i, uv) in mesh.uvs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "({:.5},{:.5})", uv[0], uv[1]);
+    }
+    let _ = writeln!(out, "] ( interpolation = \"vertex\" )");
+
+    let _ = writeln!(out, "        uniform token subdivisionScheme = \"none\"");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "    def Scope \"Looks\" {{");
+    let _ = writeln!(out, "        def Material \"TerrainPBR\" {{");
+    let _ = writeln!(
+        out,
+        "            token outputs:surface.connect = </TerrainRoot/Looks/TerrainPBR/PreviewSurface.outputs:surface>"
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(out, "            def Shader \"PreviewSurface\" {{");
+    let _ = writeln!(
+        out,
+        "                uniform token info:id = \"UsdPreviewSurface\""
+    );
+    let _ = writeln!(
+        out,
+        "                color3f inputs:diffuseColor.connect = </TerrainRoot/Looks/TerrainPBR/AlbedoTex.outputs:rgb>"
+    );
+    let _ = writeln!(
+        out,
+        "                normal3f inputs:normal.connect = </TerrainRoot/Looks/TerrainPBR/NormalTex.outputs:rgb>"
+    );
+    let _ = writeln!(
+        out,
+        "                float inputs:occlusion.connect = </TerrainRoot/Looks/TerrainPBR/OrmTex.outputs:r>"
+    );
+    let _ = writeln!(
+        out,
+        "                float inputs:roughness.connect = </TerrainRoot/Looks/TerrainPBR/OrmTex.outputs:g>"
+    );
+    let _ = writeln!(out, "                float inputs:metallic = 0");
+    let _ = writeln!(out, "                token outputs:surface");
+    let _ = writeln!(out, "            }}");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "            def Shader \"STReader\" {{");
+    let _ = writeln!(
+        out,
+        "                uniform token info:id = \"UsdPrimvarReader_float2\""
+    );
+    let _ = writeln!(out, "                token inputs:varname = \"st\"");
+    let _ = writeln!(out, "                float2 outputs:result");
+    let _ = writeln!(out, "            }}");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "            def Shader \"AlbedoTex\" {{");
+    let _ = writeln!(out, "                uniform token info:id = \"UsdUVTexture\"");
+    let _ = writeln!(out, "                asset inputs:file = @{albedo_rel}@");
+    let _ = writeln!(
+        out,
+        "                token inputs:sourceColorSpace = \"sRGB\""
+    );
+    let _ = writeln!(
+        out,
+        "                float2 inputs:st.connect = </TerrainRoot/Looks/TerrainPBR/STReader.outputs:result>"
+    );
+    let _ = writeln!(out, "                token inputs:wrapS = \"clamp\"");
+    let _ = writeln!(out, "                token inputs:wrapT = \"clamp\"");
+    let _ = writeln!(out, "                float3 outputs:rgb");
+    let _ = writeln!(out, "            }}");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "            def Shader \"NormalTex\" {{");
+    let _ = writeln!(out, "                uniform token info:id = \"UsdUVTexture\"");
+    let _ = writeln!(out, "                asset inputs:file = @{normal_rel}@");
+    let _ = writeln!(
+        out,
+        "                token inputs:sourceColorSpace = \"raw\""
+    );
+    let _ = writeln!(out, "                float4 inputs:scale = (2, 2, 2, 1)");
+    let _ = writeln!(out, "                float4 inputs:bias = (-1, -1, -1, 0)");
+    let _ = writeln!(
+        out,
+        "                float2 inputs:st.connect = </TerrainRoot/Looks/TerrainPBR/STReader.outputs:result>"
+    );
+    let _ = writeln!(out, "                token inputs:wrapS = \"clamp\"");
+    let _ = writeln!(out, "                token inputs:wrapT = \"clamp\"");
+    let _ = writeln!(out, "                float3 outputs:rgb");
+    let _ = writeln!(out, "            }}");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "            def Shader \"OrmTex\" {{");
+    let _ = writeln!(out, "                uniform token info:id = \"UsdUVTexture\"");
+    let _ = writeln!(out, "                asset inputs:file = @{orm_rel}@");
+    let _ = writeln!(
+        out,
+        "                token inputs:sourceColorSpace = \"raw\""
+    );
+    let _ = writeln!(
+        out,
+        "                float2 inputs:st.connect = </TerrainRoot/Looks/TerrainPBR/STReader.outputs:result>"
+    );
+    let _ = writeln!(out, "                token inputs:wrapS = \"clamp\"");
+    let _ = writeln!(out, "                token inputs:wrapT = \"clamp\"");
+    let _ = writeln!(out, "                float outputs:r");
+    let _ = writeln!(out, "                float outputs:g");
+    let _ = writeln!(out, "                float outputs:b");
+    let _ = writeln!(out, "            }}");
+    let _ = writeln!(out, "        }}");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "}}");
+    out
+}
+
 /// Writes OpenUSD ASCII `.usda` mesh with full `UsdPreviewSurface` + `UsdUVTexture` PBR material
 /// bindings referencing `albedo_rel`, `normal_rel`, and `orm_rel` (Houdini Solaris / Omniverse /
 /// Blender / Unreal compatible out of the box).
@@ -366,174 +544,19 @@ pub fn write_usda_pbr(
     normal_rel: &str,
     orm_rel: &str,
 ) -> io::Result<()> {
-    let mut f = BufWriter::new(File::create(path)?);
-    writeln!(f, "#usda 1.0")?;
-    writeln!(f, "(")?;
-    writeln!(f, "    defaultPrim = \"TerrainRoot\"")?;
-    writeln!(f, "    metersPerUnit = 1")?;
-    writeln!(f, "    upAxis = \"Y\"")?;
-    writeln!(f, ")\n")?;
-    writeln!(f, "def Xform \"TerrainRoot\" {{")?;
-    writeln!(
-        f,
-        "    def Mesh \"Terrain\" (\n        prepend apiSchemas = [\"MaterialBindingAPI\"]\n    ) {{"
-    )?;
-    writeln!(
-        f,
-        "        rel material:binding = </TerrainRoot/Looks/TerrainPBR>"
-    )?;
-
-    let tri_count = mesh.triangle_count();
-    write!(f, "        int[] faceVertexCounts = [")?;
-    for i in 0..tri_count {
-        if i > 0 {
-            write!(f, ",")?;
-        }
-        write!(f, "3")?;
-    }
-    writeln!(f, "]")?;
-
-    write!(f, "        int[] faceVertexIndices = [")?;
-    for (i, &idx) in mesh.indices.iter().enumerate() {
-        if i > 0 {
-            write!(f, ",")?;
-        }
-        write!(f, "{idx}")?;
-    }
-    writeln!(f, "]")?;
-
-    write!(f, "        point3f[] points = [")?;
-    for (i, p) in mesh.positions.iter().enumerate() {
-        if i > 0 {
-            write!(f, ",")?;
-        }
-        write!(f, "({:.3},{:.3},{:.3})", p[0], p[1], p[2])?;
-    }
-    writeln!(f, "]")?;
-
-    write!(f, "        normal3f[] normals = [")?;
-    for (i, n) in mesh.normals.iter().enumerate() {
-        if i > 0 {
-            write!(f, ",")?;
-        }
-        write!(f, "({:.4},{:.4},{:.4})", n[0], n[1], n[2])?;
-    }
-    writeln!(f, "] ( interpolation = \"vertex\" )")?;
-
-    write!(f, "        texCoord2f[] primvars:st = [")?;
-    for (i, uv) in mesh.uvs.iter().enumerate() {
-        if i > 0 {
-            write!(f, ",")?;
-        }
-        write!(f, "({:.5},{:.5})", uv[0], uv[1])?;
-    }
-    writeln!(f, "] ( interpolation = \"vertex\" )")?;
-
-    writeln!(f, "        uniform token subdivisionScheme = \"none\"")?;
-    writeln!(f, "    }}")?;
-    writeln!(f)?;
-    writeln!(f, "    def Scope \"Looks\" {{")?;
-    writeln!(f, "        def Material \"TerrainPBR\" {{")?;
-    writeln!(
-        f,
-        "            token outputs:surface.connect = </TerrainRoot/Looks/TerrainPBR/PreviewSurface.outputs:surface>"
-    )?;
-    writeln!(f)?;
-    writeln!(f, "            def Shader \"PreviewSurface\" {{")?;
-    writeln!(
-        f,
-        "                uniform token info:id = \"UsdPreviewSurface\""
-    )?;
-    writeln!(
-        f,
-        "                color3f inputs:diffuseColor.connect = </TerrainRoot/Looks/TerrainPBR/AlbedoTex.outputs:rgb>"
-    )?;
-    writeln!(
-        f,
-        "                normal3f inputs:normal.connect = </TerrainRoot/Looks/TerrainPBR/NormalTex.outputs:rgb>"
-    )?;
-    writeln!(
-        f,
-        "                float inputs:occlusion.connect = </TerrainRoot/Looks/TerrainPBR/OrmTex.outputs:r>"
-    )?;
-    writeln!(
-        f,
-        "                float inputs:roughness.connect = </TerrainRoot/Looks/TerrainPBR/OrmTex.outputs:g>"
-    )?;
-    writeln!(f, "                float inputs:metallic = 0")?;
-    writeln!(f, "                token outputs:surface")?;
-    writeln!(f, "            }}")?;
-    writeln!(f)?;
-    writeln!(f, "            def Shader \"STReader\" {{")?;
-    writeln!(
-        f,
-        "                uniform token info:id = \"UsdPrimvarReader_float2\""
-    )?;
-    writeln!(f, "                token inputs:varname = \"st\"")?;
-    writeln!(f, "                float2 outputs:result")?;
-    writeln!(f, "            }}")?;
-    writeln!(f)?;
-    writeln!(f, "            def Shader \"AlbedoTex\" {{")?;
-    writeln!(f, "                uniform token info:id = \"UsdUVTexture\"")?;
-    writeln!(f, "                asset inputs:file = @{albedo_rel}@")?;
-    writeln!(
-        f,
-        "                token inputs:sourceColorSpace = \"sRGB\""
-    )?;
-    writeln!(
-        f,
-        "                float2 inputs:st.connect = </TerrainRoot/Looks/TerrainPBR/STReader.outputs:result>"
-    )?;
-    writeln!(f, "                token inputs:wrapS = \"clamp\"")?;
-    writeln!(f, "                token inputs:wrapT = \"clamp\"")?;
-    writeln!(f, "                float3 outputs:rgb")?;
-    writeln!(f, "            }}")?;
-    writeln!(f)?;
-    writeln!(f, "            def Shader \"NormalTex\" {{")?;
-    writeln!(f, "                uniform token info:id = \"UsdUVTexture\"")?;
-    writeln!(f, "                asset inputs:file = @{normal_rel}@")?;
-    writeln!(
-        f,
-        "                token inputs:sourceColorSpace = \"raw\""
-    )?;
-    writeln!(f, "                float4 inputs:scale = (2, 2, 2, 1)")?;
-    writeln!(f, "                float4 inputs:bias = (-1, -1, -1, 0)")?;
-    writeln!(
-        f,
-        "                float2 inputs:st.connect = </TerrainRoot/Looks/TerrainPBR/STReader.outputs:result>"
-    )?;
-    writeln!(f, "                token inputs:wrapS = \"clamp\"")?;
-    writeln!(f, "                token inputs:wrapT = \"clamp\"")?;
-    writeln!(f, "                float3 outputs:rgb")?;
-    writeln!(f, "            }}")?;
-    writeln!(f)?;
-    writeln!(f, "            def Shader \"OrmTex\" {{")?;
-    writeln!(f, "                uniform token info:id = \"UsdUVTexture\"")?;
-    writeln!(f, "                asset inputs:file = @{orm_rel}@")?;
-    writeln!(
-        f,
-        "                token inputs:sourceColorSpace = \"raw\""
-    )?;
-    writeln!(
-        f,
-        "                float2 inputs:st.connect = </TerrainRoot/Looks/TerrainPBR/STReader.outputs:result>"
-    )?;
-    writeln!(f, "                token inputs:wrapS = \"clamp\"")?;
-    writeln!(f, "                token inputs:wrapT = \"clamp\"")?;
-    writeln!(f, "                float outputs:r")?;
-    writeln!(f, "                float outputs:g")?;
-    writeln!(f, "                float outputs:b")?;
-    writeln!(f, "            }}")?;
-    writeln!(f, "        }}")?;
-    writeln!(f, "    }}")?;
-    writeln!(f, "}}")?;
-    Ok(())
+    let payload = encode_terrain_usda(mesh, albedo_rel, normal_rel, orm_rel);
+    std::fs::write(path, payload)
 }
 
 /// Writes OpenUSD ASCII `.usda` terrain mesh with default sibling PBR texture bindings
 /// (`./albedo.png`, `./normal.png`, `./orm.png`).
 pub fn write_usda(path: &Path, mesh: &TerrainMesh) -> io::Result<()> {
     write_usda_pbr(path, mesh, "./albedo.png", "./normal.png", "./orm.png")
+}
+
+/// Alias for [`write_usda`] exporting a Pixar OpenUSD `#usda 1.0` 3D terrain mesh & PBR material.
+pub fn export_terrain_usda(path: &Path, mesh: &TerrainMesh) -> io::Result<()> {
+    write_usda(path, mesh)
 }
 
 /// Encodes a spec-compliant binary glTF 2.0 `.glb` file (`POSITION`, `NORMAL`, `TEXCOORD_0`, `UINT32` indices).
@@ -1135,5 +1158,43 @@ mod tests {
         assert!(json_str.contains("\"normalTexture\""));
         assert!(json_str.contains("\"occlusionTexture\""));
         assert!(json_str.contains("\"metallicRoughnessTexture\""));
+    }
+
+    #[test]
+    fn encode_terrain_usda_emits_valid_openusd_topology_normals_and_pbr_material() {
+        let mut hf = HeightField::new(33, 33, WorldScale::default());
+        apply_ridged(&mut hf, FractalParams::default(), 2.2, 1600.0, BlendMode::Replace);
+        let mesh = build_rtin_lod_mesh(&hf, 8.0, 33);
+        mesh.verify_watertight().unwrap();
+
+        // Check unit-length normals & closed index topology
+        assert!(!mesh.indices.is_empty());
+        assert_eq!(mesh.indices.len() % 3, 0);
+        for &idx in &mesh.indices {
+            assert!((idx as usize) < mesh.positions.len(), "USDA vertex index out of bounds");
+        }
+        for n in &mesh.normals {
+            let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            assert!((len - 1.0).abs() < 1e-3, "non-unit normal length {len}");
+        }
+
+        let usda = encode_terrain_usda(&mesh, "./albedo.png", "./normal.png", "./orm.png");
+        assert!(usda.starts_with("#usda 1.0\n"));
+        assert!(usda.contains("metersPerUnit = 1.0"));
+        assert!(usda.contains("upAxis = \"Y\""));
+        assert!(usda.contains("def Mesh \"Terrain\""));
+        assert!(usda.contains("int[] faceVertexCounts = ["));
+        assert!(usda.contains("int[] faceVertexIndices = ["));
+        assert!(usda.contains("point3f[] points = ["));
+        assert!(usda.contains("normal3f[] normals = ["));
+        assert!(usda.contains("texCoord2f[] primvars:st = ["));
+        assert!(usda.contains("info:id = \"UsdPreviewSurface\""));
+        assert!(usda.contains("asset inputs:file = @./albedo.png@"));
+        assert!(usda.contains("asset inputs:file = @./normal.png@"));
+        assert!(usda.contains("asset inputs:file = @./orm.png@"));
+        // Balanced braces syntax check
+        let open_braces = usda.chars().filter(|&c| c == '{').count();
+        let close_braces = usda.chars().filter(|&c| c == '}').count();
+        assert_eq!(open_braces, close_braces, "unbalanced OpenUSD braces");
     }
 }
