@@ -179,6 +179,13 @@ pub fn generate_and_eval_json(
         ),
         None => "null".to_string(),
     };
+    let vrm_json = match &pkg.vrm {
+        Some(v) => format!(
+            "{{\"mean_vrm\":{:.5},\"max_vrm\":{:.5},\"rugged_pct\":{:.2}}}",
+            v.mean_vrm, v.max_vrm, v.rugged_pct
+        ),
+        None => "null".to_string(),
+    };
     let lava_json: Vec<String> = pkg
         .lava_flows
         .iter()
@@ -268,6 +275,7 @@ pub fn generate_and_eval_json(
             "  \"suitability\": {},\n",
             "  \"avalanche\": {},\n",
             "  \"spi\": {},\n",
+            "  \"vrm\": {},\n",
             "  \"lava_flows\": [{}],\n",
             "  \"eval\": {}\n",
             "}}"
@@ -303,6 +311,7 @@ pub fn generate_and_eval_json(
         suit_json,
         av_json,
         spi_json,
+        vrm_json,
         lava_json.join(","),
         eval.to_json()
     ))
@@ -1005,5 +1014,22 @@ world res=64 size=2048 max_h=1800 sea=0 seed=80
         assert_eq!(flows.len(), 1);
         assert!(flows[0].get("added_volume_m3").and_then(JsonVal::as_f64).unwrap_or(0.0) > 2_500_000.0);
         assert!(flows[0].get("runout_m").and_then(JsonVal::as_f64).unwrap_or(0.0) > 150.0);
+    }
+
+    #[test]
+    fn wasm_api_supports_sappington_vrm_and_fault_scarp() {
+        let dsl = "\
+world res=64 size=1600 max_h=1200 sea=0 seed=82
+| ridged freq=1.6 oct=4 amp=900 mode=replace
+| fault_scarp x0=0.1 y0=0.5 x1=0.9 y1=0.5 throw=90 strike_slip=100 width=40 seed=82
+| mask_vrm radius=40 threshold=0.04 out=vrm_mask
+| hydro fill_lakes=false carve=0
+| biome theme=canyon
+";
+        let out = generate_and_eval_json(dsl, 64, None).unwrap();
+        let parsed = parse_json(&out).unwrap();
+        let v = parsed.get("vrm").expect("vrm telemetry must exist");
+        assert!(v.get("mean_vrm").and_then(JsonVal::as_f64).unwrap_or(0.0) > 0.005);
+        assert!(v.get("max_vrm").and_then(JsonVal::as_f64).unwrap_or(0.0) > 0.04);
     }
 }

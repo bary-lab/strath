@@ -2070,6 +2070,176 @@ pub fn apply_lava_flow(hf: &mut HeightField, cfg: LavaFlowConfig) -> (LavaFlowRe
     (result, mask)
 }
 
+/// Configuration for geological dip-slip & strike-slip tectonic fault scarp (`fault_scarp`).
+#[derive(Debug, Clone, Copy)]
+pub struct FaultScarpConfig {
+    /// Fault start X (`0..=1` normalized UV or meters if `> 1.0`; default `0.1`).
+    pub x0: f32,
+    /// Fault start Y (`0..=1` normalized UV or meters if `> 1.0`; default `0.5`).
+    pub y0: f32,
+    /// Fault end X (`0..=1` normalized UV or meters if `> 1.0`; default `0.9`).
+    pub x1: f32,
+    /// Fault end Y (`0..=1` normalized UV or meters if `> 1.0`; default `0.5`).
+    pub y1: f32,
+    /// Vertical dip-slip throw in meters (`> 0` uplifts left/+normal block relative to right block; default `80.0`).
+    pub throw_m: f32,
+    /// Lateral strike-slip offset in meters along the fault tangent (`+` shifts left block forward; default `0.0`).
+    pub strike_slip_m: f32,
+    /// Width of the fault shear/scarp transition zone in meters (default `40.0`).
+    pub width_m: f32,
+    pub seed: u32,
+}
+
+impl Default for FaultScarpConfig {
+    fn default() -> Self {
+        Self {
+            x0: 0.1,
+            y0: 0.5,
+            x1: 0.9,
+            y1: 0.5,
+            throw_m: 80.0,
+            strike_slip_m: 0.0,
+            width_m: 40.0,
+            seed: 42,
+        }
+    }
+}
+
+#[inline]
+fn sample_bilinear_slice(buf: &[f32], w: usize, h: usize, fx: f32, fy: f32) -> f32 {
+    let cx = fx.clamp(0.0, (w - 1) as f32);
+    let cy = fy.clamp(0.0, (h - 1) as f32);
+    let x0 = (cx.floor() as usize).min(w - 1);
+    let y0 = (cy.floor() as usize).min(h - 1);
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let tx = cx - x0 as f32;
+    let ty = cy - y0 as f32;
+    let a = buf[y0 * w + x0] * (1.0 - tx) + buf[y0 * w + x1] * tx;
+    let b = buf[y1 * w + x0] * (1.0 - tx) + buf[y1 * w + x1] * tx;
+    a * (1.0 - ty) + b * ty
+}
+
+/// Applies a geological dip-slip fault scarp (`throw_m`) and/or lateral strike-slip offset
+/// (`strike_slip_m`) along the fault trace `(x0, y0) -> (x1, y1)`, reproducing Basin-and-Range
+/// normal/reverse scarps and San Andreas / Wallace Creek laterally offset ridges & streams.
+#[inline(never)]
+pub fn apply_fault_scarp(hf: &mut HeightField, cfg: FaultScarpConfig) {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    if w < 3 || h < 3 || (!cfg.throw_m.is_finite()) || (!cfg.strike_slip_m.is_finite()) {
+        return;
+    }
+    let world = hf.scale.world_size_m.max(1.0);
+    let cell_m = hf.cell_size_m().max(0.25);
+    let to_m = |v: f32| -> f32 {
+        if (0.0..=1.0).contains(&v) {
+            v * world
+        } else {
+            v
+        }
+    };
+    let ax = to_m(cfg.x0);
+    let ay = to_m(cfg.y0);
+    let bx = to_m(cfg.x1);
+    let by = to_m(cfg.y1);
+    let dx = bx - ax;
+    let dy = by - ay;
+    let seg_len = dx.hypot(dy);
+    if seg_len < 1e-3 {
+        return;
+    }
+    let tx = dx / seg_len;
+    let ty = dy / seg_len;
+    // Left-hand unit normal perpendicular to fault trace
+    let nx = -ty;
+    let ny = tx;
+
+    let width_m = cfg.width_m.max(cell_m * 0.5);
+    let half_w = width_m * 0.5;
+    let taper_m = (seg_len * 0.20).max(width_m);
+    let inv_cell = 1.0 / cell_m;
+
+    let src_bed = hf.bedrock.clone();
+    let src_sed = hf.sediment.clone();
+    let src_hard = hf.hardness.clone();
+
+    let p_scarp = FractalParams {
+        freq: (world / (width_m * 2.5).max(cell_m * 2.0)).clamp(2.0, 64.0),
+        octaves: 3,
+        lacunarity: 2.1,
+        gain: 0.5,
+        seed: cfg.seed.wrapping_add(137),
+        tileable: hf.scale.tileable,
+    };
+    let inv_w = 1.0 / (w - 1).max(1) as f32;
+    let inv_h = 1.0 / (h - 1).max(1) as f32;
+    let scarp_rough_amp = cfg.throw_m.abs().min(120.0) * 0.04;
+
+    let mut new_bed = vec![0.0f32; n];
+    let mut new_sed = vec![0.0f32; n];
+    let mut new_hard = vec![0.0f32; n];
+
+    for y in 0..h {
+        let py = y as f32 * cell_m;
+        let vn = y as f32 * inv_h;
+        let row_off = y * w;
+        for x in 0..w {
+            let px = x as f32 * cell_m;
+            let un = x as f32 * inv_w;
+            let rx = px - ax;
+            let ry = py - ay;
+            let along = rx * tx + ry * ty;
+            let perp = rx * nx + ry * ny;
+
+            // Full amplitude along the defined fault segment [0..seg_len], smoothly tapered past tips
+            let seg_env = if along < 0.0 {
+                1.0 - smoothstep(0.0, taper_m, -along)
+            } else if along > seg_len {
+                1.0 - smoothstep(0.0, taper_m, along - seg_len)
+            } else {
+                1.0
+            };
+
+            let side = smoothstep(-half_w, half_w, perp);
+            let scarp_band = 4.0 * side * (1.0 - side); // strictly 0 outside [-half_w, +half_w]
+
+            // 1. Tangential strike-slip backward advection (shifts hanging-wall block by +strike_slip_m)
+            let slip = side * seg_env * cfg.strike_slip_m;
+            let (bed, sed, hard) = if slip.abs() > 1e-4 {
+                let sx = (px - slip * tx) * inv_cell;
+                let sy = (py - slip * ty) * inv_cell;
+                (
+                    sample_bilinear_slice(&src_bed, w, h, sx, sy),
+                    sample_bilinear_slice(&src_sed, w, h, sx, sy),
+                    sample_bilinear_slice(&src_hard, w, h, sx, sy),
+                )
+            } else {
+                let i = row_off + x;
+                (src_bed[i], src_sed[i], src_hard[i])
+            };
+
+            // 2. Symmetric dip-slip vertical throw + fault-face breccia micro-roughness strictly inside scarp band
+            let dz = (side - 0.5) * cfg.throw_m * seg_env;
+            let face_noise = if scarp_band > 1e-4 && scarp_rough_amp > 1e-4 {
+                fbm(un, vn, p_scarp) * scarp_rough_amp * scarp_band * seg_env
+            } else {
+                0.0
+            };
+
+            let i = row_off + x;
+            new_bed[i] = bed + dz + face_noise;
+            new_sed[i] = sed;
+            new_hard[i] = (hard + 0.16 * scarp_band * seg_env).clamp(0.05, 1.0);
+        }
+    }
+
+    hf.bedrock = new_bed;
+    hf.sediment = new_sed;
+    hf.hardness = new_hard;
+}
+
 #[inline]
 pub fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
@@ -2656,5 +2826,119 @@ mod tests {
             "lava must channel into valley floor (valley={valley_sum:.1}m vs ridge={ridge_sum:.1}m)"
         );
         assert!(max_hard > 0.55, "cooled basalt must harden bedrock: {max_hard:.3}");
+    }
+
+    #[test]
+    fn fault_scarp_produces_exact_vertical_throw_and_lateral_strike_slip_offset() {
+        let scale = WorldScale {
+            world_size_m: 1280.0, // 65x65 => cell_m = 20m
+            max_elevation_m: 1000.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+
+        // 1. Pure dip-slip throw = 80m on horizontal datum => exact 80.0m step between blocks (< 0.1m)
+        let mut flat = HeightField::new(65, 65, scale);
+        flat.bedrock.fill(300.0);
+        apply_fault_scarp(
+            &mut flat,
+            FaultScarpConfig {
+                x0: 0.1,
+                y0: 0.5,
+                x1: 0.9,
+                y1: 0.5,
+                throw_m: 80.0,
+                strike_slip_m: 0.0,
+                width_m: 40.0,
+                seed: 42,
+            },
+        );
+        assert_eq!(flat.count_non_finite(), 0);
+        let z_footwall = flat.elevation(32, 16); // y = 320m (s = -320m << -half_w)
+        let z_hanging = flat.elevation(32, 48); // y = 960m (s = +320m >> +half_w)
+        let diff = z_hanging - z_footwall;
+        assert!(
+            (diff - 80.0).abs() < 0.1,
+            "expected exact 80.0m throw, got {diff:.4}m (foot={z_footwall:.2}, hang={z_hanging:.2})"
+        );
+
+        // 2. Pure strike-slip = 120m across a straight N-S ridge centered at x = 500m (col 25)
+        let mut ridge = HeightField::new(65, 65, scale);
+        for y in 0..65 {
+            for x in 0..65 {
+                let px = x as f32 * 20.0;
+                let dist = (px - 500.0).abs();
+                let i = ridge.idx(x, y);
+                ridge.bedrock[i] = 200.0 + 150.0 * (-0.5 * (dist / 50.0).powi(2)).exp();
+            }
+        }
+        apply_fault_scarp(
+            &mut ridge,
+            FaultScarpConfig {
+                x0: 0.0,
+                y0: 0.5,
+                x1: 1.0,
+                y1: 0.5,
+                throw_m: 0.0,
+                strike_slip_m: 120.0,
+                width_m: 40.0,
+                seed: 42,
+            },
+        );
+        assert_eq!(ridge.count_non_finite(), 0);
+        let find_crest_x = |row: usize| -> f32 {
+            let mut best_x = 0usize;
+            let mut best_z = f32::NEG_INFINITY;
+            for x in 0..65 {
+                let z = ridge.elevation(x, row);
+                if z > best_z {
+                    best_z = z;
+                    best_x = x;
+                }
+            }
+            best_x as f32 * 20.0
+        };
+        let north_crest = find_crest_x(16); // footwall stays at 500m
+        let south_crest = find_crest_x(48); // hanging wall shifted +120m to 620m
+        assert!(
+            (north_crest - 500.0).abs() < 1e-3,
+            "footwall crest must remain at 500m, got {north_crest}"
+        );
+        assert!(
+            (south_crest - 620.0).abs() < 1e-3,
+            "hanging-wall crest must shift by exact +120m to 620m, got {south_crest}"
+        );
+    }
+
+    #[test]
+    fn fault_scarp_is_deterministic_finite_and_handles_reverse_throw() {
+        let scale = WorldScale {
+            world_size_m: 1280.0,
+            max_elevation_m: 1000.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let mut a = HeightField::new(49, 49, scale);
+        a.bedrock.fill(400.0);
+        let mut b = a.clone();
+        let cfg = FaultScarpConfig {
+            x0: 0.2,
+            y0: 0.2,
+            x1: 0.8,
+            y1: 0.8,
+            throw_m: -60.0,
+            strike_slip_m: -80.0,
+            width_m: 50.0,
+            seed: 99,
+        };
+        apply_fault_scarp(&mut a, cfg);
+        apply_fault_scarp(&mut b, cfg);
+        assert_eq!(a.count_non_finite(), 0);
+        assert_eq!(a.bedrock, b.bedrock);
+        assert_eq!(a.hardness, b.hardness);
+        // Negative throw reverses block order: (x=10, y=38) is on s > 0 (dropped) vs (x=38, y=10) on s < 0 (raised)
+        let z_left = a.elevation(10, 38);
+        let z_right = a.elevation(38, 10);
+        assert!((z_left - z_right + 60.0).abs() < 0.2, "expected -60m reverse throw, got {:.2}", z_left - z_right);
     }
 }

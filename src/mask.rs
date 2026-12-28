@@ -4642,6 +4642,179 @@ pub fn mask_spi(hf: &HeightField, cfg: SpiConfig) -> (MaskField, SpiField) {
     (mask, field)
 }
 
+/// Configuration for Sappington et al. (2007) 3D Normal Vector Ruggedness Measure (`mask_vrm`).
+///
+/// Decouples terrain slope from brokenness via $O(N)$ 3-channel `f64` 2D Summed-Area Tables:
+/// $\text{VRM} = 1 - \|\sum_{i=1}^{N}\hat{\mathbf{n}}_i\| / N \in [0, 1]$.
+#[derive(Debug, Clone, Copy)]
+pub struct VrmConfig {
+    /// Square neighborhood half-width in meters (default `40.0` m; at least 1 cell = 3×3 window).
+    pub radius_m: f32,
+    /// VRM threshold classifying rugged / broken terrain (default `0.05`).
+    pub rugged_threshold: f32,
+    /// Sensitivity gain for `[0, 1]` mask normalization (default `1.0`).
+    pub gain: f32,
+}
+
+impl Default for VrmConfig {
+    fn default() -> Self {
+        Self {
+            radius_m: 40.0,
+            rugged_threshold: 0.05,
+            gain: 1.0,
+        }
+    }
+}
+
+/// Physical Sappington et al. (2007) Vector Ruggedness Measure field & telemetry.
+#[derive(Debug, Clone)]
+pub struct VrmField {
+    pub width: usize,
+    pub height: usize,
+    /// Per-cell Vector Ruggedness Measure in `[0.0, 1.0]` (`0.0` on any smooth plane of any slope).
+    pub vrm: Vec<f32>,
+    /// Spatial mean VRM across all cells.
+    pub mean_vrm: f32,
+    /// Peak VRM across all cells.
+    pub max_vrm: f32,
+    /// Percentage of cells with `VRM >= cfg.rugged_threshold` (`0.0..=100.0`).
+    pub rugged_pct: f32,
+}
+
+/// Computes Sappington et al. (2007) Vector Ruggedness Measure in exact $O(N)$ time via
+/// 3-channel `f64` 2D Summed-Area Tables over unit 3D terrain surface normals.
+#[inline(never)]
+pub fn compute_vrm(hf: &HeightField, cfg: VrmConfig) -> VrmField {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    if w < 2 || h < 2 {
+        return VrmField {
+            width: w,
+            height: h,
+            vrm: vec![0.0; n],
+            mean_vrm: 0.0,
+            max_vrm: 0.0,
+            rugged_pct: 0.0,
+        };
+    }
+
+    let cell_m = hf.cell_size_m().max(0.25) as f64;
+    let r_cells = ((cfg.radius_m.max(0.0) as f64) / cell_m)
+        .round()
+        .max(1.0)
+        .min((w.min(h) / 2).max(1) as f64) as usize;
+    let heights = hf.combined_heights();
+
+    let stride = w + 1;
+    let sat_len = stride * (h + 1);
+    let mut sat_x = vec![0.0f64; sat_len];
+    let mut sat_y = vec![0.0f64; sat_len];
+    let mut sat_z = vec![0.0f64; sat_len];
+
+    // 1. Build 3-channel f64 2D integral image of exact unit 3D surface normals
+    for y in 0..h {
+        let y0 = y.saturating_sub(1);
+        let y1 = (y + 1).min(h - 1);
+        let dy_m = ((y1 - y0).max(1) as f64) * cell_m;
+        let row_cur = (y + 1) * stride;
+        let row_prev = y * stride;
+        let mut rx = 0.0f64;
+        let mut ry = 0.0f64;
+        let mut rz = 0.0f64;
+        for x in 0..w {
+            let x0 = x.saturating_sub(1);
+            let x1 = (x + 1).min(w - 1);
+            let dx_m = ((x1 - x0).max(1) as f64) * cell_m;
+            let gx = (heights[y * w + x1] as f64 - heights[y * w + x0] as f64) / dx_m;
+            let gy = (heights[y1 * w + x] as f64 - heights[y0 * w + x] as f64) / dy_m;
+            let (nx, ny, nz) = if gx.is_finite() && gy.is_finite() {
+                let inv = 1.0 / (gx * gx + gy * gy + 1.0).sqrt();
+                (-gx * inv, inv, -gy * inv)
+            } else {
+                (0.0, 1.0, 0.0)
+            };
+            rx += nx;
+            ry += ny;
+            rz += nz;
+            let idx = row_cur + x + 1;
+            let above = row_prev + x + 1;
+            sat_x[idx] = sat_x[above] + rx;
+            sat_y[idx] = sat_y[above] + ry;
+            sat_z[idx] = sat_z[above] + rz;
+        }
+    }
+
+    let box_sum = |sat: &[f64], x0: usize, y0: usize, x1: usize, y1: usize| -> f64 {
+        sat[(y1 + 1) * stride + (x1 + 1)]
+            - sat[y0 * stride + (x1 + 1)]
+            - sat[(y1 + 1) * stride + x0]
+            + sat[y0 * stride + x0]
+    };
+
+    // 2. Evaluate VRM = 1 - ||sum n_i|| / N in O(1) per cell
+    let mut vrm = vec![0.0f32; n];
+    let mut sum_v = 0.0f64;
+    let mut max_v = 0.0f32;
+    let mut rugged_cells = 0usize;
+    let thr = cfg.rugged_threshold.clamp(1e-4, 0.99);
+
+    for y in 0..h {
+        let y0 = y.saturating_sub(r_cells);
+        let y1 = (y + r_cells).min(h - 1);
+        let row_off = y * w;
+        for x in 0..w {
+            let x0 = x.saturating_sub(r_cells);
+            let x1 = (x + r_cells).min(w - 1);
+            let count = ((x1 - x0 + 1) * (y1 - y0 + 1)) as f64;
+            let sx = box_sum(&sat_x, x0, y0, x1, y1);
+            let sy = box_sum(&sat_y, x0, y0, x1, y1);
+            let sz = box_sum(&sat_z, x0, y0, x1, y1);
+            let mag = (sx * sx + sy * sy + sz * sz).sqrt();
+            let v = (1.0 - (mag / count).min(1.0)).clamp(0.0, 1.0) as f32;
+            vrm[row_off + x] = v;
+            sum_v += v as f64;
+            if v > max_v {
+                max_v = v;
+            }
+            if v >= thr {
+                rugged_cells += 1;
+            }
+        }
+    }
+
+    VrmField {
+        width: w,
+        height: h,
+        vrm,
+        mean_vrm: (sum_v / n as f64) as f32,
+        max_vrm: max_v,
+        rugged_pct: (rugged_cells as f32 * 100.0) / n as f32,
+    }
+}
+
+/// Procedural selector generating a normalized `[0.0, 1.0]` Sappington et al. (2007) Vector
+/// Ruggedness Measure mask plus full physical `VrmField` telemetry.
+pub fn mask_vrm(hf: &HeightField, cfg: VrmConfig) -> (MaskField, VrmField) {
+    let field = compute_vrm(hf, cfg);
+    let thr = cfg.rugged_threshold.clamp(1e-4, 0.99);
+    let gain = cfg.gain.clamp(0.05, 20.0);
+    let values = field
+        .vrm
+        .iter()
+        .map(|&v| {
+            let s = (v * gain).max(0.0);
+            (s / (s + thr)).clamp(0.0, 1.0)
+        })
+        .collect();
+    let mask = MaskField {
+        width: field.width,
+        height: field.height,
+        values,
+    };
+    (mask, field)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6369,6 +6542,109 @@ mod tests {
         assert!(
             channel_spi > crest_spi * 5.0,
             "V-channel SPI ({channel_spi:.1}) must greatly exceed ridge crest SPI ({crest_spi:.1})"
+        );
+    }
+
+    #[test]
+    fn vrm_is_zero_on_arbitrary_tilted_planes_and_matches_brute_force_sat() {
+        let scale = WorldScale {
+            world_size_m: 1280.0, // 65x65 => cell_m = 20m
+            max_elevation_m: 1500.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        // 1. Steep 35° uniform tilted plane => every unit normal is identical => VRM === 0.0000
+        let tan35 = 35.0f32.to_radians().tan();
+        let mut plane = HeightField::new(65, 65, scale);
+        for y in 0..65 {
+            for x in 0..65 {
+                let i = plane.idx(x, y);
+                plane.bedrock[i] = 900.0 - (x as f32 * 0.6 + y as f32 * 0.8) * 20.0 * tan35;
+            }
+        }
+        let (pmask, pvrm) = mask_vrm(&plane, VrmConfig { radius_m: 40.0, ..VrmConfig::default() });
+        assert!(
+            pvrm.max_vrm < 1e-5 && pvrm.mean_vrm < 1e-5,
+            "35° smooth tilted plane must have VRM == 0, got max={:.7}",
+            pvrm.max_vrm
+        );
+        assert!(pmask.range().1 < 1e-4);
+
+        // 2. Verify O(N) 3-channel SAT matches brute-force normal summation within < 1e-5 on rugged relief
+        let mut rugged = HeightField::new(33, 33, scale);
+        for y in 0..33 {
+            for x in 0..33 {
+                let i = rugged.idx(x, y);
+                let fx = x as f32 * 0.65;
+                let fy = y as f32 * 0.72;
+                rugged.bedrock[i] = 400.0 + 38.0 * fx.sin() * fy.cos() + 22.0 * (fx * 1.9 - fy * 1.3).cos();
+            }
+        }
+        let cfg = VrmConfig { radius_m: 40.0, rugged_threshold: 0.05, gain: 1.0 }; // cell_m = 40m => r = 1
+        let sat = compute_vrm(&rugged, cfg);
+        assert!(sat.mean_vrm > 0.05, "expected rugged VRM > 0.05, got {:.4}", sat.mean_vrm);
+
+        let cell_m = rugged.cell_size_m() as f64;
+        let h_arr = rugged.combined_heights();
+        for cy in [4usize, 12, 16, 25] {
+            for cx in [4usize, 11, 16, 27] {
+                let mut sx = 0.0f64;
+                let mut sy = 0.0f64;
+                let mut sz = 0.0f64;
+                let mut cnt = 0.0f64;
+                for yy in (cy - 1)..=(cy + 1) {
+                    let y0 = yy.saturating_sub(1);
+                    let y1 = (yy + 1).min(32);
+                    let dy_m = ((y1 - y0).max(1) as f64) * cell_m;
+                    for xx in (cx - 1)..=(cx + 1) {
+                        let x0 = xx.saturating_sub(1);
+                        let x1 = (xx + 1).min(32);
+                        let dx_m = ((x1 - x0).max(1) as f64) * cell_m;
+                        let gx = (h_arr[yy * 33 + x1] as f64 - h_arr[yy * 33 + x0] as f64) / dx_m;
+                        let gy = (h_arr[y1 * 33 + xx] as f64 - h_arr[y0 * 33 + xx] as f64) / dy_m;
+                        let inv = 1.0 / (gx * gx + gy * gy + 1.0).sqrt();
+                        sx += -gx * inv;
+                        sy += inv;
+                        sz += -gy * inv;
+                        cnt += 1.0;
+                    }
+                }
+                let brute = (1.0 - (sx * sx + sy * sy + sz * sz).sqrt() / cnt) as f32;
+                let diff = (sat.vrm[cy * 33 + cx] - brute).abs();
+                assert!(diff < 1e-5, "SAT vs brute-force VRM mismatch at ({cx},{cy}): {diff:.7}");
+            }
+        }
+    }
+
+    #[test]
+    fn vrm_distinguishes_smooth_steep_slope_from_broken_rugged_terrain() {
+        let scale = WorldScale {
+            world_size_m: 1280.0,
+            max_elevation_m: 1200.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        // Smooth 45° ramp vs broken sawtooth boulder field with lower average elevation span
+        let mut ramp = HeightField::new(49, 49, scale);
+        let mut broken = HeightField::new(49, 49, scale);
+        for y in 0..49 {
+            for x in 0..49 {
+                let i = ramp.idx(x, y);
+                ramp.bedrock[i] = 100.0 + (x as f32) * 26.67; // 45° smooth slope
+                let fx = x as f32;
+                let fy = y as f32;
+                broken.bedrock[i] =
+                    200.0 + 38.0 * (fx * 1.05).sin() * (fy * 1.05).cos() + 26.0 * (fx * 0.75 - fy * 1.25).cos();
+            }
+        }
+        let v_ramp = compute_vrm(&ramp, VrmConfig::default());
+        let v_broken = compute_vrm(&broken, VrmConfig::default());
+        assert!(v_ramp.mean_vrm < 1e-5);
+        assert!(
+            v_broken.mean_vrm > 0.15 && v_broken.rugged_pct > 80.0,
+            "broken terrain must have high VRM: mean={:.4}, rugged_pct={:.1}%",
+            v_broken.mean_vrm,
+            v_broken.rugged_pct
         );
     }
 }

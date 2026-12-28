@@ -2859,7 +2859,7 @@ fn v3527_80_ops_milestone_moore_spi_and_lava_flow_cli() {
         .get("dsl_ops")
         .and_then(|v| v.as_array())
         .expect("dsl_ops must be a JSON array");
-    assert_eq!(ops.len(), 80, "strath v3.5.27 must expose exact 80 DSL operators");
+    assert!(ops.len() >= 80, "strath must expose >= 80 DSL operators");
     assert!(ops.iter().any(|o| o.as_str() == Some("mask_spi")));
     assert!(ops.iter().any(|o| o.as_str() == Some("lava_flow")));
 
@@ -2905,6 +2905,80 @@ world res=64 size=2048 max_h=1800 sea=0 seed=80
     );
     assert!(out_dir.join("masks/lava_mask.png").exists());
     assert!(out_dir.join("masks/spi_mask.png").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v3528_82_ops_190_tests_milestone_vrm_and_fault_scarp_cli() {
+    let bin = env!("CARGO_BIN_EXE_strath");
+    let dir = std::env::temp_dir().join("strath_integration_v3528_vrm_fault_82ops");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Verify MCP `strath_list` advertises exact 82 DSL operators
+    let mut srv = strath::mcp::McpServer::new();
+    let list_resp = srv
+        .handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"strath_list","arguments":{}}}"#)
+        .unwrap();
+    let outer = parse_json(&list_resp).unwrap();
+    let text = outer
+        .get("result")
+        .and_then(|r| r.get("content"))
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|x| x.get("text"))
+        .and_then(|t| t.as_str())
+        .unwrap();
+    let inner = parse_json(text).unwrap();
+    let ops = inner
+        .get("dsl_ops")
+        .and_then(|v| v.as_array())
+        .expect("dsl_ops must be a JSON array");
+    assert_eq!(ops.len(), 82, "strath v3.5.28 must expose exact 82 DSL operators");
+    assert!(ops.iter().any(|o| o.as_str() == Some("mask_vrm")));
+    assert!(ops.iter().any(|o| o.as_str() == Some("fault_scarp")));
+
+    // 2. End-to-end CLI inspect + build with dip/strike-slip fault_scarp + Sappington mask_vrm
+    let dsl_path = dir.join("san_andreas_vrm.strath");
+    let dsl = "\
+world res=64 size=1600 max_h=1200 sea=0 seed=82
+| ridged freq=1.6 oct=4 amp=900 mode=replace
+| fault_scarp x0=0.1 y0=0.5 x1=0.9 y1=0.5 throw=80 strike_slip=120 width=40 seed=82
+| mask_vrm radius=40 threshold=0.05 out=vrm_mask
+| hydro fill_lakes=false carve=0
+| biome theme=canyon
+";
+    std::fs::write(&dsl_path, dsl).unwrap();
+
+    let insp = Command::new(bin)
+        .args(["inspect", dsl_path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(insp.status.success());
+    assert!(String::from_utf8_lossy(&insp.stdout).contains("\"vrm_mask\""));
+
+    let out_dir = dir.join("out");
+    let build = Command::new(bin)
+        .args([
+            "build",
+            "--dsl",
+            dsl_path.to_str().unwrap(),
+            "--res",
+            "64",
+            "--cpu",
+            "--export-masks",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "v3.5.28 build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    assert!(out_dir.join("masks/vrm_mask.png").exists());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

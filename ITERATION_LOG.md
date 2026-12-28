@@ -677,3 +677,16 @@
   - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
   - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**185/185**（147 单元测试 + 38 集成测试）全绿！
   - 双档 `release-lite` 体积：`lite` = **848.7 KiB (`869,056 B`, `<= 860 KiB`)**、`full` = **2.28 MiB (`2,387,840 B`, 仅增 `+32 B`, `<= 2.64 MiB`)**。
+
+## `v3.5.28` — 突破 190+ 双模式测试里程碑（82 算子 · 191/191 全绿）：Sappington $O(N)$ 矢量崎岖度 (`mask_vrm`) & 倾滑/走滑断层崖 (`fault_scarp`)
+- **Sappington et al. (2007) $O(N)$ 3D 法线矢量地形崎岖度指数 ([`src/mask.rs`](./src/mask.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs), [`src/wasm_api.rs`](./src/wasm_api.rs))**：
+  - 新增第 81 个 DSL 算子 `mask_vrm`（`VrmConfig`、`VrmField`、`compute_vrm`、`mask_vrm`）：基于 3 通道高精度 `f64` 2D 前缀和积分图在 $O(1)$/像元计算任意窗口半径的 3D 法线矢量分散度 $\text{VRM} = 1 - \|\sum\hat{\mathbf{n}}_i\|/N \in [0, 1]$，彻底解耦坡度与破碎度；输出归一化 `[0, 1]` 遮罩并将 `mean_vrm`/`max_vrm`/`rugged_pct` 透传至 `wasm_api::generate_and_eval_json`。
+  - 解析单元测试验证：任意倾角（`35°`/`45°`）光滑倾斜平面 `VRM == 0.0000`（误差 `< 1e-5`），积分图与暴力邻域求和误差 `< 1e-5`，破碎起伏乱石地形 `mean_vrm > 0.15` 且 `rugged_pct > 80%`。
+- **地质正/逆断层崖与走滑断层错动算子 ([`src/tectonics.rs`](./src/tectonics.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs))**：
+  - 新增第 82 个 DSL 算子 `fault_scarp`（`FaultScarpConfig`、`apply_fault_scarp`）：沿断层线 `(x0, y0) -> (x1, y1)` 同步支持盆岭式倾滑断层崖抬升/下沉 `throw`（断层带外精确保持步阶高差，断层崖面叠加微破裂岩面并强化 `hardness`）与圣安德烈亚斯/Wallace Creek 式切向走滑双线性平流错断 `strike_slip`，支持 `mask=<name>` 局部调制；MCP `strath_list` 精确暴露 **82 个 DSL 算子**。
+  - 解析几何验证：水平基准面施加 `throw=80` 后上下盘高程差精确等于 `80.0 m`（误差 `< 0.1 m`）；南北向笔直山脊施加 `strike_slip=120` 后上盘脊顶精确横向错位 `120.0 m`（误差 `< 1e-3 m`）；负断距逆断层确定性可复现且零 `NaN`。
+- **全栈三目标验证、安全审计与 190+ 测试里程碑**：
+  - `#![forbid(unsafe_code)]`：`0` `unsafe`、`0` 生产 `.unwrap()/.expect()`。
+  - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
+  - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**191/191**（152 单元测试 + 39 集成测试）全绿，正式突破 **190+ 双模式测试里程碑**！
+  - 双档 `release-lite` 体积：`lite` = **848.7 KiB (`869,088 B`, 仅增 `+32 B`, `<= 875 KiB`)**、`full` = **2.29 MiB (`2,404,368 B`, `<= 2.64 MiB`)**。
