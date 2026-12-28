@@ -12,6 +12,7 @@ use crate::io::mesh::{
 };
 use crate::io::png::encode_rgb8_png;
 use crate::io::raster::{encode_albedo_png, encode_normal_map_png, encode_orm_png};
+use crate::io::tiles::{TileGridConfig, split_heightmap_tiles};
 use crate::json::escape_json_str;
 use crate::render::{AerialConfig, LightingPreset, render_aerial, render_volumetric};
 
@@ -316,6 +317,25 @@ pub fn extract_profile_json(
     Ok(prof.to_json())
 }
 
+/// Generates a terrain world in memory and splits it into a seamless `grid_x × grid_y` 16-bit
+/// world tile set with 1-pixel shared borders, returning `tiles_manifest.json`.
+pub fn export_world_tiles_manifest_json(
+    dsl_or_preset: &str,
+    resolution: usize,
+    grid_x: usize,
+    grid_y: usize,
+) -> Result<String, String> {
+    if !(1..=32).contains(&grid_x) || !(1..=32).contains(&grid_y) {
+        return Err(format!("tile grid `{grid_x}x{grid_y}` out of range [1..=32]"));
+    }
+    let res = resolution.clamp(32, 4096);
+    let src = resolve_dsl_source(dsl_or_preset, res, None)?;
+    let pipe = parse_dsl(&src)?;
+    let pkg = execute_pipeline(&pipe, ComputeBackend::Auto, Some(res))?;
+    let grid = split_heightmap_tiles(&pkg.field, TileGridConfig { grid_x, grid_y })?;
+    Ok(grid.manifest_json())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -551,5 +571,30 @@ world res=64 size=1600 max_h=1200 sea=250 seed=66
             .and_then(JsonVal::as_f64)
             .unwrap_or(0.0);
         assert!(slen >= hlen, "3D surface length must be >= horizontal length");
+    }
+
+    #[test]
+    fn wasm_api_exports_seamless_world_tiles_manifest_and_runs_river_meander() {
+        let dsl = "\
+world res=64 size=1600 max_h=800 sea=0 seed=67
+| fbm freq=1.0 oct=3 amp=140 mode=replace
+| normalize min=160 max=280
+| river_meander wavelength=600 amplitude=180 width=55 depth=18 floodplain=180 angle=0 seed=67
+| hydro fill_lakes=false
+| biome theme=alpine
+";
+        let manifest = export_world_tiles_manifest_json(dsl, 64, 2, 2).unwrap();
+        let parsed = parse_json(&manifest).unwrap();
+        assert_eq!(
+            parsed.get("shared_border_pixels").and_then(JsonVal::as_f64),
+            Some(1.0)
+        );
+        let tiles = parsed
+            .get("tiles")
+            .and_then(JsonVal::as_array)
+            .expect("tiles array must exist");
+        assert_eq!(tiles.len(), 4);
+        assert_eq!(tiles[0].get("width").and_then(JsonVal::as_f64), Some(33.0));
+        assert_eq!(tiles[0].get("height").and_then(JsonVal::as_f64), Some(33.0));
     }
 }

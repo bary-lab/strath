@@ -1789,7 +1789,7 @@ fn v3516_61_ops_coastal_erosion_usda_and_profile_cli() {
         .get("dsl_ops")
         .and_then(|v| v.as_array())
         .expect("dsl_ops must be a JSON array");
-    assert_eq!(ops.len(), 61, "strath v3.5.16 must expose exact 61 DSL operators");
+    assert!(ops.len() >= 61, "strath must expose >= 61 DSL operators");
     assert!(ops.iter().any(|o| o.as_str() == Some("coastal_erosion")));
 
     // 2. End-to-end CLI `strath build --usda` with `coastal_erosion`
@@ -1936,6 +1936,107 @@ world res=64 size=1600 max_h=1000 sea=220 seed=66
     assert!(!bad.status.success());
     let stderr = String::from_utf8_lossy(&bad.stderr);
     assert!(!stderr.contains("panicked") && stderr.contains("error:"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v3517_62_ops_world_tiles_seam_bit_exact_and_river_meander_cli() {
+    let bin = env!("CARGO_BIN_EXE_strath");
+    let dir = std::env::temp_dir().join("strath_integration_v3517_tiles_meander");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Verify MCP `strath_list` exposes exact 62 DSL operators including `river_meander`
+    let mut srv = strath::mcp::McpServer::new();
+    let list_resp = srv
+        .handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"strath_list","arguments":{}}}"#)
+        .unwrap();
+    let outer = parse_json(&list_resp).unwrap();
+    let text = outer
+        .get("result")
+        .and_then(|r| r.get("content"))
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|x| x.get("text"))
+        .and_then(|t| t.as_str())
+        .unwrap();
+    let inner = parse_json(text).unwrap();
+    let ops = inner
+        .get("dsl_ops")
+        .and_then(|v| v.as_array())
+        .expect("dsl_ops must be a JSON array");
+    assert_eq!(ops.len(), 62, "strath v3.5.17 must expose exact 62 DSL operators");
+    assert!(ops.iter().any(|o| o.as_str() == Some("river_meander")));
+
+    // 2. End-to-end CLI `strath build --tiles 2x2` with `river_meander`
+    let dsl_path = dir.join("meander.strath");
+    let dsl = "\
+world res=64 size=1600 max_h=800 sea=0 seed=67
+| fbm freq=1.1 oct=3 amp=140 mode=replace
+| normalize min=160 max=280
+| river_meander wavelength=600 amplitude=180 width=55 depth=18 floodplain=180 angle=0 seed=67
+| hydro fill_lakes=false
+| biome theme=alpine
+";
+    std::fs::write(&dsl_path, dsl).unwrap();
+
+    let out_dir = dir.join("out");
+    let res = Command::new(bin)
+        .args([
+            "build",
+            "--dsl",
+            dsl_path.to_str().unwrap(),
+            "--res",
+            "64",
+            "--cpu",
+            "--tiles",
+            "2x2",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "v3.5.17 build --tiles 2x2 failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+
+    let tiles_dir = out_dir.join("tiles");
+    let manifest_txt = std::fs::read_to_string(tiles_dir.join("tiles_manifest.json"))
+        .expect("missing tiles/tiles_manifest.json");
+    let manifest = parse_json(&manifest_txt).expect("tiles_manifest.json must be valid JSON");
+    assert_eq!(
+        manifest.get("shared_border_pixels").and_then(|v| v.as_f64()),
+        Some(1.0)
+    );
+    let tiles = manifest
+        .get("tiles")
+        .and_then(|v| v.as_array())
+        .expect("tiles array missing");
+    assert_eq!(tiles.len(), 4);
+
+    // Read all 4 `.r16` tiles and verify bit-identical shared 1px border columns & rows!
+    let t00 = std::fs::read(tiles_dir.join("tile_0_0.r16")).unwrap();
+    let t10 = std::fs::read(tiles_dir.join("tile_1_0.r16")).unwrap();
+    let t01 = std::fs::read(tiles_dir.join("tile_0_1.r16")).unwrap();
+    let t11 = std::fs::read(tiles_dir.join("tile_1_1.r16")).unwrap();
+    for b in [&t00, &t10, &t01, &t11] {
+        assert_eq!(b.len(), 33 * 33 * 2, "each 2x2 tile of 64x64 must be 33x33 r16");
+    }
+    let px = |buf: &[u8], x: usize, y: usize| -> u16 {
+        let o = (y * 33 + x) * 2;
+        u16::from_le_bytes([buf[o], buf[o + 1]])
+    };
+    for y in 0..33 {
+        assert_eq!(px(&t00, 32, y), px(&t10, 0, y), "left-right seam mismatch y={y}");
+        assert_eq!(px(&t01, 32, y), px(&t11, 0, y), "left-right seam mismatch y={y}");
+    }
+    for x in 0..33 {
+        assert_eq!(px(&t00, x, 32), px(&t01, x, 0), "top-bottom seam mismatch x={x}");
+        assert_eq!(px(&t10, x, 32), px(&t11, x, 0), "top-bottom seam mismatch x={x}");
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

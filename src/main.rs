@@ -30,6 +30,7 @@ use strath::io::raster::{
     write_normal_map_png, write_orm_png, write_r16, write_rivers_geojson, write_scatter_csv,
     write_splatmaps, write_unity_raw,
 };
+use strath::io::tiles::{TileGridConfig, export_world_tiles};
 use strath::mcp::McpServer;
 use strath::noise::FractalParams;
 use strath::render::{
@@ -54,7 +55,7 @@ fn print_usage() {
             "               [--lighting <golden_hour|noon|alpenglow|overcast>] [--sun-az <deg>] [--sun-el <deg>]\n",
             "               [--fog <0..2>] [--clouds <0..1>] [--export-all] [--export-masks] [--textured-glb]\n",
             "               [--usda] [--volumetric-mesh] [--volumetric-render] [--contours <m>] [--export-roads]\n",
-            "               [--export-asc] [--splatmap <auto|r,g,b,a>] [--variants <1..32>] [--html] [--lod-error <m>]\n",
+            "               [--export-asc] [--splatmap <auto|r,g,b,a>] [--tiles <NxN>] [--variants <1..32>] [--html] [--lod-error <m>]\n",
             "  strath tile  [--preset <name> | --dsl <file>] [--res <N>] [--seed <S>] [--cpu]\n",
             "               [--grid <GxG>] [--lods <1..4>] [--out <dir>] [--lod-error <m>] [--no-glb]\n",
             "  strath eval    [--preset <name> | --dsl <file>] [--res <N>] [--seed <S>] [--cpu] [--autofix]\n",
@@ -312,6 +313,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
             "--clouds",
             "--contours",
             "--variants",
+            "--tiles",
             "--splatmap",
             "--splatmap-sharpness",
         ],
@@ -371,6 +373,10 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         return Err("`--contours` interval must be > 0".into());
     }
     let variants = parsed.parse_usize("--variants", 1, 1, 32)?;
+    let tiles_cfg = match parsed.str_opt("--tiles") {
+        None => None,
+        Some(spec) => Some(TileGridConfig::parse_spec(spec)?),
+    };
     let splatmap_spec = parsed.str_opt("--splatmap").map(String::from);
     let splatmap_sharpness = parsed.parse_f32("--splatmap-sharpness", 1.0)?;
     if splatmap_sharpness < 0.25 {
@@ -562,6 +568,19 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
             " | usda={:.1}ms LOD0={}tris (OpenUSD PBR)",
             t_usd.elapsed().as_secs_f64() * 1000.0,
             mesh0.triangle_count()
+        ));
+    }
+
+    if let Some(tcfg) = tiles_cfg {
+        let t_dir = dir.join("tiles");
+        let wgrid = export_world_tiles(&t_dir, &pkg.field, tcfg)
+            .map_err(|e| io_err("export tiles", &t_dir, e))?;
+        mesh_summary.push_str(&format!(
+            " | tiles={}x{}({}x{},1px-shared)",
+            wgrid.grid_x,
+            wgrid.grid_y,
+            wgrid.tiles.first().map(|t| t.width).unwrap_or(0),
+            wgrid.tiles.first().map(|t| t.height).unwrap_or(0)
         ));
     }
 
@@ -1016,16 +1035,17 @@ fn parse_xy_pair(flag: &str, raw: &str) -> Result<[f32; 2], String> {
     Ok([x, y])
 }
 
-fn cmd_profile(args: &[String]) -> Result<(), String> {
-    let mut positional: Option<&str> = None;
+fn split_positional_and_flags<'a>(
+    subcmd: &str,
+    args: &'a [String],
+    value_flags: &[&str],
+) -> Result<(Option<&'a str>, Vec<String>), String> {
+    let mut positional: Option<&'a str> = None;
     let mut flag_args: Vec<String> = Vec::new();
     let mut i = 0usize;
     while i < args.len() {
         let tok = args[i].as_str();
-        if matches!(
-            tok,
-            "--preset" | "--dsl" | "--res" | "--seed" | "--from" | "--to" | "--samples" | "--format" | "--out"
-        ) {
+        if value_flags.contains(&tok) {
             flag_args.push(args[i].clone());
             if let Some(v) = args.get(i + 1) {
                 flag_args.push(v.clone());
@@ -1041,27 +1061,19 @@ fn cmd_profile(args: &[String]) -> Result<(), String> {
             i += 1;
         } else {
             return Err(format!(
-                "unexpected extra positional argument `{tok}` for `strath profile`"
+                "unexpected extra positional argument `{tok}` for `strath {subcmd}`"
             ));
         }
     }
+    Ok((positional, flag_args))
+}
 
-    let parsed = ParsedArgs::parse(
-        "profile",
-        &flag_args,
-        &[
-            "--preset",
-            "--dsl",
-            "--res",
-            "--seed",
-            "--from",
-            "--to",
-            "--samples",
-            "--format",
-            "--out",
-        ],
-        &["--cpu"],
-    )?;
+fn cmd_profile(args: &[String]) -> Result<(), String> {
+    const VFLAGS: &[&str] = &[
+        "--preset", "--dsl", "--res", "--seed", "--from", "--to", "--samples", "--format", "--out",
+    ];
+    let (positional, flag_args) = split_positional_and_flags("profile", args, VFLAGS)?;
+    let parsed = ParsedArgs::parse("profile", &flag_args, VFLAGS, &["--cpu"])?;
 
     let from_raw = parsed
         .str_opt("--from")
@@ -1138,35 +1150,9 @@ fn cmd_profile(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_inspect(args: &[String]) -> Result<(), String> {
-    let mut positional: Option<&str> = None;
-    let mut flag_args: Vec<String> = Vec::new();
-    let mut i = 0usize;
-    while i < args.len() {
-        let tok = args[i].as_str();
-        if matches!(tok, "--preset" | "--dsl" | "--res" | "--seed") {
-            flag_args.push(args[i].clone());
-            if let Some(v) = args.get(i + 1) {
-                flag_args.push(v.clone());
-                i += 2;
-            } else {
-                i += 1;
-            }
-        } else if tok.starts_with("--") {
-            flag_args.push(args[i].clone());
-            i += 1;
-        } else if positional.is_none() {
-            positional = Some(tok);
-            i += 1;
-        } else {
-            return Err(format!("unexpected extra positional argument `{tok}` for `strath inspect`"));
-        }
-    }
-    let parsed = ParsedArgs::parse(
-        "inspect",
-        &flag_args,
-        &["--preset", "--dsl", "--res", "--seed"],
-        &["--json"],
-    )?;
+    const VFLAGS: &[&str] = &["--preset", "--dsl", "--res", "--seed"];
+    let (positional, flag_args) = split_positional_and_flags("inspect", args, VFLAGS)?;
+    let parsed = ParsedArgs::parse("inspect", &flag_args, VFLAGS, &["--json"])?;
     let res_override = match parsed.str_opt("--res") {
         Some(_) => Some(parsed.parse_usize("--res", 512, 32, 4096)?),
         None => None,

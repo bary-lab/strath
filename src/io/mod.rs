@@ -6,3 +6,4 @@ pub mod html;
 pub mod mesh;
 pub mod png;
 pub mod raster;
+pub mod tiles;

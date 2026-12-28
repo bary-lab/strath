@@ -17,7 +17,8 @@ use crate::gpu::{
     ComputeBackend, GpuErosionOp, active_device_info, erode_fused_sequence,
 };
 use crate::hydrology::{
-    HydrologyConfig, HydrologyResult, apply_plunge_pools_standalone, solve_hydrology,
+    HydrologyConfig, HydrologyResult, RiverMeanderConfig, apply_plunge_pools_standalone,
+    apply_river_meander, solve_hydrology,
 };
 use crate::io::dem::{
     DemFormat, DemImportConfig, import_dem_file, import_esri_asc_file, import_png_file,
@@ -637,6 +638,7 @@ pub fn execute_pipeline(
                 | "highland"
                 | "karst_dissolve"
                 | "coastal_erosion"
+                | "river_meander"
                 | "loch"
                 | "normalize"
                 | "flatten_spline"
@@ -1659,6 +1661,19 @@ pub fn execute_pipeline(
                     iterations: get_u32(&st.args, "iterations", get_u32(&st.args, "iters", d.iterations)),
                 };
                 apply_coastal_erosion(&mut hf, cfg);
+            }
+            "river_meander" => {
+                let d = RiverMeanderConfig::default();
+                let cfg = RiverMeanderConfig {
+                    wavelength_m: get_f32(&st.args, "wavelength", d.wavelength_m),
+                    amplitude_m: get_f32(&st.args, "amplitude", d.amplitude_m),
+                    width_m: get_f32(&st.args, "width", d.width_m),
+                    depth_m: get_f32(&st.args, "depth", d.depth_m),
+                    floodplain_m: get_f32(&st.args, "floodplain", d.floodplain_m),
+                    angle_deg: get_f32(&st.args, "angle", d.angle_deg),
+                    seed: stage_seed,
+                };
+                apply_river_meander(&mut hf, cfg);
             }
             other => {
                 return Err(format!("unknown DSL stage `{other}`"));

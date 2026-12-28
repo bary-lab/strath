@@ -1009,6 +1009,188 @@ fn extract_river_polylines(
     rivers
 }
 
+/// Configuration for the Meandering River & Alluvial Floodplain operator (`river_meander`).
+#[derive(Debug, Clone, Copy)]
+pub struct RiverMeanderConfig {
+    /// Sinusoidal meander wavelength along the valley axis in meters (default `600.0`).
+    pub wavelength_m: f32,
+    /// Lateral meander bend amplitude in meters (default `180.0`).
+    pub amplitude_m: f32,
+    /// Active river channel width in meters (default `55.0`).
+    pub width_m: f32,
+    /// Channel incision depth below the alluvial floodplain in meters (default `18.0`).
+    pub depth_m: f32,
+    /// Half-width of the surrounding flat alluvial floodplain terrace in meters (default `180.0`).
+    pub floodplain_m: f32,
+    /// Valley axis orientation angle in degrees (`0°` = West-to-East `+X`, `90°` = North-to-South `+Y`).
+    pub angle_deg: f32,
+    /// Deterministic phase seed (default `42`).
+    pub seed: u32,
+}
+
+impl Default for RiverMeanderConfig {
+    fn default() -> Self {
+        Self {
+            wavelength_m: 600.0,
+            amplitude_m: 180.0,
+            width_m: 55.0,
+            depth_m: 18.0,
+            floodplain_m: 180.0,
+            angle_deg: 0.0,
+            seed: 42,
+        }
+    }
+}
+
+/// Carves a geomorphologically realistic sinusoidal meandering river channel with asymmetric
+/// cross-sections (steep outer concave cutbank + gentle inner convex point-bar deposition)
+/// nested inside a wide, smooth alluvial floodplain terrace.
+pub fn apply_river_meander(hf: &mut HeightField, cfg: RiverMeanderConfig) {
+    let w = hf.width;
+    let h = hf.height;
+    if w < 4 || h < 4 {
+        return;
+    }
+
+    let world = hf.scale.world_size_m.max(1.0);
+    let cell_m = hf.cell_size_m().max(0.25);
+    let wl = cfg.wavelength_m.clamp(cell_m * 6.0, world * 4.0);
+    let amp = cfg.amplitude_m.clamp(0.0, world * 0.45);
+    let half_w = (cfg.width_m * 0.5).clamp(cell_m * 0.75, world * 0.25);
+    let depth = cfg.depth_m.clamp(0.5, 500.0);
+    let fp_w = cfg.floodplain_m.clamp(half_w, world * 0.6);
+
+    let rad = cfg.angle_deg.to_radians();
+    let (sin_a, cos_a) = rad.sin_cos();
+    let cx = world * 0.5;
+    let cy = world * 0.5;
+    let k = std::f32::consts::TAU / wl;
+    let phase = ((cfg.seed.wrapping_mul(2654435761) & 0xFFFF) as f32 / 65536.0) * std::f32::consts::TAU;
+
+    // Sample baseline centerline profile along s in [-half_diag, +half_diag] and fit a smooth
+    // linear valley slope so the riverbed has zero discontinuities or artificial steps.
+    let half_diag = world * 0.72;
+    let n_prof = 65usize;
+    let mut sum_s = 0.0f64;
+    let mut sum_z = 0.0f64;
+    let mut sum_ss = 0.0f64;
+    let mut sum_sz = 0.0f64;
+    let gx_scale = (w - 1) as f32 / world;
+    let gy_scale = (h - 1) as f32 / world;
+    for idx in 0..n_prof {
+        let s = -half_diag + (idx as f32 / (n_prof - 1) as f32) * (2.0 * half_diag);
+        let c_lat = amp * (k * s + phase).sin();
+        let wx = (cx + s * cos_a - c_lat * sin_a).clamp(0.0, world);
+        let wy = (cy + s * sin_a + c_lat * cos_a).clamp(0.0, world);
+        let z = hf.sample_height_and_grad(wx * gx_scale, wy * gy_scale).0;
+        let zf = if z.is_finite() { z } else { hf.scale.sea_level_m + depth };
+        let sf = s as f64;
+        sum_s += sf;
+        sum_z += zf as f64;
+        sum_ss += sf * sf;
+        sum_sz += sf * (zf as f64);
+    }
+    let nf = n_prof as f64;
+    let denom = (nf * sum_ss - sum_s * sum_s).max(1.0);
+    let mut slope_s = ((nf * sum_sz - sum_s * sum_z) / denom) as f32;
+    let mean_z = (sum_z / nf) as f32;
+    if slope_s.abs() < 0.0008 {
+        slope_s = -0.0015;
+    }
+    let smoothstep = |t: f32| -> f32 {
+        let c = t.clamp(0.0, 1.0);
+        c * c * (3.0 - 2.0 * c)
+    };
+
+    for y in 0..h {
+        let wy = y as f32 * cell_m;
+        for x in 0..w {
+            let wx = x as f32 * cell_m;
+            let dx = wx - cx;
+            let dy = wy - cy;
+            let s = dx * cos_a + dy * sin_a;
+            let lat = -dx * sin_a + dy * cos_a;
+
+            let ang = k * s + phase;
+            let (sin_m, cos_m) = ang.sin_cos();
+            let c_lat = amp * sin_m;
+            let dc_ds = amp * k * cos_m;
+            let d2c_ds2 = -amp * k * k * sin_m;
+            let inv_sec = 1.0 / (1.0 + dc_ds * dc_ds).sqrt();
+            let signed_d = (lat - c_lat) * inv_sec;
+            let abs_d = signed_d.abs();
+
+            let fp_outer = half_w + fp_w;
+            let blend_outer = fp_outer + fp_w * 0.45;
+            if abs_d >= blend_outer {
+                continue;
+            }
+
+            let i = y * w + x;
+            let z_cur = hf.bedrock[i] + hf.sediment[i];
+            if !z_cur.is_finite() {
+                continue;
+            }
+
+            let z_fp = (mean_z + slope_s * s).max(hf.scale.sea_level_m + depth * 0.6);
+
+            let bend_mag = (d2c_ds2.abs() * amp).clamp(0.0, 1.5);
+            let outer_sign = -d2c_ds2.signum();
+            let is_outer = signed_d * outer_sign > 0.0;
+
+            let thalweg_shift = outer_sign * half_w * 0.28 * bend_mag.min(1.0);
+            let rel_d = signed_d - thalweg_shift;
+            let abs_rel = rel_d.abs();
+
+            let bank_span = if is_outer {
+                (half_w * (0.45 / (1.0 + 0.85 * bend_mag))).max(cell_m * 0.9)
+            } else {
+                half_w * (1.10 + 0.85 * bend_mag)
+            };
+            let chan_edge = half_w * 0.55 + bank_span;
+
+            let z_target = if abs_rel <= chan_edge {
+                let bed_flat = half_w * 0.35;
+                if abs_rel <= bed_flat {
+                    z_fp - depth
+                } else {
+                    let u = ((abs_rel - bed_flat) / (chan_edge - bed_flat).max(1e-3)).clamp(0.0, 1.0);
+                    let prof = if is_outer {
+                        smoothstep(u).powf(0.62)
+                    } else {
+                        u.powf(1.35)
+                    };
+                    (z_fp - depth) + depth * prof
+                }
+            } else if abs_d <= fp_outer {
+                let c_lo = chan_edge.min(fp_outer);
+                let u_fp = ((abs_d - c_lo) / (fp_outer - c_lo).max(1.0)).clamp(0.0, 1.0);
+                z_fp + depth * 0.08 * u_fp
+            } else {
+                let u_blend = ((abs_d - fp_outer) / (blend_outer - fp_outer).max(1.0)).clamp(0.0, 1.0);
+                let s_blend = smoothstep(u_blend);
+                let z_edge = z_fp + depth * 0.08;
+                z_edge + (z_cur - z_edge) * s_blend
+            };
+
+            let dz = z_target - z_cur;
+            if dz < 0.0 {
+                hf.erode_cell(i, -dz);
+            } else if dz > 0.0 {
+                hf.deposit_cell(i, dz);
+            }
+
+            let water_surface = z_fp - depth * 0.28;
+            if z_target < water_surface {
+                hf.river_depth[i] = hf.river_depth[i].max(water_surface - z_target);
+                hf.flow[i] = hf.flow[i].max(400.0);
+            } else if !is_outer && abs_rel <= chan_edge * 1.15 && bend_mag > 0.15 {
+                hf.deposition[i] += 0.35 * bend_mag;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1255,5 +1437,63 @@ mod tests {
         let json = ws.to_json();
         assert!(json.contains("\"basin_count\": 2"));
         assert!(json.contains("\"area_km2\""));
+    }
+
+    #[test]
+    fn river_meander_carves_steeper_outer_cutbank_than_inner_point_bar_and_smooth_bed() {
+        let scale = WorldScale {
+            world_size_m: 1280.0, // 65x65 => cell_m = 20m
+            max_elevation_m: 600.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let mut hf = HeightField::new(65, 65, scale);
+        for y in 0..65 {
+            for x in 0..65 {
+                let i = hf.idx(x, y);
+                hf.bedrock[i] = 220.0 - (x as f32) * 0.4;
+            }
+        }
+
+        apply_river_meander(
+            &mut hf,
+            RiverMeanderConfig {
+                wavelength_m: 640.0,
+                amplitude_m: 180.0,
+                width_m: 80.0,
+                depth_m: 22.0,
+                floodplain_m: 180.0,
+                angle_deg: 0.0,
+                seed: 0,
+            },
+        );
+        assert_eq!(hf.count_non_finite(), 0);
+
+        // At x = 40 (s = +160m = wavelength/4), sin(k*s) = +1.0 => bend apex pushes toward +Y (y ~ 41).
+        let outer_max_slope = (41..50)
+            .map(|y| hf.slope_rad(40, y).to_degrees())
+            .fold(0.0f32, f32::max);
+        let inner_max_slope = (31..40)
+            .map(|y| hf.slope_rad(40, y).to_degrees())
+            .fold(0.0f32, f32::max);
+        assert!(
+            outer_max_slope > inner_max_slope * 1.35,
+            "outer cutbank slope ({outer_max_slope:.2}°) must exceed inner point-bar slope ({inner_max_slope:.2}°)"
+        );
+
+        let mut prev_z: Option<f32> = None;
+        for x in 4..61 {
+            let s = (x as f32 - 32.0) * 20.0;
+            let c_lat = 180.0 * (std::f32::consts::TAU * s / 640.0).sin();
+            let cy_f = 32.0 + c_lat / 20.0;
+            let (z, _, _) = hf.sample_height_and_grad(x as f32, cy_f);
+            if let Some(pz) = prev_z {
+                assert!(
+                    (z - pz).abs() < 6.0,
+                    "channel bottom discontinuity at x={x}: prev={pz:.2} cur={z:.2}"
+                );
+            }
+            prev_z = Some(z);
+        }
     }
 }

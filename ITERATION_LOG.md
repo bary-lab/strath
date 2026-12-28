@@ -528,3 +528,17 @@
   - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
   - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**132/132**（105 单元测试 + 27 集成测试）全绿，正式突破 **130+ 双模式测试里程碑**！
   - 双档 `release-lite` 体积：`lite` = **864.9 KiB (`885,664 B`, `<= 900 KB`)**、`full` = **2.29 MiB (`2,404,592 B`, `<= 2.64 MiB`, 仅增 `+96 B`)**。
+
+## `v3.5.17` — 大世界无缝 1px 共享边瓦片分块 (`--tiles NxN`)、曲流河道 (`river_meander`, 62 算子) & `lite` 零增长体积整理
+- **大世界无缝瓦片分块导出引擎 ([`src/io/tiles.rs`](./src/io/tiles.rs), [`src/io/mod.rs`](./src/io/mod.rs), [`src/main.rs`](./src/main.rs), [`src/wasm_api.rs`](./src/wasm_api.rs))**：
+  - 新增 `TileGridConfig`、`HeightmapTile`、`WorldTileGrid`、`split_heightmap_tiles` 与 `export_world_tiles`：支持 `2^k` 与 `2^k+1` 任意分辨率切分为精确 `(res/N + 1) × (res/N + 1)` 1px 共享边瓦片，写出 `tiles/tile_{x}_{y}.r16` 与统一全局 `[min_h, max_h]` 归一化标尺 `tiles/tiles_manifest.json`（含 UE5 `ue5_landscape_z_scale`、每块世界坐标偏移与高程极值），并接入 CLI `strath build --tiles 2x2|4x4` 及 `wasm_api::export_world_tiles_manifest_json`。
+  - 单元与 CLI 端到端集成测试逐像元校验 `2x2` 切分出 4 块 `.r16` 瓦片的全部左右共享列、上下共享行与中心四向交点 **0-bit 完全比特一致**。
+- **曲流河道与河漫滩冲积平原算子 ([`src/hydrology.rs`](./src/hydrology.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs))**：
+  - 新增第 62 个 DSL 算子 `river_meander`（`RiverMeanderConfig`、`apply_river_meander`）：生成正弦曲流主河道（外弯凹岸深槽陡壁 + 内弯凸岸缓坡点坝沉积）与宽阔平坦河漫滩，接入 MCP `strath_list`（精确 **62 算子**）。
+  - 单元测试验证曲流顶点外弯凹岸坡度严格大于内弯点坝坡度（`> 1.35×`）且河道纵剖面底床平滑连续、零 `NaN`。
+- **`lite` 体积整理与全量三目标门禁**：
+  - 抽取 `src/main.rs` 公共参数拆分器 `split_positional_and_flags` 合并 `cmd_inspect`/`cmd_profile` 重复代码，实现新增 2 项大功能的同时 `lite` 体积 **`+0 B` 零增长**！
+  - `#![forbid(unsafe_code)]`：`0` `unsafe`、`0` 生产 `.unwrap()/.expect()`。
+  - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
+  - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**136/136**（108 单元测试 + 28 集成测试）全绿！
+  - 双档 `release-lite` 体积：`lite` = **864.9 KiB (`885,664 B`, `+0 B` 零增长，严格 `<= 875 KiB` & `<= 900 KB`)**、`full` = **2.31 MiB (`2,421,104 B`, `<= 2.64 MiB`)**。
