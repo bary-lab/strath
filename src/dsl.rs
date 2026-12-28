@@ -27,9 +27,9 @@ use crate::level::{
     apply_stamp_plateau, route_road,
 };
 use crate::mask::{
-    CurvatureMode, MaskCombineOp, MaskRegister, apply_hardness_mask, mask_blur, mask_cavity,
-    mask_combine, mask_curvature, mask_flow, mask_height, mask_insolation, mask_slope,
-    mask_watershed,
+    CurvatureMode, MaskCombineOp, MaskRegister, SnowDriftConfig, apply_hardness_mask, mask_blur,
+    mask_cavity, mask_combine, mask_curvature, mask_flow, mask_height, mask_insolation,
+    mask_slope, mask_snow_drift, mask_watershed,
 };
 use crate::noise::FractalParams;
 use crate::tectonics::{
@@ -658,6 +658,22 @@ pub fn execute_pipeline(
                     .unwrap_or_else(|| "basins".to_string());
                 let top_k = get_usize(&st.args, "top", 8).clamp(1, 64);
                 masks.insert(out_name, mask_watershed(&hf, top_k));
+            }
+            "mask_snow_drift" => {
+                let out_name = st
+                    .args
+                    .get("out")
+                    .cloned()
+                    .unwrap_or_else(|| "snow_depth".to_string());
+                let d = SnowDriftConfig::default();
+                let cfg = SnowDriftConfig {
+                    snowline_m: get_f32(&st.args, "snowline", d.snowline_m),
+                    max_slope_deg: get_f32(&st.args, "max_slope", d.max_slope_deg),
+                    wind_azimuth_deg: get_f32(&st.args, "azimuth", d.wind_azimuth_deg),
+                    iterations: get_u32(&st.args, "iters", d.iterations),
+                    drift_strength: get_f32(&st.args, "drift", d.drift_strength),
+                };
+                masks.insert(out_name, mask_snow_drift(&hf, cfg));
             }
             "mask_combine" => {
                 let a_name = st
@@ -1371,6 +1387,12 @@ pub fn inspect_pipeline(pipeline: &Pipeline, res_override: Option<usize>) -> Pip
             }
             "mask_watershed" => {
                 let n = st.args.get("out").cloned().unwrap_or_else(|| "basins".into());
+                if !masks_created.contains(&n) {
+                    masks_created.push(n);
+                }
+            }
+            "mask_snow_drift" => {
+                let n = st.args.get("out").cloned().unwrap_or_else(|| "snow_depth".into());
                 if !masks_created.contains(&n) {
                     masks_created.push(n);
                 }

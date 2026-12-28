@@ -20,3 +20,4 @@ pub mod render;
 pub mod tectonics;
 pub mod tiling;
 pub mod volumetric;
+pub mod wasm_api;

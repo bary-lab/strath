@@ -658,6 +658,211 @@ pub fn mask_watershed(hf: &HeightField, top_k: usize) -> MaskField {
     }
 }
 
+/// Configuration for mass-conserving physical snow avalanche & wind-drift redistribution.
+#[derive(Debug, Clone, Copy)]
+pub struct SnowDriftConfig {
+    /// Minimum elevation (m) above which snow accumulates.
+    pub snowline_m: f32,
+    /// Critical avalanche repose angle (degrees); steeper slopes shed snow into sheltered hollows.
+    pub max_slope_deg: f32,
+    /// Prevailing wind direction azimuth (degrees; `0` = blowing toward +X, `90` = toward +Z).
+    pub wind_azimuth_deg: f32,
+    /// Number of synchronous avalanche & wind-drift redistribution iterations.
+    pub iterations: u32,
+    /// Wind-drift leeward bias strength in `[0.0, 2.0]`.
+    pub drift_strength: f32,
+}
+
+impl Default for SnowDriftConfig {
+    fn default() -> Self {
+        Self {
+            snowline_m: 1200.0,
+            max_slope_deg: 38.0,
+            wind_azimuth_deg: 305.0,
+            iterations: 20,
+            drift_strength: 0.65,
+        }
+    }
+}
+
+/// Physical snowpack redistribution field with mass conservation audit telemetry.
+#[derive(Debug, Clone)]
+pub struct SnowDriftField {
+    pub width: usize,
+    pub height: usize,
+    /// Redistributed snowpack depth in meters per cell.
+    pub depth_m: Vec<f32>,
+    /// Total initial snow mass (sum of `depth_m` before avalanche/drift).
+    pub initial_mass: f64,
+    /// Total final snow mass (strictly conserved: `|final - initial| / initial < 1e-4`).
+    pub final_mass: f64,
+}
+
+/// Computes strictly mass-conserving gravity-driven snow avalanche & wind-drift redistribution.
+/// Snow initially accumulates above `cfg.snowline_m`, then slides off slopes steeper than
+/// `cfg.max_slope_deg` into concave basins and leeward wind-sheltered pockets along `cfg.wind_azimuth_deg`.
+pub fn compute_snow_drift(hf: &HeightField, cfg: SnowDriftConfig) -> SnowDriftField {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    if w < 3 || h < 3 {
+        return SnowDriftField {
+            width: w,
+            height: h,
+            depth_m: vec![0.0; n],
+            initial_mass: 0.0,
+            final_mass: 0.0,
+        };
+    }
+
+    let base_h = hf.combined_heights();
+    let cell_m = hf.cell_size_m().max(0.25);
+    let sea = hf.scale.sea_level_m;
+    let (_, max_h) = hf.elevation_range();
+    let span = (max_h - cfg.snowline_m).max(150.0);
+
+    // 1. Initial snow accumulation above snowline (zero over ocean/lakes)
+    let mut snow = vec![0.0f32; n];
+    for (i, dst) in snow.iter_mut().enumerate() {
+        let z = base_h[i];
+        if z <= sea || hf.lake[i] > 0.4 {
+            continue;
+        }
+        let ramp = smoothstep(cfg.snowline_m - 60.0, cfg.snowline_m + 140.0, z);
+        if ramp > 0.0 {
+            let elev_gain = ((z - cfg.snowline_m).max(0.0) / span).clamp(0.0, 1.5);
+            *dst = ramp * (1.2 + 2.4 * elev_gain);
+        }
+    }
+    let initial_mass: f64 = snow.iter().map(|&v| v as f64).sum();
+
+    let max_tan = cfg.max_slope_deg.clamp(12.0, 75.0).to_radians().tan();
+    let az = cfg.wind_azimuth_deg.to_radians();
+    let wind_x = az.cos();
+    let wind_z = az.sin();
+    let drift_s = cfg.drift_strength.clamp(0.0, 2.0);
+    let iters = cfg.iterations.clamp(1, 200);
+
+    const NB8: [(isize, isize, f32, f32, f32); 8] = [
+        (1, 0, 1.0, 1.0, 0.0),
+        (-1, 0, 1.0, -1.0, 0.0),
+        (0, 1, 1.0, 0.0, 1.0),
+        (0, -1, 1.0, 0.0, -1.0),
+        (1, 1, std::f32::consts::SQRT_2, 0.707_106_77, 0.707_106_77),
+        (-1, 1, std::f32::consts::SQRT_2, -0.707_106_77, 0.707_106_77),
+        (1, -1, std::f32::consts::SQRT_2, 0.707_106_77, -0.707_106_77),
+        (-1, -1, std::f32::consts::SQRT_2, -0.707_106_77, -0.707_106_77),
+    ];
+
+    let mut delta = vec![0.0f32; n];
+    for _ in 0..iters {
+        delta.fill(0.0);
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                let s_here = snow[i];
+                if s_here <= 1e-5 {
+                    continue;
+                }
+                let surf_i = base_h[i] + s_here;
+                let mut weights = [0.0f32; 8];
+                let mut targets = [usize::MAX; 8];
+                let mut sum_w = 0.0f32;
+                let mut max_excess = 0.0f32;
+                let mut wind_transfer = 0.0f32;
+
+                for (k, &(ox, oy, dist_cells, dx_u, dz_u)) in NB8.iter().enumerate() {
+                    let nx = x as isize + ox;
+                    let ny = y as isize + oy;
+                    if nx < 0 || nx >= w as isize || ny < 0 || ny >= h as isize {
+                        continue;
+                    }
+                    let ni = (ny as usize) * w + (nx as usize);
+                    targets[k] = ni;
+                    let surf_n = base_h[ni] + snow[ni];
+                    let dh = surf_i - surf_n;
+                    let talus_dh = max_tan * dist_cells * cell_m;
+                    let wind_align = (dx_u * wind_x + dz_u * wind_z).max(0.0);
+
+                    // 1) Gravity avalanche shedding when slope exceeds max_slope_deg
+                    let mut w_k = 0.0f32;
+                    if dh > talus_dh {
+                        let excess = dh - talus_dh;
+                        if excess > max_excess {
+                            max_excess = excess;
+                        }
+                        w_k += excess * (1.0 + 0.75 * drift_s * wind_align);
+                    }
+                    // 2) Wind-drift saltation into downwind sheltered/lower pockets
+                    if drift_s > 0.01 && wind_align > 0.25 && dh > -cell_m * 0.15 {
+                        let drift_w = wind_align * drift_s * 0.18 * (1.0 + (dh / cell_m).clamp(0.0, 2.0));
+                        w_k += drift_w;
+                        wind_transfer = wind_transfer.max(s_here * 0.08 * drift_s * wind_align);
+                    }
+                    if w_k > 0.0 {
+                        weights[k] = w_k;
+                        sum_w += w_k;
+                    }
+                }
+
+                if sum_w <= 1e-7 {
+                    continue;
+                }
+                let av_move = (max_excess * 0.45).min(s_here * 0.72);
+                let total_move = av_move.max(wind_transfer).min(s_here * 0.80);
+                if total_move <= 1e-6 {
+                    continue;
+                }
+
+                // Exact mass-conserving split: subtract `total_move` from cell `i`, add exact shares to neighbors
+                delta[i] -= total_move;
+                let inv_sum = total_move / sum_w;
+                for k in 0..8 {
+                    let ni = targets[k];
+                    if ni != usize::MAX && weights[k] > 0.0 {
+                        delta[ni] += weights[k] * inv_sum;
+                    }
+                }
+            }
+        }
+
+        for (s, &d) in snow.iter_mut().zip(delta.iter()) {
+            *s = (*s + d).max(0.0);
+        }
+    }
+
+    let final_mass: f64 = snow.iter().map(|&v| v as f64).sum();
+    SnowDriftField {
+        width: w,
+        height: h,
+        depth_m: snow,
+        initial_mass,
+        final_mass,
+    }
+}
+
+/// Procedural selector computing a normalized `[0.0, 1.0]` physical snowpack depth mask
+/// after mass-conserving avalanche shedding and wind-drift redistribution.
+pub fn mask_snow_drift(hf: &HeightField, cfg: SnowDriftConfig) -> MaskField {
+    let field = compute_snow_drift(hf, cfg);
+    let max_d = field
+        .depth_m
+        .iter()
+        .copied()
+        .fold(0.0f32, f32::max)
+        .max(1e-4);
+    let values = field
+        .depth_m
+        .iter()
+        .map(|&d| (d / max_d).clamp(0.0, 1.0))
+        .collect();
+    MaskField {
+        width: field.width,
+        height: field.height,
+        values,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -760,5 +965,70 @@ mod tests {
         let m = mask_insolation(&hf, 45.0);
         assert_eq!(m.len(), 64 * 64);
         assert!((m.values[46 * 64 + 32] - s_slope).abs() < 1e-6);
+    }
+
+    #[test]
+    fn snow_avalanche_and_wind_drift_conserve_mass_and_shed_cliffs_into_sheltered_valley() {
+        // High plateau (y < 20) -> sheer >58° cliff (y 20..28) -> sheltered concave valley (y >= 28),
+        // all well above snowline (500m) so every cell starts snow-covered.
+        let mut hf = HeightField::new(
+            64,
+            64,
+            WorldScale {
+                world_size_m: 1280.0, // cell_m = 20.3m
+                max_elevation_m: 2000.0,
+                sea_level_m: 0.0,
+                tileable: false,
+            },
+        );
+        for y in 0..64 {
+            let z = if y < 20 {
+                1600.0
+            } else if y < 28 {
+                // 320m drop over 8 cells (~162m) => ~63° steep cliff face
+                1600.0 - (y - 20) as f32 * 40.0
+            } else {
+                // Concave sheltered basin floor dipping slightly at y = 34
+                let dy = (y as f32 - 34.0).abs();
+                1240.0 + dy * 1.5
+            };
+            for x in 0..64 {
+                let i = hf.idx(x, y);
+                hf.bedrock[i] = z;
+            }
+        }
+
+        let cfg = SnowDriftConfig {
+            snowline_m: 500.0,
+            max_slope_deg: 36.0,
+            wind_azimuth_deg: 90.0, // wind blowing +Z (down the cliff into the valley)
+            iterations: 30,
+            drift_strength: 0.7,
+        };
+        let field = compute_snow_drift(&hf, cfg);
+        assert!(field.depth_m.iter().all(|v| v.is_finite() && *v >= 0.0));
+        assert!(field.initial_mass > 1000.0);
+
+        // 1. Strict snow mass conservation (< 1e-4 relative error)
+        let rel_err = ((field.final_mass - field.initial_mass) / field.initial_mass).abs();
+        assert!(
+            rel_err < 1e-4,
+            "snow drift violated mass conservation: init={:.3} final={:.3} rel_err={rel_err:.2e}",
+            field.initial_mass,
+            field.final_mass
+        );
+
+        // 2. Steep cliff face (y=23) sheds snow while sheltered foot-of-cliff basin (y=29..32) accumulates deeper drift
+        let cliff_snow = field.depth_m[23 * 64 + 32];
+        let valley_drift = field.depth_m[30 * 64 + 32];
+        assert!(
+            valley_drift > cliff_snow * 2.5,
+            "expected sheltered valley drift ({valley_drift:.2}m) >> steep cliff snow ({cliff_snow:.2}m)"
+        );
+
+        // 3. Normalized mask lies strictly in [0, 1]
+        let m = mask_snow_drift(&hf, cfg);
+        let (lo, hi) = m.range();
+        assert!(lo >= 0.0 && hi <= 1.0 && hi > 0.99);
     }
 }

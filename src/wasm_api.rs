@@ -1,0 +1,196 @@
+//! Zero-file-I/O pure in-memory public API designed for browser `wasm32-unknown-unknown`,
+//! embedded sandboxes, and headless Rust host integrations.
+//!
+//! Every function operates strictly on `&str` / `&[u8]` -> `Result<String | Vec<u8>, String>`
+//! with zero filesystem calls, zero `unsafe`, and zero panics on malformed user input.
+
+use crate::dsl::{execute_pipeline, inspect_pipeline, parse_dsl, preset_dsl};
+use crate::eval::{compute_terrain_diff, evaluate_terrain};
+use crate::gpu::ComputeBackend;
+use crate::io::mesh::{build_rtin_lod_mesh, encode_glb_textured};
+use crate::io::png::encode_rgb8_png;
+use crate::io::raster::{encode_albedo_png, encode_normal_map_png, encode_orm_png};
+use crate::json::escape_json_str;
+use crate::render::{AerialConfig, LightingPreset, render_aerial, render_volumetric};
+
+fn resolve_dsl_source(dsl_or_preset: &str, resolution: usize, seed: Option<u32>) -> Result<String, String> {
+    let trimmed = dsl_or_preset.trim();
+    if trimmed.is_empty() {
+        return Err("empty DSL or preset name".into());
+    }
+    if let Some(p) = preset_dsl(trimmed, resolution.clamp(32, 4096), seed) {
+        return Ok(p);
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Generates a terrain world purely in memory from a preset name or pipeline DSL, evaluates
+/// geomorphology & open-world playability, and returns a structured JSON report.
+pub fn generate_and_eval_json(
+    dsl_or_preset: &str,
+    resolution: usize,
+    seed: Option<u32>,
+) -> Result<String, String> {
+    let res = resolution.clamp(32, 4096);
+    let src = resolve_dsl_source(dsl_or_preset, res, seed)?;
+    let pipe = parse_dsl(&src)?;
+    let pkg = execute_pipeline(&pipe, ComputeBackend::Auto, Some(res))?;
+    let eval = evaluate_terrain(&pkg.field);
+    let (lo, hi) = pkg.field.elevation_range();
+    Ok(format!(
+        concat!(
+            "{{\n",
+            "  \"status\": \"ok\",\n",
+            "  \"resolution\": [{}, {}],\n",
+            "  \"theme\": \"{}\",\n",
+            "  \"backend\": \"{}\",\n",
+            "  \"used_gpu\": {},\n",
+            "  \"elevation_m\": [{:.2}, {:.2}],\n",
+            "  \"rivers\": {},\n",
+            "  \"waterfalls\": {},\n",
+            "  \"roads\": {},\n",
+            "  \"masks\": {},\n",
+            "  \"volumetric_features\": {},\n",
+            "  \"eval\": {}\n",
+            "}}"
+        ),
+        pkg.field.width,
+        pkg.field.height,
+        pkg.theme.name(),
+        escape_json_str(&pkg.backend_name),
+        pkg.used_gpu,
+        lo,
+        hi,
+        pkg.hydrology.rivers.len(),
+        pkg.hydrology.waterfalls.len(),
+        pkg.roads.len(),
+        pkg.masks.len(),
+        pkg.volumetric_features.len(),
+        eval.to_json()
+    ))
+}
+
+/// Instantly inspects a preset name or pipeline DSL without running simulation, returning JSON
+/// diagnostics (GPU fusion batches, mask graph dependencies, token count, estimated RAM/VRAM).
+pub fn inspect_dsl_json(dsl_or_preset: &str, resolution: Option<usize>) -> Result<String, String> {
+    let base_res = resolution.unwrap_or(512).clamp(32, 4096);
+    let src = resolve_dsl_source(dsl_or_preset, base_res, None)?;
+    let pipe = parse_dsl(&src)?;
+    Ok(inspect_pipeline(&pipe, resolution).to_json())
+}
+
+/// Runs two terrain DSL pipelines purely in memory and computes exact civil-engineering Cut/Fill
+/// earthwork volumes (m³), elevation deltas, walkability delta, and score delta as JSON.
+pub fn diff_dsl_json(before_dsl: &str, after_dsl: &str, resolution: usize) -> Result<String, String> {
+    let res = resolution.clamp(32, 4096);
+    let src_a = resolve_dsl_source(before_dsl, res, None)?;
+    let src_b = resolve_dsl_source(after_dsl, res, None)?;
+    let pipe_a = parse_dsl(&src_a)?;
+    let pipe_b = parse_dsl(&src_b)?;
+    let pkg_a = execute_pipeline(&pipe_a, ComputeBackend::Auto, Some(res))?;
+    let pkg_b = execute_pipeline(&pipe_b, ComputeBackend::Auto, Some(res))?;
+    let diff = compute_terrain_diff(&pkg_a.field, &pkg_b.field)?;
+    Ok(diff.to_json())
+}
+
+/// Generates a terrain world in memory and renders a 3D aerial preview (automatically using
+/// 3D volumetric SDF sphere-tracing when overhangs/arches/caves are present), returning raw PNG bytes.
+pub fn render_aerial_png_bytes(
+    dsl_or_preset: &str,
+    resolution: usize,
+    width: usize,
+    height: usize,
+    lighting: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let res = resolution.clamp(32, 4096);
+    let rw = width.clamp(64, 2560);
+    let rh = height.clamp(64, 1440);
+    let src = resolve_dsl_source(dsl_or_preset, res, None)?;
+    let pipe = parse_dsl(&src)?;
+    let pkg = execute_pipeline(&pipe, ComputeBackend::Auto, Some(res))?;
+
+    let mut acfg = AerialConfig::for_theme(pkg.theme, rw, rh);
+    if let Some(raw_l) = lighting {
+        let preset = LightingPreset::from_name(raw_l).ok_or_else(|| {
+            format!(
+                "unknown lighting preset `{raw_l}` (expected: golden_hour, noon, alpenglow, overcast)"
+            )
+        })?;
+        acfg.apply_lighting_preset(preset);
+    }
+
+    let rgb = if !pkg.volumetric_features.is_empty() {
+        render_volumetric(&pkg.field, &pkg.biomes, &pkg.volumetric_features, acfg)
+    } else {
+        render_aerial(&pkg.field, &pkg.biomes, acfg)
+    };
+    Ok(encode_rgb8_png(rw, rh, &rgb))
+}
+
+/// Generates a terrain world in memory, builds a watertight RTIN LOD0 mesh, bakes PBR Albedo,
+/// Tangent-Space Normal, and ORM PNGs, and returns a self-contained binary glTF 2.0 `.glb` buffer.
+pub fn export_textured_glb_bytes(
+    dsl_or_preset: &str,
+    resolution: usize,
+    lod_error_m: f32,
+) -> Result<Vec<u8>, String> {
+    if !lod_error_m.is_finite() || lod_error_m <= 0.0 {
+        return Err("`lod_error_m` must be finite and > 0".into());
+    }
+    let res = resolution.clamp(32, 4096);
+    let src = resolve_dsl_source(dsl_or_preset, res, None)?;
+    let pipe = parse_dsl(&src)?;
+    let pkg = execute_pipeline(&pipe, ComputeBackend::Auto, Some(res))?;
+
+    let mesh = build_rtin_lod_mesh(&pkg.field, lod_error_m, 513);
+    mesh.verify_watertight()?;
+    let albedo = encode_albedo_png(&pkg.field, &pkg.biomes);
+    let normal = encode_normal_map_png(&pkg.field);
+    let orm = encode_orm_png(&pkg.field, &pkg.biomes);
+    Ok(encode_glb_textured(&mesh, &albedo, &normal, &orm))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::json::{JsonVal, parse_json};
+
+    #[test]
+    fn wasm_in_memory_apis_generate_inspect_diff_render_and_export_glb() {
+        let insp = inspect_dsl_json("alpine", Some(256)).unwrap();
+        let ip = parse_json(&insp).unwrap();
+        assert_eq!(ip.get("gpu_erosion_ops").and_then(JsonVal::as_f64), Some(5.0));
+
+        let generated = generate_and_eval_json("alpine", 64, Some(42)).unwrap();
+        let gp = parse_json(&generated).unwrap();
+        assert_eq!(gp.get("status").and_then(JsonVal::as_str), Some("ok"));
+        assert!(gp.get("eval").and_then(|e| e.get("score")).is_some());
+
+        let dsl_a = "world res=64 size=1024 max_h=800 sea=0 | ridged freq=1.6 oct=4 amp=500 mode=replace | hydro fill_lakes=false";
+        let dsl_b = "world res=64 size=1024 max_h=800 sea=0 | ridged freq=1.6 oct=4 amp=500 mode=replace | stamp_plateau cx=0.5 cy=0.5 radius=160 falloff=60 elev=350 | hydro fill_lakes=false";
+        let diff = diff_dsl_json(dsl_a, dsl_b, 64).unwrap();
+        let dp = parse_json(&diff).unwrap();
+        let total_work = dp.get("cut_volume_m3").and_then(JsonVal::as_f64).unwrap_or(0.0)
+            + dp.get("fill_volume_m3").and_then(JsonVal::as_f64).unwrap_or(0.0);
+        assert!(total_work > 1000.0);
+
+        let png = render_aerial_png_bytes(dsl_a, 64, 128, 72, Some("alpenglow")).unwrap();
+        assert_eq!(&png[0..8], b"\x89PNG\r\n\x1a\n");
+        assert!(png.len() > 256);
+
+        let glb = export_textured_glb_bytes(dsl_a, 64, 8.0).unwrap();
+        assert_eq!(&glb[0..4], b"glTF");
+        assert!(glb.len() > 1024);
+    }
+
+    #[test]
+    fn wasm_apis_reject_malformed_inputs_without_panicking() {
+        assert!(generate_and_eval_json("", 64, None).is_err());
+        assert!(generate_and_eval_json("world res=64 | unknown_op foo=1", 64, None).is_err());
+        assert!(inspect_dsl_json("   ", None).is_err());
+        assert!(diff_dsl_json("world res=64 | bad_op", "alpine", 64).is_err());
+        assert!(render_aerial_png_bytes("alpine", 64, 96, 64, Some("neon_disco")).is_err());
+        assert!(export_textured_glb_bytes("alpine", 64, 0.0).is_err());
+        assert!(export_textured_glb_bytes("alpine", 64, f32::NAN).is_err());
+    }
+}

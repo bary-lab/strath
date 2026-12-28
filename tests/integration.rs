@@ -929,3 +929,41 @@ world res=64 size=2048 max_h=1200 sea=0 seed=54
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v355_snow_drift_dsl_mask_and_wasm_in_memory_pipeline() {
+    use strath::wasm_api::{
+        diff_dsl_json, export_textured_glb_bytes, generate_and_eval_json, inspect_dsl_json,
+        render_aerial_png_bytes,
+    };
+
+    let dsl = "\
+world res=64 size=2048 max_h=2200 sea=0 seed=55
+| ridged freq=1.6 oct=5 sharp=2.2 amp=1900 mode=replace
+| mask_snow_drift snowline=950 max_slope=38 azimuth=305 iters=20 out=snow_depth
+| hydro fill_lakes=false
+| biome theme=alpine
+| scatter min_dist=32 max=1500 mask=!snow_depth
+";
+    let insp = inspect_dsl_json(dsl, None).unwrap();
+    assert!(insp.contains("\"snow_depth\""));
+
+    let generated = generate_and_eval_json(dsl, 64, None).unwrap();
+    let parsed = parse_json(&generated).unwrap();
+    assert_eq!(parsed.get("status").and_then(|v| v.as_str()), Some("ok"));
+    assert_eq!(parsed.get("masks").and_then(|v| v.as_f64()), Some(1.0));
+
+    let png = render_aerial_png_bytes(dsl, 64, 128, 72, Some("golden_hour")).unwrap();
+    assert_eq!(&png[0..8], b"\x89PNG\r\n\x1a\n");
+
+    let glb = export_textured_glb_bytes(dsl, 64, 8.0).unwrap();
+    assert_eq!(&glb[0..4], b"glTF");
+
+    let diff = diff_dsl_json(
+        "world res=64 size=2048 max_h=2200 sea=0 | ridged freq=1.6 oct=4 amp=1500 mode=replace | hydro fill_lakes=false",
+        dsl,
+        64,
+    )
+    .unwrap();
+    assert!(diff.contains("\"cut_volume_m3\""));
+}

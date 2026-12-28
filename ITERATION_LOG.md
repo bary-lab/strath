@@ -370,3 +370,15 @@
   - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
   - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**84/84**（69 单元测试 + 15 集成测试）全绿。
   - 双档 `release-lite` 体积：`lite` = **767.4 KiB (`785,808 B`, `<= 840 KB`)**、`full` = **2.21 MiB (`2,321,344 B`, `<= 2.56 MiB`)**。
+
+## `v3.5.5` — 浏览器 WASM 零文件 I/O 内存 API (`src/wasm_api.rs`) 与物理雪崩风雪堆积 (`mask_snow_drift`)
+- **浏览器 WASM 纯内存公共 API ([`src/wasm_api.rs`](./src/wasm_api.rs), [`src/lib.rs`](./src/lib.rs))**：
+  - 零文件 I/O、零 `unsafe`、零 Panic，暴露 5 个端到端内存接口：`generate_and_eval_json`、`inspect_dsl_json`、`diff_dsl_json`、`render_aerial_png_bytes` 与 `export_textured_glb_bytes`，在原生与 `wasm32-unknown-unknown --no-default-features` 下均零警告编译，并附畸形 DSL 零 Panic 单元测试。
+- **物理质量守恒雪崩与风雪堆积重分布 ([`src/mask.rs`](./src/mask.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs))**：
+  - 新增 `compute_snow_drift` 与 DSL 第 44 个算子 `mask_snow_drift(snowline=..., max_slope=38, azimuth=305, iters=20, out=snow_depth)`：在雪线以上生成初始积雪，按同步双缓冲质量守恒算法将超安息角陡崖积雪崩滑至背阴凹谷与下风向背风槽，相对质量守恒误差 `< 1e-4`。
+  - 新增高崖-庇护凹谷单元测试严格验证质量守恒、陡崖滑雪与谷底厚雪堆积及零 NaN/Inf。
+- **全栈三目标验证、安全审计与体积核验**：
+  - `#![forbid(unsafe_code)]`：`0` `unsafe`、`0` 生产 `.unwrap()/.expect()`。
+  - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
+  - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**88/88**（72 单元测试 + 16 集成测试）全绿。
+  - 双档 `release-lite` 体积：`lite` = **767.4 KiB (`785,808 B`, `<= 855 KB`)**、`full` = **2.21 MiB (`2,321,360 B`, `<= 2.58 MiB`)**。

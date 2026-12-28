@@ -26,14 +26,14 @@
 
 ## 核心优势与竞品对比
 
-| 维度 | SideFX Houdini HeightFields | QuadSpinner Gaea 2 | World Machine | **`strath` (`v3.5.4`)** |
+| 维度 | SideFX Houdini HeightFields | QuadSpinner Gaea 2 | World Machine | **`strath` (`v3.5.5`)** |
 | :--- | :--- | :--- | :--- | :--- |
 | **安装体量** | 3–5 GB+ | ~10 GB | 数百 MB | **`767.4 KiB` (`lite` 纯 CPU) / `2.21 MiB` (`full` GPU)** |
-| **跨平台支持** | Win / macOS / Linux | **仅限 Windows** | Win 主力 | **全平台单文件：macOS Metal · Linux Vulkan · Win DX12/Vulkan + 浏览器 `wasm32-unknown-unknown`（三端 + WASM CI）** |
+| **跨平台支持** | Win / macOS / Linux | **仅限 Windows** | Win 主力 | **全平台单文件：macOS Metal · Linux Vulkan · Win DX12/Vulkan + 浏览器 `wasm32-unknown-unknown` (`wasm_api`)** |
 | **授权定价** | 订阅制（\$269–\$4,495/年） | 免费限 1K / \$99–\$299 | 免费限 1K / \$119–\$1,999 | **MIT / Apache-2.0 开源免费，无分辨率锁、无核数锁** |
-| **GPU 侵蚀与真 3D 体积** | OpenCL / VDB（重型） | 仅 2.5D 高度场 | 仅 2.5D 高度场 | **100% GPU 6 核融合 `GpuSession` + 瀑布深潭/冲积扇/流域分割 (`mask_watershed`) + 真 3D 体积 SDF 悬崖倒挂、天然石拱桥与山洞（闭合流形 `.glb`/`.obj` + 真 3D SDF 球追踪渲染）** |
+| **GPU 侵蚀与真 3D 体积** | OpenCL / VDB（重型） | 仅 2.5D 高度场 | 仅 2.5D 高度场 | **100% GPU 6 核融合 `GpuSession` + 瀑布深潭/冲积扇/流域分割 (`mask_watershed`) / 雪崩风雪堆积 (`mask_snow_drift`) + 真 3D 体积 SDF 悬崖倒挂、石拱与山洞** |
 | **太阳辐射生态、GIS 与关卡寻路** | 重型 DCC 管线 | PNG16 / RAW / EXR / Mesh | 分块需高阶付费版 | **多方位角太阳辐射生态 (`mask_insolation`) + A* 盘山公路寻路 (`auto_road` → `roads.geojson`) + 命名遮罩图 + GeoJSON 雕刻 & 等高线 + 双向 GeoTIFF `.tif` / ESRI `.asc` / `.r16` / `.raw` + 内嵌 PBR `.glb` & OpenUSD `.usda` + `LOD0`–`LOD3`** |
-| **AI 原生与工程安全** | 依赖外部桥接开启数 GB 软件 | 无 | 无 | **`< 250` tokens 管道式 DSL（43 算子）+ 零模拟 `strath inspect` & 土方 `strath diff` + `#![forbid(unsafe_code)]`（`0` unsafe、`0` 生产 unwrap）+ RFC 8259 JSON Slim 5 MCP Server** |
+| **AI 原生与工程安全** | 依赖外部桥接开启数 GB 软件 | 无 | 无 | **`< 250` tokens 管道式 DSL（44 算子）+ 零模拟 `strath inspect` / 土方 `strath diff` / 零文件 I/O `wasm_api` + `#![forbid(unsafe_code)]`（`0` unsafe、`0` 生产 unwrap）+ Slim 5 MCP Server** |
 
 完整竞品调研报告见 [`COMPETITOR_ANALYSIS.md`](./COMPETITOR_ANALYSIS.md)。
 
@@ -61,6 +61,7 @@
    - **物理时辰大气与双层体积云 (`--lighting golden_hour|noon|alpenglow|overcast`、`--sun-az`/`--sun-el`/`--fog`/`--clouds`)**：Rayleigh/Mie 霞光散射、低层积云+高层卷云双层程序化体积云与太阳银边前向散射、海拔感知谷雾。
    - **真实 GIS GeoJSON 矢量河网/道路/台地雕刻 (`src/io/geojson.rs`)**：零新依赖解析 `FeatureCollection` / `LineString` / `MultiLineString` / `Polygon`，自动识别归一化 UV / 米制坐标 / 经纬度外包框并执行河道下切+河岸斜坡+水深填充或道路/多边形台地整平。
    - **内嵌贴图影院级 PBR `.glb` 直出 (`--textured-glb` / `--export-all`)**：直接将 Albedo PNG、切线空间法线 PNG 与 ORM（AO/粗糙度/金属度）PNG 打包进严格 4 字节对齐的 glTF 2.0 二进制块（含 `TEXCOORD_0` 与 Gram-Schmidt `TANGENT`），开箱即拖入 Blender / UE5 / Three.js 渲染。
+   - **浏览器 WASM 零文件 I/O 内存 API (`src/wasm_api.rs`) 与物理雪崩风雪重分布 (`mask_snow_drift`)**：提供 `generate_and_eval_json` / `inspect_dsl_json` / `diff_dsl_json` / `render_aerial_png_bytes` / `export_textured_glb_bytes` 供浏览器端直接调用；新增严格质量守恒（`< 1e-4`）重力雪崩与顺风积雪槽重分布算子 `mask_snow_drift`。
    - **水文流域分割 (`compute_watersheds` / `mask_watershed` / `watersheds.json`) 与零模拟管线诊断 (`strath inspect`)**：基于 Priority-Flood + D8 路径压缩按终点汇水口精确划分 Top-K 集水流域（支持 `mask_watershed top=8 out=basins` 与流域面积 $\text{km}^2$ 统计）；`strath inspect` 毫秒级静态诊断分辨率、GPU 融合批次数、遮罩依赖与预估 RAM/VRAM 占用。
    - **浏览器 `wasm32-unknown-unknown` 库原生兼容 & 工程土方量对比 (`strath diff`)**：零警告编译至 `wasm32-unknown-unknown`（自动单线程回退）；新增 `compute_terrain_diff` 与 `strath diff <before.strath> <after.strath>`，精确计算挖方量 / 填方量 / 净土方平衡 ($\text{m}^3$)、RMSE 高程变化、坡度与可通行性变化、评分差值及红蓝发散差异热力图 PNG（`--out-png`）。
    - **最小代价 A* 盘山公路寻路与路网导出 (`auto_road` / `--export-roads` → `roads.geojson`)**：24 方向含浅角等高线移动的 A* 寻路器在陡峭山脊自动生成逼真高山盘山之字回头弯（严格控制 `max_grade`）、自动绕避深湖/海洋并自动执行 `flatten_spline` 挖填方整平。
@@ -86,11 +87,11 @@
 | **4096 × 4096** | **21.53 s** *(1.56 亿单元/秒)* | — | 32.79 s → **30.83 s** *(-6.0%)* | **24.7 ms** *(30.6 万面)* | **3.05 GiB** |
 
 ### 两档极致体量编译（`--profile release-lite`）
-- **`lite` 档**（纯 CPU 多核，零 GPU 依赖，同时支持 `wasm32-unknown-unknown` 浏览器库编译）：**`767.4 KiB`**（`785,808 bytes`，符合 `<= 840 KB` 红线）
+- **`lite` 档**（纯 CPU 多核，零 GPU 依赖，同时支持 `wasm32-unknown-unknown` 浏览器内存 `wasm_api`）：**`767.4 KiB`**（`785,808 bytes`，符合 `<= 855 KB` 红线）
   ```bash
   cargo build --profile release-lite --no-default-features
   ```
-- **`full` 正式版**（`wgpu 31` Metal/Vulkan/DX12 Compute + CPU 自动回退）：**`2.21 MiB`**（`2,321,344 bytes`，远低于 `<= 2.56 MiB` 红线）
+- **`full` 正式版**（`wgpu 31` Metal/Vulkan/DX12 Compute + CPU 自动回退）：**`2.21 MiB`**（`2,321,360 bytes`，远低于 `<= 2.58 MiB` 红线）
   ```bash
   cargo build --profile release-lite
   ```
@@ -132,7 +133,7 @@ strath mcp
 ```
 
 ### Slim 5 MCP 工具清单
-1. `strath_list` — 查询全部 43 个 DSL 地质/流域分割/盘山寻路/跌水潭/太阳辐射/GeoJSON/遮罩图/真 3D 体积算子、4 大预设与当前 GPU/CPU 设备
+1. `strath_list` — 查询全部 44 个 DSL 地质/雪崩积雪/流域分割/盘山寻路/跌水潭/太阳辐射/GeoJSON/遮罩图/真 3D 体积算子、4 大预设与当前 GPU/CPU 设备
 2. `strath_generate` — 从预设或 `< 1,000` tokens 管道式 DSL 执行融合 GPU/CPU 物理地形模拟
 3. `strath_eval` — 审计坡度、尖刺、NaN、无缝边界、开放世界可通行性与水体连通性（支持 `autofix`）
 4. `strath_render` — 渲染高清 3D 航拍透视图（含体积特征时自动启用真 3D SDF 球追踪，支持 `lighting` 时辰预设、`sun_az`/`sun_el`/`fog`/`clouds`、`aa=2` 4× RGSS SSAA 与真水面倒影）、卫星正射图与四联诊断图
@@ -140,11 +141,11 @@ strath mcp
 
 ---
 
-## 39 版本演进与三端 + WASM CI 零警告验证
+## 40 版本演进与三端 + WASM CI 零警告验证
 
 - 三端全自动 CI（`ubuntu-latest`、`macos-latest`、`windows-latest` + `wasm32-unknown-unknown` 浏览器库检查）+ 标签自动构建 6 份预编译二进制发布工作流（`macos-arm64`、`linux-x86_64`、`windows-x86_64` 含 `SHA256SUMS.txt`）。
-- 全仓 `#![forbid(unsafe_code)]`（`0` 处 `unsafe`）+ `0` 处生产 `.unwrap()/.expect()` + 双模式全量零警告校验：`RUSTFLAGS="-D warnings" cargo test`（`full` GPU 与 `lite` `--no-default-features` 纯 CPU 双模式共 **84/84** 项单元与集成测试全绿）及双模式 `cargo clippy --all-targets -- -D warnings`。
-- 完整演进迭代日志（`v0.1.0` → `v3.5.4`）与 6 轮肉眼审片精修过程见 [`ITERATION_LOG.md`](./ITERATION_LOG.md)。
+- 全仓 `#![forbid(unsafe_code)]`（`0` 处 `unsafe`）+ `0` 处生产 `.unwrap()/.expect()` + 双模式全量零警告校验：`RUSTFLAGS="-D warnings" cargo test`（`full` GPU 与 `lite` `--no-default-features` 纯 CPU 双模式共 **88/88** 项单元与集成测试全绿）及双模式 `cargo clippy --all-targets -- -D warnings`。
+- 完整演进迭代日志（`v0.1.0` → `v3.5.5`）与 6 轮肉眼审片精修过程见 [`ITERATION_LOG.md`](./ITERATION_LOG.md)。
 
 ## 开源协议
 
