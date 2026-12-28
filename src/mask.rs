@@ -2581,6 +2581,173 @@ pub fn mask_tpi(hf: &HeightField, cfg: TpiConfig) -> (MaskField, TpiField) {
     (mask, field)
 }
 
+/// Configuration for Rothermel (1972) slope-wind coupled wildfire spread hazard (`mask_wildfire`).
+#[derive(Debug, Clone, Copy)]
+pub struct WildfireConfig {
+    /// Meteorological direction wind is blowing **FROM** in degrees:
+    /// `0°` = North (`-Z`), `90°` = East (`+X`), `180°` = South (`+Z`), `270°` = West (`-X`).
+    pub azimuth_deg: f32,
+    /// Mid-flame / 10 m wind speed $U$ in m/s (`>= 0`, default `15.0`).
+    pub wind_speed_ms: f32,
+    /// Fuel dryness factor in `[0.05, 1.0]` (`1.0` = bone-dry chaparral/timber; default `0.7`).
+    pub dryness: f32,
+}
+
+impl Default for WildfireConfig {
+    fn default() -> Self {
+        Self {
+            azimuth_deg: 270.0,
+            wind_speed_ms: 15.0,
+            dryness: 0.7,
+        }
+    }
+}
+
+/// Rothermel (1972) slope-wind coupled wildfire spread hazard field & summary statistics.
+#[derive(Debug, Clone)]
+pub struct WildfireField {
+    pub width: usize,
+    pub height: usize,
+    /// Normalized `[0.0, 1.0]` wildfire spread risk per cell (`0.0` on water).
+    pub hazard: Vec<f32>,
+    /// Raw Rothermel dimensionless spread-rate multiplier per cell.
+    pub ros_index: Vec<f32>,
+    /// Spatial mean wildfire hazard across land cells in `[0.0, 1.0]`.
+    pub mean_hazard: f32,
+    /// Percentage of land cells at high wildfire risk (`hazard >= 0.60`).
+    pub high_risk_pct: f32,
+    /// Percentage of land cells at extreme wildfire risk (`hazard >= 0.80`).
+    pub extreme_risk_pct: f32,
+}
+
+/// Computes Rothermel (1972) physical slope-wind coupled wildfire spread hazard combining
+/// the slope preheating term ($\phi_s \propto \tan^2\beta$), upslope wind-alignment coupling
+/// ($\phi_w \propto U^{1.5}\max(0, \cos\Delta\theta)$), and local fuel dryness/exposure.
+pub fn compute_wildfire_risk(hf: &HeightField, cfg: WildfireConfig) -> WildfireField {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    if w < 2 || h < 2 {
+        return WildfireField {
+            width: w,
+            height: h,
+            hazard: vec![0.0; n],
+            ros_index: vec![0.0; n],
+            mean_hazard: 0.0,
+            high_risk_pct: 0.0,
+            extreme_risk_pct: 0.0,
+        };
+    }
+
+    let sea = hf.scale.sea_level_m;
+    let (lo_h, hi_h) = hf.elevation_range();
+    let h_span = (hi_h - lo_h).max(1.0);
+    let dryness = cfg.dryness.clamp(0.05, 1.0);
+    let u_ms = cfg.wind_speed_ms.clamp(0.0, 60.0);
+    let phi_w_mag = 0.045 * u_ms.powf(1.5);
+
+    // Wind travel vector `w_to` (direction fire is pushed TOWARD, opposite to meteorological wind-FROM):
+    // Wind-FROM = (sin(az), -cos(az)) => Wind-TO = (-sin(az), +cos(az))
+    // e.g. West wind (az=270°) pushes fire toward +X East (1, 0).
+    let az_rad = cfg.azimuth_deg.to_radians();
+    let w_to_x = -az_rad.sin();
+    let w_to_y = az_rad.cos();
+
+    let cell_m = hf.cell_size_m().max(0.25);
+    let heights = hf.combined_heights();
+    let mut pairs = vec![[0.0f32; 2]; n];
+
+    par_for_each_row_mut(&mut pairs, w, |y, row| {
+        let y0 = y.saturating_sub(1);
+        let y1 = (y + 1).min(h - 1);
+        let dy_m = ((y1 - y0).max(1) as f32) * cell_m;
+        for (x, dst) in row.iter_mut().enumerate() {
+            let i = y * w + x;
+            let z = heights[i];
+            if !z.is_finite() || z <= sea || hf.lake[i] > 0.25 || hf.river_depth[i] > 0.35 {
+                *dst = [0.0, 0.0];
+                continue;
+            }
+            let x0 = x.saturating_sub(1);
+            let x1 = (x + 1).min(w - 1);
+            let dx_m = ((x1 - x0).max(1) as f32) * cell_m;
+            // Local uphill terrain gradient vector (dh/dx, dh/dy)
+            let gx = (heights[y * w + x1] - heights[y * w + x0]) / dx_m;
+            let gy = (heights[y1 * w + x] - heights[y0 * w + x]) / dy_m;
+            let tan_b = gx.hypot(gy);
+
+            // 1. Rothermel (1972) slope preheating term: phi_s ~ tan^2(beta)
+            let phi_s = 4.2 * (tan_b * tan_b).min(3.5);
+
+            // 2. Upslope wind-alignment coupling: max(0, cos(delta_theta)) between wind push and uphill grad
+            let (upslope_align, wind_align_w) = if tan_b > 0.015 {
+                let cos_dt = (w_to_x * gx + w_to_y * gy) / tan_b;
+                let pos_cos = cos_dt.max(0.0);
+                // Upslope windward runs ignite rapidly; leeward downslope backing fires are sheltered
+                (pos_cos, 0.12 + 0.88 * pos_cos)
+            } else {
+                (0.0, 0.35)
+            };
+            let phi_w = phi_w_mag * wind_align_w * (1.0 + 1.6 * tan_b.min(1.2) * upslope_align);
+
+            // 3. Dryness & upper-slope exposure modulation
+            let elev_norm = ((z - lo_h) / h_span).clamp(0.0, 1.0);
+            let dry_mod = dryness * (0.85 + 0.15 * elev_norm);
+
+            let ros = dry_mod * (1.0 + phi_s + phi_w);
+            // Smooth strictly monotonic rational normalization to [0, 1]
+            let haz = (ros / (ros + 2.8)).clamp(0.0, 1.0);
+            *dst = [haz, ros];
+        }
+    });
+
+    let mut hazard = Vec::with_capacity(n);
+    let mut ros_index = Vec::with_capacity(n);
+    let mut haz_sum = 0.0f64;
+    let mut land_cells = 0usize;
+    let mut high_cells = 0usize;
+    let mut extreme_cells = 0usize;
+
+    for (i, [haz, ros]) in pairs.into_iter().enumerate() {
+        hazard.push(haz);
+        ros_index.push(ros);
+        let z = heights[i];
+        if z.is_finite() && z > sea && hf.lake[i] <= 0.25 && hf.river_depth[i] <= 0.35 {
+            land_cells += 1;
+            haz_sum += haz as f64;
+            if haz >= 0.60 {
+                high_cells += 1;
+            }
+            if haz >= 0.80 {
+                extreme_cells += 1;
+            }
+        }
+    }
+
+    let denom = land_cells.max(1) as f32;
+    WildfireField {
+        width: w,
+        height: h,
+        hazard,
+        ros_index,
+        mean_hazard: (haz_sum / land_cells.max(1) as f64) as f32,
+        high_risk_pct: (high_cells as f32 * 100.0) / denom,
+        extreme_risk_pct: (extreme_cells as f32 * 100.0) / denom,
+    }
+}
+
+/// Procedural selector computing a normalized `[0.0, 1.0]` Rothermel (1972) slope-wind coupled
+/// wildfire spread risk mask plus full `WildfireField` hazard statistics.
+pub fn mask_wildfire(hf: &HeightField, cfg: WildfireConfig) -> (MaskField, WildfireField) {
+    let field = compute_wildfire_risk(hf, cfg);
+    let mask = MaskField {
+        width: field.width,
+        height: field.height,
+        values: field.hazard.clone(),
+    };
+    (mask, field)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3394,5 +3561,79 @@ mod tests {
             },
         );
         assert!(m_v.values[32 * 65 + 46] > 0.8 && m_v.values[32 * 65 + 20] < 0.01);
+    }
+
+    #[test]
+    fn rothermel_wildfire_couples_slope_wind_monotonically_and_mirrors_on_wind_reversal() {
+        // Symmetric North-South ridge along x = 32 (flanks at ~31° slope) + flat apron at x <= 6 & x >= 58
+        let scale = WorldScale {
+            world_size_m: 1280.0, // 65x65 => cell_m = 20m
+            max_elevation_m: 1000.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let mut ridge = HeightField::new(65, 65, scale);
+        for y in 0..65 {
+            for x in 0..65 {
+                let d_m = (x as f32 - 32.0).abs() * 20.0;
+                let i = ridge.idx(x, y);
+                ridge.bedrock[i] = (450.0 - 0.60 * d_m).max(150.0);
+            }
+        }
+
+        // 1. West wind (azimuth = 270°, pushing fire East +X upslope on West flank x=24, downslope on East flank x=40)
+        let wf15 = compute_wildfire_risk(
+            &ridge,
+            WildfireConfig {
+                azimuth_deg: 270.0,
+                wind_speed_ms: 15.0,
+                dryness: 0.7,
+            },
+        );
+        let west_up = wf15.hazard[32 * 65 + 24];
+        let east_down = wf15.hazard[32 * 65 + 40];
+        let flat_apron = wf15.hazard[32 * 65 + 3];
+        assert!(
+            west_up > east_down + 0.15 && west_up > flat_apron + 0.25,
+            "wind-driven upslope ({west_up:.3}) must greatly exceed leeward ({east_down:.3}) & flat ({flat_apron:.3})"
+        );
+
+        // 2. Increasing wind_speed strictly increases upslope wildfire hazard monotonically
+        let wf5 = compute_wildfire_risk(
+            &ridge,
+            WildfireConfig {
+                azimuth_deg: 270.0,
+                wind_speed_ms: 5.0,
+                dryness: 0.7,
+            },
+        );
+        let wf25 = compute_wildfire_risk(
+            &ridge,
+            WildfireConfig {
+                azimuth_deg: 270.0,
+                wind_speed_ms: 25.0,
+                dryness: 0.7,
+            },
+        );
+        assert!(
+            wf5.hazard[32 * 65 + 24] < wf15.hazard[32 * 65 + 24]
+                && wf15.hazard[32 * 65 + 24] < wf25.hazard[32 * 65 + 24],
+            "upslope wildfire risk must increase strictly monotonically with wind speed"
+        );
+
+        // 3. Reversing wind to East wind (azimuth = 90°) mirrors wildfire hazard identically
+        let ef15 = compute_wildfire_risk(
+            &ridge,
+            WildfireConfig {
+                azimuth_deg: 90.0,
+                wind_speed_ms: 15.0,
+                dryness: 0.7,
+            },
+        );
+        assert!((ef15.hazard[32 * 65 + 40] - west_up).abs() < 1e-4);
+        assert!((ef15.hazard[32 * 65 + 24] - east_down).abs() < 1e-4);
+
+        let (m, _) = mask_wildfire(&ridge, WildfireConfig::default());
+        assert!(m.values.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
     }
 }

@@ -75,6 +75,13 @@ pub fn generate_and_eval_json(
         ),
         None => "null".to_string(),
     };
+    let wildfire_json = match &pkg.wildfire {
+        Some(wf) => format!(
+            "{{\"mean_hazard\":{:.3},\"high_risk_pct\":{:.2},\"extreme_risk_pct\":{:.2}}}",
+            wf.mean_hazard, wf.high_risk_pct, wf.extreme_risk_pct
+        ),
+        None => "null".to_string(),
+    };
     let pads_json: Vec<String> = pkg
         .graded_pads
         .iter()
@@ -137,6 +144,7 @@ pub fn generate_and_eval_json(
             "  \"insolation\": {},\n",
             "  \"wind_exposure\": {},\n",
             "  \"tpi\": {},\n",
+            "  \"wildfire\": {},\n",
             "  \"eval\": {}\n",
             "}}"
         ),
@@ -160,6 +168,7 @@ pub fn generate_and_eval_json(
         insol_json,
         wind_json,
         tpi_json,
+        wildfire_json,
         eval.to_json()
     ))
 }
@@ -448,5 +457,26 @@ world res=64 size=1280 max_h=800 sea=0 seed=64
             .expect("pcg_scatter telemetry must exist");
         assert!(pcg.get("count").and_then(JsonVal::as_f64).unwrap_or(0.0) >= 20.0);
         assert!(pcg.get("density_per_km2").and_then(JsonVal::as_f64).unwrap_or(0.0) > 10.0);
+    }
+
+    #[test]
+    fn wasm_api_supports_stratovolcano_and_rothermel_wildfire() {
+        let dsl = "\
+world res=64 size=3200 max_h=2000 sea=0 seed=65
+| volcano x=0.5 y=0.5 radius=1200 height=1600 caldera_ratio=0.22 caldera_depth=350 gullies=16 seed=65
+| mask_flood mode=lake out=crater_lake
+| mask_wildfire azimuth=270 wind_speed=15 dryness=0.75 out=fire_mask
+| hydro fill_lakes=false
+| biome theme=volcanic
+";
+        let out = generate_and_eval_json(dsl, 64, None).unwrap();
+        let parsed = parse_json(&out).unwrap();
+        let fl = parsed.get("flood").expect("crater lake flood telemetry must exist");
+        assert!(fl.get("total_volume_m3").and_then(JsonVal::as_f64).unwrap_or(0.0) > 2_000_000.0);
+
+        let wf = parsed.get("wildfire").expect("wildfire telemetry must exist");
+        let mh = wf.get("mean_hazard").and_then(JsonVal::as_f64).unwrap_or(0.0);
+        assert!(mh > 0.15 && mh < 0.99, "unexpected mean wildfire hazard {mh}");
+        assert!(wf.get("high_risk_pct").and_then(JsonVal::as_f64).unwrap_or(0.0) > 5.0);
     }
 }

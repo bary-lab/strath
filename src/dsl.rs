@@ -34,19 +34,20 @@ use crate::level::{
 use crate::mask::{
     CurvatureMode, FloodConfig, FloodField, FloodMode, GeomorphonConfig, InsolationConfig,
     InsolationField, LandslideConfig, MaskCombineOp, MaskRegister, SnowDriftConfig, SolarSeason,
-    TpiConfig, TpiField, TpiMode, TwiConfig, TwiField, ViewshedConfig, WindExposureConfig,
-    WindExposureField, apply_hardness_mask, mask_blur, mask_cavity, mask_combine, mask_curvature,
-    mask_flood, mask_flow, mask_height, mask_insolation_with_config, mask_landform, mask_landslide,
-    mask_slope, mask_snow_drift, mask_tpi, mask_twi, mask_viewshed, mask_watershed,
-    mask_wind_exposure,
+    TpiConfig, TpiField, TpiMode, TwiConfig, TwiField, ViewshedConfig, WildfireConfig,
+    WildfireField, WindExposureConfig, WindExposureField, apply_hardness_mask, mask_blur,
+    mask_cavity, mask_combine, mask_curvature, mask_flood, mask_flow, mask_height,
+    mask_insolation_with_config, mask_landform, mask_landslide, mask_slope, mask_snow_drift,
+    mask_tpi, mask_twi, mask_viewshed, mask_watershed, mask_wildfire, mask_wind_exposure,
 };
 use crate::noise::FractalParams;
 use crate::tectonics::{
-    BlendMode, CanyonMeanderConfig, KarstConfig, LochConfig, StrataConfig, TectonicConfig,
-    VolcanoConfig, apply_canyon_meander, apply_canyon_river_ribbon, apply_domain_warp, apply_fbm,
-    apply_glacial_valley, apply_highland_escarpment, apply_island_archipelago,
-    apply_karst_dissolve, apply_ridged, apply_river_or_loch_basin, apply_strata_terrace,
-    apply_swiss, apply_tectonic_voronoi, apply_volcano_caldera,
+    BlendMode, CanyonMeanderConfig, KarstConfig, LochConfig, StrataConfig, StratovolcanoConfig,
+    TectonicConfig, VolcanoConfig, apply_canyon_meander, apply_canyon_river_ribbon,
+    apply_domain_warp, apply_fbm, apply_glacial_valley, apply_highland_escarpment,
+    apply_island_archipelago, apply_karst_dissolve, apply_ridged, apply_river_or_loch_basin,
+    apply_strata_terrace, apply_stratovolcano, apply_swiss, apply_tectonic_voronoi,
+    apply_volcano_caldera,
 };
 use crate::volumetric::{ArchConfig, CaveConfig, OverhangCliffConfig, VolumetricFeature};
 use std::collections::HashMap;
@@ -121,6 +122,8 @@ pub struct TerrainPackage {
     pub wind_exposure: Option<WindExposureField>,
     /// Optional Weiss (2001) Topographic Position Index & Riley (1999) TRI (`mask_tpi`) statistics.
     pub tpi: Option<TpiField>,
+    /// Optional Rothermel (1972) slope-wind coupled wildfire spread risk (`mask_wildfire`) statistics.
+    pub wildfire: Option<WildfireField>,
     pub theme: BiomeTheme,
     pub backend_name: String,
     pub used_gpu: bool,
@@ -478,6 +481,7 @@ pub fn execute_pipeline(
     let mut insolation: Option<InsolationField> = None;
     let mut wind_exposure: Option<WindExposureField> = None;
     let mut tpi: Option<TpiField> = None;
+    let mut wildfire: Option<WildfireField> = None;
     let mut used_gpu = false;
     let mut stage_timings_ms = Vec::new();
 
@@ -623,6 +627,7 @@ pub fn execute_pipeline(
                 | "tectonic"
                 | "strata"
                 | "volcano"
+                | "stratovolcano"
                 | "canyon"
                 | "canyon_river"
                 | "glacial_valley"
@@ -894,6 +899,22 @@ pub fn execute_pipeline(
                 let (m, tfield) = mask_tpi(&hf, cfg);
                 masks.insert(out_name, m);
                 tpi = Some(tfield);
+            }
+            "mask_wildfire" => {
+                let out_name = st
+                    .args
+                    .get("out")
+                    .cloned()
+                    .unwrap_or_else(|| "fire_mask".to_string());
+                let d = WildfireConfig::default();
+                let cfg = WildfireConfig {
+                    azimuth_deg: get_f32(&st.args, "azimuth", d.azimuth_deg),
+                    wind_speed_ms: get_f32(&st.args, "wind_speed", d.wind_speed_ms),
+                    dryness: get_f32(&st.args, "dryness", d.dryness),
+                };
+                let (m, wfield) = mask_wildfire(&hf, cfg);
+                masks.insert(out_name, m);
+                wildfire = Some(wfield);
             }
             "mask_combine" => {
                 let a_name = st
@@ -1206,16 +1227,74 @@ pub fn execute_pipeline(
                 );
             }
             "volcano" => {
-                apply_volcano_caldera(
+                let use_strato = st.args.contains_key("caldera_ratio")
+                    || st.args.contains_key("caldera_depth")
+                    || st.args.contains_key("breach_angle")
+                    || st.args.contains_key("gullies")
+                    || st.args.contains_key("x")
+                    || st.args.contains_key("y")
+                    || get_opt_f32(&st.args, "radius").is_some_and(|r| r > 1.0);
+                if use_strato {
+                    let d = StratovolcanoConfig::default();
+                    apply_stratovolcano(
+                        &mut hf,
+                        StratovolcanoConfig {
+                            x: get_opt_f32(&st.args, "x")
+                                .or_else(|| get_opt_f32(&st.args, "cx"))
+                                .unwrap_or(d.x),
+                            y: get_opt_f32(&st.args, "y")
+                                .or_else(|| get_opt_f32(&st.args, "cy"))
+                                .unwrap_or(d.y),
+                            radius_m: get_f32(&st.args, "radius", d.radius_m),
+                            height_m: get_f32(&st.args, "height", d.height_m),
+                            caldera_ratio: get_opt_f32(&st.args, "caldera_ratio")
+                                .or_else(|| get_opt_f32(&st.args, "crater"))
+                                .unwrap_or(d.caldera_ratio),
+                            caldera_depth_m: get_opt_f32(&st.args, "caldera_depth")
+                                .or_else(|| get_opt_f32(&st.args, "depth"))
+                                .unwrap_or(d.caldera_depth_m),
+                            breach_angle_deg: get_opt_f32(&st.args, "breach_angle"),
+                            gullies: get_usize(&st.args, "gullies", d.gullies),
+                            seed: stage_seed,
+                        },
+                    );
+                } else {
+                    apply_volcano_caldera(
+                        &mut hf,
+                        VolcanoConfig {
+                            cx: get_f32(&st.args, "cx", 0.48),
+                            cy: get_f32(&st.args, "cy", 0.50),
+                            radius: get_f32(&st.args, "radius", 0.36),
+                            height_m: get_f32(&st.args, "height", 1750.0),
+                            crater_ratio: get_f32(&st.args, "crater", 0.24),
+                            crater_depth: get_f32(&st.args, "depth", 0.44),
+                            flank_ridges: get_f32(&st.args, "ribs", 0.24),
+                            seed: stage_seed,
+                        },
+                    );
+                }
+            }
+            "stratovolcano" => {
+                let d = StratovolcanoConfig::default();
+                apply_stratovolcano(
                     &mut hf,
-                    VolcanoConfig {
-                        cx: get_f32(&st.args, "cx", 0.48),
-                        cy: get_f32(&st.args, "cy", 0.50),
-                        radius: get_f32(&st.args, "radius", 0.36),
-                        height_m: get_f32(&st.args, "height", 1750.0),
-                        crater_ratio: get_f32(&st.args, "crater", 0.24),
-                        crater_depth: get_f32(&st.args, "depth", 0.44),
-                        flank_ridges: get_f32(&st.args, "ribs", 0.24),
+                    StratovolcanoConfig {
+                        x: get_opt_f32(&st.args, "x")
+                            .or_else(|| get_opt_f32(&st.args, "cx"))
+                            .unwrap_or(d.x),
+                        y: get_opt_f32(&st.args, "y")
+                            .or_else(|| get_opt_f32(&st.args, "cy"))
+                            .unwrap_or(d.y),
+                        radius_m: get_f32(&st.args, "radius", d.radius_m),
+                        height_m: get_f32(&st.args, "height", d.height_m),
+                        caldera_ratio: get_opt_f32(&st.args, "caldera_ratio")
+                            .or_else(|| get_opt_f32(&st.args, "crater"))
+                            .unwrap_or(d.caldera_ratio),
+                        caldera_depth_m: get_opt_f32(&st.args, "caldera_depth")
+                            .or_else(|| get_opt_f32(&st.args, "depth"))
+                            .unwrap_or(d.caldera_depth_m),
+                        breach_angle_deg: get_opt_f32(&st.args, "breach_angle"),
+                        gullies: get_usize(&st.args, "gullies", d.gullies),
                         seed: stage_seed,
                     },
                 );
@@ -1612,6 +1691,7 @@ pub fn execute_pipeline(
         insolation,
         wind_exposure,
         tpi,
+        wildfire,
         theme,
         backend_name: format!("{} ({})", dev.name, dev.backend),
         used_gpu,
@@ -1859,6 +1939,12 @@ pub fn inspect_pipeline(pipeline: &Pipeline, res_override: Option<usize>) -> Pip
             }
             "mask_tpi" => {
                 let n = st.args.get("out").cloned().unwrap_or_else(|| "tpi_mask".into());
+                if !masks_created.contains(&n) {
+                    masks_created.push(n);
+                }
+            }
+            "mask_wildfire" => {
+                let n = st.args.get("out").cloned().unwrap_or_else(|| "fire_mask".into());
                 if !masks_created.contains(&n) {
                     masks_created.push(n);
                 }

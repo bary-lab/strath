@@ -499,3 +499,16 @@
   - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
   - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**123/123**（98 单元测试 + 25 集成测试）全绿，正式突破 120+ 双模式测试里程碑！
   - 双档 `release-lite` 体积：`lite` = **848.6 KiB (`868,960 B`, `<= 900 KB`)**、`full` = **2.28 MiB (`2,387,952 B`, `<= 2.64 MiB`, 仅增 `+80 B`)**。
+
+## `v3.5.15` — 达成 60 DSL 算子里程碑：复式破火山口 (`stratovolcano` / 增强 `volcano`) & Rothermel 林火风险 (`mask_wildfire`)
+- **复式层状火山与破火山口地貌算子 ([`src/tectonics.rs`](./src/tectonics.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs))**：
+  - 新增第 59 个 DSL 算子 `stratovolcano`（`apply_stratovolcano`、`StratovolcanoConfig`，同时增强 `volcano` 在传入 `caldera_ratio`/`caldera_depth`/`breach_angle`/`gullies`/`x`/`y`/`radius>1` 时自动调度至物理复式火山生成器，并 100% 保持原 `volcanic` 旗舰预设向后兼容）：精确刻画上陡下缓的指数凹坡侧翼、陡壁中央环形破火山口塌陷坑（联用 `mask_flood mode=lake` 一键蓄水形成火山口湖）、可选定向侧翼崩塌泄流缺口 (`breach_angle`) 及放射状火山灰冲沟 (`gullies`)。
+  - 单元测试验证中心高程严格低于火山口环缘（`h_center < h_rim - 0.5 * caldera_depth`）、闭合破火山口 Priority-Flood 蓄水体积严格为正、设置 `breach_angle` 后火山口蓄水泄流至 `< 20%`。
+- **Rothermel (1972) 物理坡度-风向耦合林火蔓延风险指数 ([`src/mask.rs`](./src/mask.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs), [`src/wasm_api.rs`](./src/wasm_api.rs))**：
+  - 新增第 60 个 DSL 算子 `mask_wildfire`（`compute_wildfire_risk`、`WildfireConfig`、`WildfireField`）：融合 Rothermel 坡度预热项（$\phi_s \propto \tan^2\beta$）、上坡顺风耦合项（$\phi_w \propto U^{1.5}\max(0, \cos\Delta\theta)$）及局地干燥度/高程暴露，输出归一化 `[0, 1]` 林火风险遮罩与统计指标（`mean_hazard`、`high_risk_pct`、`extreme_risk_pct`），同步透传至 `wasm_api::generate_and_eval_json` 与 MCP `strath_list`（精确暴露 **60 个 DSL 算子**）。
+  - 解析单元测试与 CLI 集成测试验证顺风上坡火险显著高于平地与背风下坡、增大 `wind_speed` 时顺风上坡火险单调严格上升、西风 (`270°`) 反转至东风 (`90°`) 时两侧火险精确镜像对称（误差 `< 1e-4`）。
+- **全栈三目标验证、安全审计与体积核验**：
+  - `#![forbid(unsafe_code)]`：`0` `unsafe`、`0` 生产 `.unwrap()/.expect()`。
+  - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
+  - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**127/127**（101 单元测试 + 26 集成测试）全绿，正式达成 **60 DSL 算子里程碑**！
+  - 双档 `release-lite` 体积：`lite` = **848.6 KiB (`868,992 B`, `<= 900 KB`, 仅增 `+32 B`)**、`full` = **2.29 MiB (`2,404,496 B`, `<= 2.64 MiB`)**。

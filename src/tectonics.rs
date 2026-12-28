@@ -441,6 +441,158 @@ pub fn apply_volcano_caldera(hf: &mut HeightField, cfg: VolcanoConfig) {
     });
 }
 
+/// Parameters for high-fidelity Mount Fuji / Mount St. Helens stratovolcano & caldera modeling
+/// (`stratovolcano` / enhanced `volcano` with exponential concave flanks, caldera pit, optional flank
+/// collapse breach notch, and radial tephra gullies).
+#[derive(Debug, Clone, Copy)]
+pub struct StratovolcanoConfig {
+    /// Center X: `[0.0, 1.0]` = normalized UV, `> 1.0` = physical meters.
+    pub x: f32,
+    /// Center Y: `[0.0, 1.0]` = normalized UV, `> 1.0` = physical meters.
+    pub y: f32,
+    /// Base volcanic apron radius: `<= 1.0` = UV fraction of world size, `> 1.0` = physical meters (default `1200.0`).
+    pub radius_m: f32,
+    /// Rim peak height above surrounding datum in meters (default `1600.0`).
+    pub height_m: f32,
+    /// Caldera rim radius as a fraction of `radius_m` in `[0.08, 0.50]` (default `0.22`).
+    pub caldera_ratio: f32,
+    /// Vertical caldera collapse depth below rim in meters (default `350.0`).
+    pub caldera_depth_m: f32,
+    /// Optional Mount St. Helens-style directional flank breach angle in degrees (`0°` = +X East, `90°` = +Y South).
+    pub breach_angle_deg: Option<f32>,
+    /// Number of radial tephra erosion gullies carved into mid/lower slopes (default `16`).
+    pub gullies: usize,
+    pub seed: u32,
+}
+
+impl Default for StratovolcanoConfig {
+    fn default() -> Self {
+        Self {
+            x: 0.5,
+            y: 0.5,
+            radius_m: 1200.0,
+            height_m: 1600.0,
+            caldera_ratio: 0.22,
+            caldera_depth_m: 350.0,
+            breach_angle_deg: None,
+            gullies: 16,
+            seed: 42,
+        }
+    }
+}
+
+/// Shapes a high-fidelity stratovolcano onto `hf` with concave exponential flanks (Mount Fuji),
+/// central steep-walled caldera (ready for Priority-Flood crater lakes), optional directional flank
+/// collapse breach notch (Mount St. Helens), and radial tephra gullies.
+pub fn apply_stratovolcano(hf: &mut HeightField, cfg: StratovolcanoConfig) {
+    let w = hf.width;
+    let h = hf.height;
+    if w < 3 || h < 3 || cfg.height_m <= 0.0 || cfg.radius_m <= 0.0 {
+        return;
+    }
+
+    let world_m = hf.scale.world_size_m.max(1.0);
+    let resolve_coord = |c: f32| -> f32 {
+        if (0.0..=1.0).contains(&c) {
+            c * world_m
+        } else {
+            c.clamp(0.0, world_m)
+        }
+    };
+    let cx_m = resolve_coord(cfg.x);
+    let cy_m = resolve_coord(cfg.y);
+    let radius_m = if cfg.radius_m <= 1.0 {
+        (cfg.radius_m * world_m).max(16.0)
+    } else {
+        cfg.radius_m.max(16.0)
+    };
+    let height_m = cfg.height_m.max(1.0);
+    let r_c = cfg.caldera_ratio.clamp(0.08, 0.50);
+    let cal_depth = cfg.caldera_depth_m.clamp(0.0, height_m * 0.92);
+    let breach_rad = cfg.breach_angle_deg.map(|d| d.to_radians());
+    let gullies = cfg.gullies.min(64) as f32;
+
+    let noise_p = FractalParams {
+        freq: 3.4,
+        octaves: 4,
+        lacunarity: 2.08,
+        gain: 0.50,
+        seed: cfg.seed,
+        tileable: hf.scale.tileable,
+    };
+    let phase_off = ((cfg.seed.wrapping_mul(2_654_435_761) >> 16) as f32 / 65535.0) * std::f32::consts::TAU;
+
+    let inv_wm1 = world_m / (w - 1) as f32;
+    let inv_hm1 = world_m / (h - 1) as f32;
+
+    par_for_each_row_mut(&mut hf.bedrock, w, |y, row| {
+        let wy = y as f32 * inv_hm1;
+        let v = y as f32 / (h - 1) as f32;
+        for (x, cell) in row.iter_mut().enumerate() {
+            let wx = x as f32 * inv_wm1;
+            let u = x as f32 / (w - 1) as f32;
+            let dx = wx - cx_m;
+            let dy = wy - cy_m;
+            let dist_m = dx.hypot(dy);
+            let r = dist_m / radius_m;
+            if r > 1.45 {
+                continue;
+            }
+
+            let ang = dy.atan2(dx);
+            let n_org = fbm(u, v, noise_p);
+            let r_eff = (r * (1.0 + 0.055 * n_org)).max(0.0);
+
+            // 1. Concave exponential Mount Fuji flank profile (steep near rim, broad gentle apron)
+            let base_elev = if r_eff >= r_c {
+                let flank_u = ((r_eff - r_c) / (1.0 - r_c).max(0.1)).max(0.0);
+                let concave = (-2.25 * flank_u).exp();
+                let apron_fade = 1.0 - smoothstep(0.88, 1.38, r_eff);
+                height_m * concave * apron_fade
+            } else {
+                // 2. Central steep-walled caldera collapse pit with flat crater floor
+                let u_in = (r_eff / r_c).clamp(0.0, 1.0);
+                let wall = smoothstep(0.32, 1.0, u_in.powf(2.2));
+                (height_m - cal_depth) + wall * cal_depth
+            };
+
+            // 3. Radial tephra gullies carved into mid/lower slopes (keeping caldera rim intact)
+            let gully_cut = if gullies > 0.5 && r_eff > r_c * 1.08 {
+                let flank_band = smoothstep(r_c * 1.08, r_c * 1.42, r_eff)
+                    * (1.0 - smoothstep(0.75, 1.25, r_eff));
+                let warped_ang = ang + 0.14 * n_org + phase_off;
+                let g1 = (1.0 - (warped_ang * gullies * 0.5).sin().abs()).powi(3);
+                let g2 = (1.0 - (warped_ang * gullies * 0.25 + 1.1).cos().abs()).powi(3);
+                flank_band * (0.65 * g1 + 0.35 * g2) * height_m * 0.065
+            } else {
+                0.0
+            };
+
+            let mut volcano_h = (base_elev - gully_cut).max(0.0);
+
+            // 4. Optional Mount St. Helens directional flank breach notch draining the caldera
+            if let Some(b_ang) = breach_rad
+                && r_eff > r_c * 0.18
+            {
+                let d_ang = (ang - b_ang).sin().atan2((ang - b_ang).cos()).abs();
+                let notch_w = 0.24 + 0.14 * smoothstep(r_c, 0.95, r_eff);
+                if d_ang < notch_w {
+                    let ang_w = 1.0 - smoothstep(0.0, notch_w, d_ang);
+                    let rad_w = smoothstep(r_c * 0.18, r_c * 0.65, r_eff)
+                        * (1.0 - smoothstep(0.95, 1.35, r_eff));
+                    // Lower breach chute floor strictly below caldera bottom so crater lake drains out
+                    let chute_t = ((r_eff - r_c) / (1.0 - r_c).max(0.1)).max(0.0);
+                    let breach_floor = ((height_m - cal_depth * 1.18) * (-2.6 * chute_t).exp()).max(0.0);
+                    let cut_amt = (volcano_h - breach_floor).max(0.0) * ang_w * rad_w;
+                    volcano_h -= cut_amt;
+                }
+            }
+
+            *cell += volcano_h;
+        }
+    });
+}
+
 /// Parameters for a sinuous meandering river canyon (Grand Canyon / Horseshoe Bend archetype).
 #[derive(Debug, Clone, Copy)]
 pub struct CanyonMeanderConfig {
@@ -1215,6 +1367,89 @@ mod tests {
             "expected positive closed-basin karst sinkhole storage, got vol={:.1} max_d={:.2}",
             fl.total_volume_m3,
             fl.max_depth_m
+        );
+    }
+
+    #[test]
+    fn stratovolcano_forms_concave_caldera_lake_and_drains_on_directional_breach() {
+        use crate::mask::{FloodConfig, FloodMode, simulate_flood};
+
+        let scale = WorldScale {
+            world_size_m: 3200.0, // 81x81 => cell_m = 40m
+            max_elevation_m: 2000.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let base_cfg = StratovolcanoConfig {
+            x: 0.5,
+            y: 0.5,
+            radius_m: 1200.0,
+            height_m: 1600.0,
+            caldera_ratio: 0.24,
+            caldera_depth_m: 350.0,
+            breach_angle_deg: None,
+            gullies: 16,
+            seed: 42,
+        };
+
+        // 1. Sealed stratovolcano caldera
+        let mut sealed = HeightField::new(81, 81, scale);
+        apply_stratovolcano(&mut sealed, base_cfg);
+        assert_eq!(sealed.count_non_finite(), 0);
+
+        let h_center = sealed.elevation(40, 40);
+        // Sample rim around r = caldera_ratio * radius_m = 288m (~7.2 cells from center)
+        let h_rim = [
+            sealed.elevation(47, 40),
+            sealed.elevation(33, 40),
+            sealed.elevation(40, 47),
+            sealed.elevation(40, 33),
+        ]
+        .iter()
+        .copied()
+        .fold(0.0f32, f32::max);
+        assert!(
+            h_center < h_rim - 0.5 * base_cfg.caldera_depth_m,
+            "caldera center ({h_center:.1}m) must sit > 0.5*caldera_depth below rim ({h_rim:.1}m)"
+        );
+
+        let fl_sealed = simulate_flood(
+            &sealed,
+            FloodConfig {
+                mode: FloodMode::Lake,
+                level_m: 0.0,
+                max_depth_m: None,
+            },
+        );
+        assert!(
+            fl_sealed.total_volume_m3 > 5_000_000.0 && fl_sealed.max_depth_m > 200.0,
+            "sealed caldera must retain crater lake, got vol={:.1} max_d={:.1}",
+            fl_sealed.total_volume_m3,
+            fl_sealed.max_depth_m
+        );
+
+        // 2. Breached stratovolcano (breach_angle = 0 deg East) drains crater lake dramatically
+        let mut breached = HeightField::new(81, 81, scale);
+        apply_stratovolcano(
+            &mut breached,
+            StratovolcanoConfig {
+                breach_angle_deg: Some(0.0),
+                ..base_cfg
+            },
+        );
+        let fl_breached = simulate_flood(
+            &breached,
+            FloodConfig {
+                mode: FloodMode::Lake,
+                level_m: 0.0,
+                max_depth_m: None,
+            },
+        );
+        assert!(
+            fl_breached.total_volume_m3 < fl_sealed.total_volume_m3 * 0.20,
+            "breached caldera must drain crater lake: breached={:.1} vs sealed={:.1}",
+            fl_breached.total_volume_m3,
+            fl_sealed.total_volume_m3
         );
     }
 }

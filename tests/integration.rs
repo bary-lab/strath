@@ -1610,7 +1610,7 @@ fn v3514_58_ops_karst_dissolve_and_pcg_scatter_points_geojson_cli() {
         .get("dsl_ops")
         .and_then(|v| v.as_array())
         .expect("dsl_ops must be a JSON array");
-    assert_eq!(ops.len(), 58, "strath v3.5.14 must expose exact 58 DSL operators");
+    assert!(ops.len() >= 58, "strath must expose >= 58 DSL operators");
     assert!(ops.iter().any(|o| o.as_str() == Some("karst_dissolve")));
     assert!(ops.iter().any(|o| o.as_str() == Some("scatter_points")));
 
@@ -1682,6 +1682,83 @@ world res=64 size=1280 max_h=800 sea=0 seed=64
             assert!(d >= 30.0 - 0.05, "exported scatter.geojson violated min_dist: {d:.4}");
         }
     }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v3515_60_op_milestone_stratovolcano_and_rothermel_wildfire_cli() {
+    let bin = env!("CARGO_BIN_EXE_strath");
+    let dir = std::env::temp_dir().join("strath_integration_v3515_volcano_fire");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Verify MCP `strath_list` hits the exact 60-DSL-operator milestone!
+    let mut srv = strath::mcp::McpServer::new();
+    let list_resp = srv
+        .handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"strath_list","arguments":{}}}"#)
+        .unwrap();
+    let outer = parse_json(&list_resp).unwrap();
+    let text = outer
+        .get("result")
+        .and_then(|r| r.get("content"))
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|x| x.get("text"))
+        .and_then(|t| t.as_str())
+        .unwrap();
+    let inner = parse_json(text).unwrap();
+    let ops = inner
+        .get("dsl_ops")
+        .and_then(|v| v.as_array())
+        .expect("dsl_ops must be a JSON array");
+    assert_eq!(ops.len(), 60, "strath v3.5.15 must expose exact 60 DSL operators");
+    assert!(ops.iter().any(|o| o.as_str() == Some("stratovolcano")));
+    assert!(ops.iter().any(|o| o.as_str() == Some("mask_wildfire")));
+
+    // 2. End-to-end CLI build + inspect combining stratovolcano caldera + crater lake + Rothermel wildfire
+    let dsl_path = dir.join("fuji_fire.strath");
+    let dsl = "\
+world res=64 size=3200 max_h=2000 sea=0 seed=65
+| stratovolcano x=0.5 y=0.5 radius=1200 height=1600 caldera_ratio=0.22 caldera_depth=350 gullies=16 seed=65
+| mask_flood mode=lake out=crater_lake
+| mask_wildfire azimuth=270 wind_speed=15 dryness=0.75 out=fire_mask
+| hydro fill_lakes=false
+| biome theme=volcanic
+";
+    std::fs::write(&dsl_path, dsl).unwrap();
+
+    let insp = Command::new(bin)
+        .args(["inspect", dsl_path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(insp.status.success());
+    let insp_out = String::from_utf8_lossy(&insp.stdout);
+    assert!(insp_out.contains("\"fire_mask\"") && insp_out.contains("\"crater_lake\""));
+
+    let out_dir = dir.join("out");
+    let res = Command::new(bin)
+        .args([
+            "build",
+            "--dsl",
+            dsl_path.to_str().unwrap(),
+            "--res",
+            "64",
+            "--cpu",
+            "--export-masks",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "v3.5.15 build failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert!(out_dir.join("masks/fire_mask.png").exists());
+    assert!(out_dir.join("masks/crater_lake.png").exists());
+    assert!(out_dir.join("flood_zones.geojson").exists());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
