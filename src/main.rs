@@ -2,7 +2,7 @@
 
 use std::path::Path;
 use std::time::Instant;
-use strath::dsl::{execute_pipeline, parse_dsl, preset_dsl, preset_names};
+use strath::dsl::{execute_pipeline, inspect_pipeline, parse_dsl, preset_dsl, preset_names};
 use strath::erosion::{DropletConfig, ShallowWaterConfig, ThermalConfig};
 use strath::eval::{
     compute_terrain_diff, evaluate_and_autofix, evaluate_terrain, render_diff_heatmap_rgb,
@@ -12,6 +12,7 @@ use strath::gpu::{
     ComputeBackend, GpuErosionOp, active_device_info, erode_droplets, erode_fused_sequence,
     erode_shallow_water, erode_thermal,
 };
+use strath::hydrology::compute_watersheds;
 use strath::io::geojson::{export_contours_geojson, export_roads_geojson};
 use strath::io::html::write_html_inspector;
 use strath::io::mesh::{
@@ -51,9 +52,10 @@ fn print_usage() {
             "               [--export-asc] [--html] [--lod-error <m>]\n",
             "  strath tile  [--preset <name> | --dsl <file>] [--res <N>] [--seed <S>] [--cpu]\n",
             "               [--grid <GxG>] [--lods <1..4>] [--out <dir>] [--lod-error <m>] [--no-glb]\n",
-            "  strath eval  [--preset <name> | --dsl <file>] [--res <N>] [--seed <S>] [--cpu] [--autofix]\n",
-            "  strath diff  <before.strath> <after.strath> [--res <N>] [--cpu] [--json] [--out-png <file>]\n",
-            "  strath bench [--sizes 1024,2048,4096] [--iters 200] [--droplets 250000] [--cpu-compare]\n",
+            "  strath eval    [--preset <name> | --dsl <file>] [--res <N>] [--seed <S>] [--cpu] [--autofix]\n",
+            "  strath diff    <before.strath> <after.strath> [--res <N>] [--cpu] [--json] [--out-png <file>]\n",
+            "  strath inspect [<file.strath> | --dsl <file> | --preset <name>] [--res <N>] [--json]\n",
+            "  strath bench   [--sizes 1024,2048,4096] [--iters 200] [--droplets 250000] [--cpu-compare]\n",
             "  strath mcp\n"
         ),
         env!("CARGO_PKG_VERSION")
@@ -460,6 +462,9 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         export_contours_geojson(&p_cnt, &pkg.field, ci).map_err(|e| io_err("write", &p_cnt, e))?;
         let p_asc = dir.join("height32.asc");
         write_esri_asc(&p_asc, &pkg.field).map_err(|e| io_err("write", &p_asc, e))?;
+        let p_ws = dir.join("watersheds.json");
+        let ws_json = compute_watersheds(&pkg.field, 16).to_json();
+        std::fs::write(&p_ws, ws_json).map_err(|e| io_err("write", &p_ws, e))?;
 
         mesh_summary = format!(
             " | export={:.1}ms LOD0={}tris LOD1={}tris LOD2={}tris LOD3={}tris (watertight+PBR)",
@@ -497,6 +502,9 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     if !do_export_all && do_export_asc {
         let p_asc = dir.join("height32.asc");
         write_esri_asc(&p_asc, &pkg.field).map_err(|e| io_err("write", &p_asc, e))?;
+        let p_ws = dir.join("watersheds.json");
+        let ws_json = compute_watersheds(&pkg.field, 16).to_json();
+        std::fs::write(&p_ws, ws_json).map_err(|e| io_err("write", &p_ws, e))?;
     }
 
     if do_export_roads || (do_export_all && !pkg.roads.is_empty()) {
@@ -814,6 +822,82 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_inspect(args: &[String]) -> Result<(), String> {
+    let mut positional: Option<&str> = None;
+    let mut flag_args: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if matches!(tok, "--preset" | "--dsl" | "--res" | "--seed") {
+            flag_args.push(args[i].clone());
+            if let Some(v) = args.get(i + 1) {
+                flag_args.push(v.clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else if tok.starts_with("--") {
+            flag_args.push(args[i].clone());
+            i += 1;
+        } else if positional.is_none() {
+            positional = Some(tok);
+            i += 1;
+        } else {
+            return Err(format!("unexpected extra positional argument `{tok}` for `strath inspect`"));
+        }
+    }
+    let parsed = ParsedArgs::parse(
+        "inspect",
+        &flag_args,
+        &["--preset", "--dsl", "--res", "--seed"],
+        &["--json"],
+    )?;
+    let res_override = match parsed.str_opt("--res") {
+        Some(_) => Some(parsed.parse_usize("--res", 512, 32, 4096)?),
+        None => None,
+    };
+    let dsl_src = if let Some(pos) = positional {
+        std::fs::read_to_string(pos).map_err(|e| format!("failed to read `{pos}`: {e}"))?
+    } else if parsed.str_opt("--dsl").is_some() || parsed.str_opt("--preset").is_some() {
+        load_dsl(&parsed, res_override.unwrap_or(512))?
+    } else {
+        return Err(
+            "usage: `strath inspect [<file.strath> | --dsl <file> | --preset <name>] [--res <N>] [--json]`"
+                .into(),
+        );
+    };
+    let pipe = parse_dsl(&dsl_src).map_err(|e| format!("DSL parse error: {e}"))?;
+    let info = inspect_pipeline(&pipe, res_override);
+
+    if parsed.has("--json") {
+        println!("{}", info.to_json());
+    } else {
+        println!(
+            "Pipeline Inspection:\n  World:       {}x{} ({:.0} m, max_h={:.0} m, tileable={}, seed={})\n  Stages:      {} stages (~{} tokens) | GPU erosion={} ops in {} fused batch(es)\n  Masks:       created=[{}] | consumed=[{}] | unresolved=[{}]\n  Features:    volumetric_3d={} | auto_roads={} | explicit_hydro={} | explicit_biome={}\n  Est Memory:  Host RAM ~{:.1} MiB | GPU VRAM ~{:.1} MiB",
+            info.resolution,
+            info.resolution,
+            info.world_size_m,
+            info.max_elevation_m,
+            info.tileable,
+            info.seed,
+            info.stage_count,
+            info.approx_tokens,
+            info.gpu_erosion_ops,
+            info.fused_gpu_batches,
+            info.masks_created.join(", "),
+            info.masks_consumed.join(", "),
+            info.unresolved_masks.join(", "),
+            info.volumetric_features,
+            info.auto_roads,
+            info.has_explicit_hydro,
+            info.has_explicit_biome,
+            info.est_host_ram_mb,
+            info.est_gpu_vram_mb,
+        );
+    }
+    Ok(())
+}
+
 fn cmd_bench(args: &[String]) -> Result<(), String> {
     let parsed = ParsedArgs::parse(
         "bench",
@@ -995,6 +1079,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "tile" => cmd_tile(rest),
         "eval" => cmd_eval(rest),
         "diff" => cmd_diff(rest),
+        "inspect" => cmd_inspect(rest),
         "bench" => cmd_bench(rest),
         "mcp" => {
             let _ = ParsedArgs::parse("mcp", rest, &[], &[])?;

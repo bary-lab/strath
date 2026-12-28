@@ -858,3 +858,74 @@ world res=64 size=1024 max_h=800 sea=0 seed=53
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v354_watershed_mask_and_zero_sim_inspect_cli() {
+    let bin = env!("CARGO_BIN_EXE_strath");
+    let dir = std::env::temp_dir().join("strath_integration_v354_ws_inspect");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Instant zero-simulation `strath inspect --preset alpine --res 2048 --json`
+    let insp_preset = Command::new(bin)
+        .args(["inspect", "--preset", "alpine", "--res", "2048", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        insp_preset.status.success(),
+        "strath inspect preset failed: {}",
+        String::from_utf8_lossy(&insp_preset.stderr)
+    );
+    let insp_json = String::from_utf8_lossy(&insp_preset.stdout);
+    let parsed = parse_json(&insp_json).expect("strath inspect --json must emit valid JSON");
+    assert_eq!(parsed.get("gpu_erosion_ops").and_then(|v| v.as_f64()), Some(5.0));
+    assert!(parsed.get("est_host_ram_mb").and_then(|v| v.as_f64()).unwrap_or(0.0) > 400.0);
+
+    // 2. Inspect a custom `.strath` file using `mask_watershed` and build with `--export-masks`
+    let dsl_path = dir.join("basins.strath");
+    let dsl = "\
+world res=64 size=2048 max_h=1200 sea=0 seed=54
+| ridged freq=1.6 oct=5 sharp=2.0 amp=900 mode=replace
+| mask_watershed top=6 out=basins
+| hydro fill_lakes=false
+| biome theme=alpine
+";
+    std::fs::write(&dsl_path, dsl).unwrap();
+
+    let insp_file = Command::new(bin)
+        .args(["inspect", dsl_path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(insp_file.status.success());
+    let fjson = String::from_utf8_lossy(&insp_file.stdout);
+    assert!(fjson.contains("\"basins\""));
+
+    let out_dir = dir.join("out");
+    let built = Command::new(bin)
+        .args([
+            "build",
+            "--dsl",
+            dsl_path.to_str().unwrap(),
+            "--res",
+            "64",
+            "--export-all",
+            "--export-masks",
+            "--render-size",
+            "160x90",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "v3.5.4 build with mask_watershed failed: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    assert!(out_dir.join("masks/basins.png").exists());
+    let ws_text = std::fs::read_to_string(out_dir.join("watersheds.json")).unwrap();
+    let ws_parsed = parse_json(&ws_text).expect("watersheds.json must be valid JSON");
+    assert!(ws_parsed.get("basin_count").and_then(|v| v.as_f64()).unwrap_or(0.0) >= 1.0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

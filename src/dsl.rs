@@ -29,6 +29,7 @@ use crate::level::{
 use crate::mask::{
     CurvatureMode, MaskCombineOp, MaskRegister, apply_hardness_mask, mask_blur, mask_cavity,
     mask_combine, mask_curvature, mask_flow, mask_height, mask_insolation, mask_slope,
+    mask_watershed,
 };
 use crate::noise::FractalParams;
 use crate::tectonics::{
@@ -649,6 +650,15 @@ pub fn execute_pipeline(
                     .unwrap_or(45.0);
                 masks.insert(out_name, mask_insolation(&hf, lat));
             }
+            "mask_watershed" => {
+                let out_name = st
+                    .args
+                    .get("out")
+                    .cloned()
+                    .unwrap_or_else(|| "basins".to_string());
+                let top_k = get_usize(&st.args, "top", 8).clamp(1, 64);
+                masks.insert(out_name, mask_watershed(&hf, top_k));
+            }
             "mask_combine" => {
                 let a_name = st
                     .args
@@ -1170,6 +1180,262 @@ pub fn execute_pipeline(
     })
 }
 
+/// Zero-simulation static diagnostic report produced by [`inspect_pipeline`].
+#[derive(Debug, Clone)]
+pub struct PipelineInspection {
+    pub resolution: usize,
+    pub world_size_m: f32,
+    pub max_elevation_m: f32,
+    pub tileable: bool,
+    pub seed: u32,
+    pub stage_count: usize,
+    pub approx_tokens: usize,
+    pub gpu_erosion_ops: usize,
+    pub fused_gpu_batches: usize,
+    pub masks_created: Vec<String>,
+    pub masks_consumed: Vec<String>,
+    pub unresolved_masks: Vec<String>,
+    pub volumetric_features: usize,
+    pub auto_roads: usize,
+    pub has_explicit_hydro: bool,
+    pub has_explicit_biome: bool,
+    pub est_host_ram_mb: f64,
+    pub est_gpu_vram_mb: f64,
+}
+
+impl PipelineInspection {
+    pub fn to_json(&self) -> String {
+        let fmt_arr = |items: &[String]| -> String {
+            let inner: Vec<String> = items
+                .iter()
+                .map(|s| format!("\"{}\"", crate::json::escape_json_str(s)))
+                .collect();
+            format!("[{}]", inner.join(", "))
+        };
+        format!(
+            concat!(
+                "{{\n",
+                "  \"resolution\": [{}, {}],\n",
+                "  \"world_size_m\": {:.1},\n",
+                "  \"max_elevation_m\": {:.1},\n",
+                "  \"tileable\": {},\n",
+                "  \"seed\": {},\n",
+                "  \"stage_count\": {},\n",
+                "  \"approx_tokens\": {},\n",
+                "  \"gpu_erosion_ops\": {},\n",
+                "  \"fused_gpu_batches\": {},\n",
+                "  \"masks_created\": {},\n",
+                "  \"masks_consumed\": {},\n",
+                "  \"unresolved_masks\": {},\n",
+                "  \"volumetric_features\": {},\n",
+                "  \"auto_roads\": {},\n",
+                "  \"has_explicit_hydro\": {},\n",
+                "  \"has_explicit_biome\": {},\n",
+                "  \"est_host_ram_mb\": {:.2},\n",
+                "  \"est_gpu_vram_mb\": {:.2}\n",
+                "}}"
+            ),
+            self.resolution,
+            self.resolution,
+            self.world_size_m,
+            self.max_elevation_m,
+            self.tileable,
+            self.seed,
+            self.stage_count,
+            self.approx_tokens,
+            self.gpu_erosion_ops,
+            self.fused_gpu_batches,
+            fmt_arr(&self.masks_created),
+            fmt_arr(&self.masks_consumed),
+            fmt_arr(&self.unresolved_masks),
+            self.volumetric_features,
+            self.auto_roads,
+            self.has_explicit_hydro,
+            self.has_explicit_biome,
+            self.est_host_ram_mb,
+            self.est_gpu_vram_mb,
+        )
+    }
+}
+
+/// Instantly analyzes a parsed terrain [`Pipeline`] without running any simulation, reporting
+/// resolution, GPU fusion batching, token count, named mask graph dependencies, volumetric 3D
+/// features, and estimated host RAM / GPU VRAM footprints.
+pub fn inspect_pipeline(pipeline: &Pipeline, res_override: Option<usize>) -> PipelineInspection {
+    let mut res = 512usize;
+    let mut world_size_m = 4096.0f32;
+    let mut max_elevation_m = 2400.0f32;
+    let mut tileable = false;
+    let mut seed = 42u32;
+
+    if let Some(first) = pipeline.stages.first()
+        && first.op == "world"
+    {
+        res = get_usize(&first.args, "res", 512).clamp(32, 4096);
+        world_size_m = get_f32(&first.args, "size", 4096.0).max(64.0);
+        max_elevation_m = get_f32(&first.args, "max_h", 2400.0).max(50.0);
+        tileable = get_bool(&first.args, "tileable", false);
+        seed = get_u32(&first.args, "seed", 42);
+    }
+    if let Some(r) = res_override {
+        res = r.clamp(32, 4096);
+    }
+
+    let mut gpu_erosion_ops = 0usize;
+    let mut fused_gpu_batches = 0usize;
+    let mut in_gpu_batch = false;
+    let mut masks_created: Vec<String> = Vec::new();
+    let mut masks_consumed: Vec<String> = Vec::new();
+    let mut unresolved_masks: Vec<String> = Vec::new();
+    let mut volumetric_features = 0usize;
+    let mut auto_roads = 0usize;
+    let mut has_explicit_hydro = false;
+    let mut has_explicit_biome = false;
+
+    let record_consume = |spec: &str,
+                              created: &[String],
+                              consumed: &mut Vec<String>,
+                              unresolved: &mut Vec<String>| {
+        let name = spec.strip_prefix('!').unwrap_or(spec);
+        if name.is_empty() {
+            return;
+        }
+        if !consumed.iter().any(|s| s == name) {
+            consumed.push(name.to_string());
+        }
+        if !created.iter().any(|s| s == name) && !unresolved.iter().any(|s| s == name) {
+            unresolved.push(name.to_string());
+        }
+    };
+
+    for st in &pipeline.stages {
+        let is_gpu_op = matches!(
+            st.op.as_str(),
+            "erode_sw" | "erode_drop" | "thermal" | "erode_glacial" | "erode_coastal" | "erode_wind"
+        );
+        let has_mask = st.args.contains_key("mask");
+        if let Some(mspec) = st.args.get("mask") {
+            record_consume(mspec, &masks_created, &mut masks_consumed, &mut unresolved_masks);
+        }
+
+        if is_gpu_op {
+            gpu_erosion_ops += 1;
+            if has_mask {
+                // Masked erosion flushes any open batch and runs as its own isolated pass
+                in_gpu_batch = false;
+                fused_gpu_batches += 1;
+            } else if !in_gpu_batch {
+                in_gpu_batch = true;
+                fused_gpu_batches += 1;
+            }
+        } else {
+            in_gpu_batch = false;
+        }
+
+        match st.op.as_str() {
+            "mask_height" => {
+                let n = st.args.get("out").cloned().unwrap_or_else(|| "height".into());
+                if !masks_created.contains(&n) {
+                    masks_created.push(n);
+                }
+            }
+            "mask_slope" => {
+                let n = st.args.get("out").cloned().unwrap_or_else(|| "slope".into());
+                if !masks_created.contains(&n) {
+                    masks_created.push(n);
+                }
+            }
+            "mask_curvature" => {
+                let n = st.args.get("out").cloned().unwrap_or_else(|| "curvature".into());
+                if !masks_created.contains(&n) {
+                    masks_created.push(n);
+                }
+            }
+            "mask_flow" => {
+                let n = st.args.get("out").cloned().unwrap_or_else(|| "flow".into());
+                if !masks_created.contains(&n) {
+                    masks_created.push(n);
+                }
+            }
+            "mask_cavity" => {
+                let n = st.args.get("out").cloned().unwrap_or_else(|| "cavity".into());
+                if !masks_created.contains(&n) {
+                    masks_created.push(n);
+                }
+            }
+            "mask_insolation" => {
+                let n = st.args.get("out").cloned().unwrap_or_else(|| "insolation".into());
+                if !masks_created.contains(&n) {
+                    masks_created.push(n);
+                }
+            }
+            "mask_watershed" => {
+                let n = st.args.get("out").cloned().unwrap_or_else(|| "basins".into());
+                if !masks_created.contains(&n) {
+                    masks_created.push(n);
+                }
+            }
+            "mask_combine" => {
+                if let Some(a) = st.args.get("a") {
+                    record_consume(a, &masks_created, &mut masks_consumed, &mut unresolved_masks);
+                }
+                if let Some(b) = st.args.get("b") {
+                    record_consume(b, &masks_created, &mut masks_consumed, &mut unresolved_masks);
+                }
+                if let Some(out) = st.args.get("out").or_else(|| st.args.get("a"))
+                    && !masks_created.contains(out)
+                {
+                    masks_created.push(out.clone());
+                }
+            }
+            "mask_blur" => {
+                if let Some(src) = st.args.get("src") {
+                    record_consume(src, &masks_created, &mut masks_consumed, &mut unresolved_masks);
+                }
+                if let Some(out) = st.args.get("out").or_else(|| st.args.get("src"))
+                    && !masks_created.contains(out)
+                {
+                    masks_created.push(out.clone());
+                }
+            }
+            "overhang_cliff" | "carve_arch" | "carve_cave" => volumetric_features += 1,
+            "auto_road" => auto_roads += 1,
+            "hydro" => has_explicit_hydro = true,
+            "biome" => has_explicit_biome = true,
+            _ => {}
+        }
+    }
+
+    let cells = (res as f64) * (res as f64);
+    let est_host_ram_mb = (cells * (112.0 + 4.0 * masks_created.len() as f64)) / (1024.0 * 1024.0);
+    let est_gpu_vram_mb = if gpu_erosion_ops > 0 {
+        (cells * 80.0) / (1024.0 * 1024.0)
+    } else {
+        0.0
+    };
+
+    PipelineInspection {
+        resolution: res,
+        world_size_m,
+        max_elevation_m,
+        tileable,
+        seed,
+        stage_count: pipeline.stages.len(),
+        approx_tokens: pipeline.raw_source.split_whitespace().count(),
+        gpu_erosion_ops,
+        fused_gpu_batches,
+        masks_created,
+        masks_consumed,
+        unresolved_masks,
+        volumetric_features,
+        auto_roads,
+        has_explicit_hydro,
+        has_explicit_biome,
+        est_host_ram_mb,
+        est_gpu_vram_mb,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1338,5 +1604,38 @@ NODATA_value -9999
             "DSL import_geojson mode=river should carve & fill river_depth, got {max_depth}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inspect_pipeline_analyzes_gpu_batches_masks_volumetrics_and_memory_without_sim() {
+        let dsl = "\
+world res=1024 size=8192 max_h=2400 sea=0 seed=99
+| ridged freq=1.6 oct=6 amp=1800 mode=replace
+| mask_watershed top=6 out=basins
+| mask_slope min_deg=25 max_deg=85 out=cliffs
+| mask_combine a=basins b=cliffs op=mul out=basin_cliffs
+| erode_glacial snowline=1400 iters=20
+| erode_sw iters=200
+| erode_drop count=200000
+| thermal iters=40
+| carve_arch cx=0.5 cy=0.5 span=160 height=110
+| auto_road from=0.1,0.2 to=0.9,0.8 max_grade=0.12
+| hydro fill_lakes=true
+| biome theme=alpine
+| scatter min_dist=32 mask=!basin_cliffs
+";
+        let pipe = parse_dsl(dsl).unwrap();
+        let rep = inspect_pipeline(&pipe, None);
+        assert_eq!(rep.resolution, 1024);
+        assert_eq!(rep.stage_count, 14);
+        assert_eq!(rep.gpu_erosion_ops, 4);
+        assert_eq!(rep.fused_gpu_batches, 1, "4 consecutive unmasked GPU ops fuse into 1 batch");
+        assert_eq!(rep.masks_created.len(), 3);
+        assert!(rep.unresolved_masks.is_empty());
+        assert_eq!(rep.volumetric_features, 1);
+        assert_eq!(rep.auto_roads, 1);
+        assert!(rep.est_host_ram_mb > 100.0 && rep.est_gpu_vram_mb > 60.0);
+        let j = rep.to_json();
+        assert!(j.contains("\"fused_gpu_batches\": 1"));
     }
 }

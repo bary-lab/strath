@@ -7,7 +7,7 @@
 
 use crate::field::HeightField;
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, VecDeque};
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::f32::consts::SQRT_2;
 
 /// Hydrology solver configuration.
@@ -784,6 +784,166 @@ pub fn apply_plunge_pools_standalone(hf: &mut HeightField, min_slope_deg: f32) {
     apply_plunge_pools_and_alluvial_fans(hf, &waterfalls, &d8_down, eff_river_thresh);
 }
 
+/// Summary metadata for one major hydrological watershed (drainage basin).
+#[derive(Debug, Clone)]
+pub struct WatershedBasin {
+    /// 1-based basin rank ID (`1` = largest watershed).
+    pub id: u32,
+    pub outlet_x: usize,
+    pub outlet_y: usize,
+    pub outlet_elevation_m: f32,
+    pub cell_count: usize,
+    pub area_km2: f64,
+}
+
+/// Complete hydrological watershed segmentation labeling every terrain cell with its terminal
+/// drainage basin ID (`1..=K` for top-K major basins, `0` for minor basins outside top-K).
+#[derive(Debug, Clone)]
+pub struct WatershedMap {
+    pub width: usize,
+    pub height: usize,
+    pub basin_ids: Vec<u32>,
+    pub basins: Vec<WatershedBasin>,
+}
+
+impl WatershedMap {
+    pub fn to_json(&self) -> String {
+        let mut s = format!(
+            "{{\n  \"resolution\": [{}, {}],\n  \"basin_count\": {},\n  \"basins\": [\n",
+            self.width,
+            self.height,
+            self.basins.len()
+        );
+        for (idx, b) in self.basins.iter().enumerate() {
+            let comma = if idx + 1 < self.basins.len() { "," } else { "" };
+            s.push_str(&format!(
+                "    {{\"id\": {}, \"outlet\": [{}, {}], \"outlet_elevation_m\": {:.2}, \"cells\": {}, \"area_km2\": {:.4}}}{}\n",
+                b.id, b.outlet_x, b.outlet_y, b.outlet_elevation_m, b.cell_count, b.area_km2, comma
+            ));
+        }
+        s.push_str("  ]\n}");
+        s
+    }
+}
+
+/// Segments `hf` into terminal hydrological drainage basins (watersheds) via Priority-Flood
+/// conditioning + steepest-descent D8 path compression, keeping the top `top_k` largest basins.
+pub fn compute_watersheds(hf: &HeightField, top_k: usize) -> WatershedMap {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    if w < 2 || h < 2 {
+        return WatershedMap {
+            width: w,
+            height: h,
+            basin_ids: vec![0; n],
+            basins: Vec::new(),
+        };
+    }
+
+    let heights = hf.combined_heights();
+    let sea = hf.scale.sea_level_m;
+    let filled = priority_flood(&heights, w, h, sea);
+
+    // 1. Compute D8 steepest-descent downstream pointer for every cell
+    let mut d8_down = vec![usize::MAX; n];
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            if heights[i] <= sea {
+                continue;
+            }
+            let hc = filled[i];
+            let mut best_slope = 0.0f32;
+            let mut best_nb = usize::MAX;
+            for &(ox, oy, dist) in &NB8 {
+                let nx = x as isize + ox;
+                let ny = y as isize + oy;
+                if nx < 0 || nx >= w as isize || ny < 0 || ny >= h as isize {
+                    continue;
+                }
+                let ni = (ny as usize) * w + (nx as usize);
+                let s = (hc - filled[ni]) / dist;
+                if s > best_slope {
+                    best_slope = s;
+                    best_nb = ni;
+                }
+            }
+            d8_down[i] = best_nb;
+        }
+    }
+
+    // 2. O(N) path-compressed trace from every cell to its terminal pour-point (outlet)
+    let mut outlet_of = vec![usize::MAX; n];
+    let mut stack = Vec::with_capacity(64);
+    for start in 0..n {
+        if outlet_of[start] != usize::MAX {
+            continue;
+        }
+        stack.clear();
+        let mut cur = start;
+        let sink = loop {
+            if outlet_of[cur] != usize::MAX {
+                break outlet_of[cur];
+            }
+            let nxt = d8_down[cur];
+            if nxt == usize::MAX || nxt == cur {
+                break cur;
+            }
+            stack.push(cur);
+            if stack.len() > n {
+                break cur;
+            }
+            cur = nxt;
+        };
+        outlet_of[cur] = sink;
+        for &node in &stack {
+            outlet_of[node] = sink;
+        }
+    }
+
+    // 3. Tally basin cell counts and rank top-K largest watersheds deterministically
+    let mut counts: HashMap<usize, usize> = HashMap::new();
+    for &sink in &outlet_of {
+        if sink < n {
+            *counts.entry(sink).or_insert(0) += 1;
+        }
+    }
+    let mut ranked: Vec<(usize, usize)> = counts.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let keep = top_k.max(1).min(ranked.len());
+    let cell_m = hf.cell_size_m() as f64;
+    let cell_area_km2 = (cell_m * cell_m) / 1_000_000.0;
+
+    let mut sink_to_id: HashMap<usize, u32> = HashMap::with_capacity(keep);
+    let mut basins = Vec::with_capacity(keep);
+    for (rank_idx, &(sink, cnt)) in ranked.iter().take(keep).enumerate() {
+        let id = (rank_idx + 1) as u32;
+        sink_to_id.insert(sink, id);
+        basins.push(WatershedBasin {
+            id,
+            outlet_x: sink % w,
+            outlet_y: sink / w,
+            outlet_elevation_m: heights[sink],
+            cell_count: cnt,
+            area_km2: cnt as f64 * cell_area_km2,
+        });
+    }
+
+    let basin_ids = outlet_of
+        .iter()
+        .map(|&sink| sink_to_id.get(&sink).copied().unwrap_or(0))
+        .collect();
+
+    WatershedMap {
+        width: w,
+        height: h,
+        basin_ids,
+        basins,
+    }
+}
+
 fn extract_river_polylines(
     w: usize,
     h: usize,
@@ -1037,5 +1197,63 @@ mod tests {
             fan_sed > 5.0,
             "expected alluvial fan sediment deposition on valley floor, got {fan_sed:.2}"
         );
+    }
+
+    #[test]
+    fn watersheds_partition_dual_valley_divide_into_exact_two_basins() {
+        // Synthetic dual-valley divide: central N-S ridge at x = 32 separates
+        // Valley A draining to pour-point (16, 63) and Valley B draining to (48, 63).
+        let mut hf = HeightField::new(
+            65,
+            65,
+            WorldScale {
+                world_size_m: 3200.0,
+                max_elevation_m: 1200.0,
+                sea_level_m: 0.0,
+                tileable: false,
+            },
+        );
+        for y in 0..65 {
+            let down_y = (64 - y) as f32 * 4.0;
+            for x in 0..65 {
+                let valley_dist = if x <= 32 {
+                    (x as f32 - 16.0).abs()
+                } else {
+                    (x as f32 - 48.0).abs()
+                };
+                // Gentle lateral slope into valley trough + smooth downstream slope to y = 64
+                let ridge_bump = if x == 32 { 25.0 } else { 0.0 };
+                let i = hf.idx(x, y);
+                hf.bedrock[i] = 100.0 + down_y + valley_dist * 12.0 + ridge_bump;
+            }
+        }
+
+        let ws = compute_watersheds(&hf, 8);
+        assert_eq!(ws.basins.len(), 2, "expected exact 2-basin partition, got {:?}", ws.basins);
+        let id_left = ws.basin_ids[30 * 65 + 16];
+        let id_right = ws.basin_ids[30 * 65 + 48];
+        assert!(id_left > 0 && id_right > 0 && id_left != id_right);
+
+        // 100% of left-valley cells (x < 32) belong to Basin A; 100% of right-valley cells (x > 32) belong to Basin B
+        for y in 0..65 {
+            for x in 0..32 {
+                assert_eq!(
+                    ws.basin_ids[y * 65 + x],
+                    id_left,
+                    "left cell ({x},{y}) assigned to wrong watershed"
+                );
+            }
+            for x in 33..65 {
+                assert_eq!(
+                    ws.basin_ids[y * 65 + x],
+                    id_right,
+                    "right cell ({x},{y}) assigned to wrong watershed"
+                );
+            }
+        }
+
+        let json = ws.to_json();
+        assert!(json.contains("\"basin_count\": 2"));
+        assert!(json.contains("\"area_km2\""));
     }
 }

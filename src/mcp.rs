@@ -9,6 +9,7 @@
 use crate::dsl::{TerrainPackage, execute_pipeline, parse_dsl, preset_dsl, preset_names};
 use crate::eval::{evaluate_and_autofix, evaluate_terrain};
 use crate::gpu::{ComputeBackend, active_device_info};
+use crate::hydrology::compute_watersheds;
 use crate::io::geojson::{export_contours_geojson, export_roads_geojson};
 use crate::io::html::write_html_inspector;
 use crate::io::mesh::{
@@ -120,7 +121,7 @@ impl McpServer {
                         "\"dsl_ops\":[\"world\",\"import_dem\",\"import_geojson\",\"ridged\",\"swiss\",\"fbm\",\"warp\",\"tectonic\",\"strata\",",
                         "\"volcano\",\"canyon\",\"canyon_river\",\"glacial_valley\",\"island\",\"highland\",\"loch\",\"normalize\",",
                         "\"flatten_spline\",\"stamp_plateau\",\"auto_road\",\"overhang_cliff\",\"carve_arch\",\"carve_cave\",",
-                        "\"mask_height\",\"mask_slope\",\"mask_curvature\",\"mask_flow\",\"mask_cavity\",\"mask_insolation\",\"mask_combine\",\"mask_blur\",\"apply_hardness\",",
+                        "\"mask_height\",\"mask_slope\",\"mask_curvature\",\"mask_flow\",\"mask_cavity\",\"mask_insolation\",\"mask_watershed\",\"mask_combine\",\"mask_blur\",\"apply_hardness\",",
                         "\"erode_sw\",\"erode_drop\",\"thermal\",\"erode_glacial\",\"erode_coastal\",\"erode_wind\",\"hydro\",\"plunge_pools\",\"biome\",\"scatter\"]}}"
                     ),
                     env!("CARGO_PKG_VERSION"),
@@ -344,6 +345,11 @@ impl McpServer {
                     .unwrap_or(default_ci);
                 export_contours_geojson(&p_cnt, &pkg.field, contour_ci)
                     .map_err(|e| e.to_string())?;
+                std::fs::write(
+                    dir.join("watersheds.json"),
+                    compute_watersheds(&pkg.field, 16).to_json(),
+                )
+                .map_err(|e| e.to_string())?;
                 if !pkg.roads.is_empty() {
                     export_roads_geojson(&dir.join("roads.geojson"), &pkg.roads)
                         .map_err(|e| e.to_string())?;
@@ -414,7 +420,7 @@ impl McpServer {
                         "\"lod_pyramid_triangles\":[{},{},{},{}],\"named_masks\":{},\"volumetric_triangles\":{},",
                         "\"files\":[\"height16.png\",\"height16.r16\",\"height16_unity.raw\",\"height32.exr\",\"height32.tif\",\"height32.asc\",\"normal.png\",",
                         "\"albedo.png\",\"orm.png\",\"erosion_masks.png\",",
-                        "\"splat0.png\",\"splat1.png\",\"scatter.csv\",\"rivers.geojson\",\"contours.geojson\",",
+                        "\"splat0.png\",\"splat1.png\",\"scatter.csv\",\"rivers.geojson\",\"contours.geojson\",\"watersheds.json\",",
                         "\"terrain_lod0.glb\",\"terrain_lod1.glb\",\"terrain_lod2.glb\",\"terrain_lod3.glb\",\"terrain_pbr_lod0.glb\",\"terrain_lod0.obj\",\"terrain_lod0.usda\"]}}"
                     ),
                     escape_json_str(out_dir),
@@ -532,6 +538,7 @@ mod tests {
         assert!(tmp.join("orm.png").exists());
         assert!(tmp.join("erosion_masks.png").exists());
         assert!(tmp.join("contours.geojson").exists());
+        assert!(tmp.join("watersheds.json").exists());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -357,3 +357,16 @@
   - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
   - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**81/81**（67 单元测试 + 14 集成测试）全绿。
   - 双档 `release-lite` 体积：`lite` = **751.1 KiB (`769,168 B`, `<= 825 KB`)**、`full` = **2.20 MiB (`2,304,704 B`, `<= 2.54 MiB`)**。
+
+## `v3.5.4` — 水文流域/集水盆地分割 (`mask_watershed` / `watersheds.json`) 与零模拟管线静态诊断 (`strath inspect`)
+- **水文流域/集水盆地分割 ([`src/hydrology.rs`](./src/hydrology.rs), [`src/mask.rs`](./src/mask.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/main.rs`](./src/main.rs), [`src/mcp.rs`](./src/mcp.rs))**：
+  - 新增 `compute_watersheds`：结合 Priority-Flood 水文预处理与 $O(N)$ D8 最陡下降路径压缩，将每个网格单元精确归属至其终端汇水口，统计 Top-K 最大流域面积（$\text{km}^2$）与汇水口坐标，并支持导出标准 `watersheds.json`（`--export-all` 及 MCP `strath_export` 自动写出）。
+  - 新增 `mask_watershed(top=8, out=basins)`（第 43 个 DSL 算子）用于按河谷流域划分生态群落/地缘领地/艺术导向遮罩。
+  - 新增双谷分水岭解析单元测试严格校验 100% 左谷单元归属 Basin A、100% 右谷单元归属 Basin B。
+- **零模拟毫秒级管线诊断 ([`src/dsl.rs`](./src/dsl.rs), [`src/main.rs`](./src/main.rs))**：
+  - 新增 `inspect_pipeline` 与零 Panic CLI 子命令 `strath inspect [<file.strath> | --dsl <file> | --preset <name>] [--res <N>] [--json]`：无需运行物理模拟即可在毫秒内报告分辨率、世界尺度、算子数、token 数、GPU 融合批次数、命名遮罩创建/消费/未解析依赖、3D 体积特征、自动公路数及预估 Host RAM / GPU VRAM 占用（MiB）。
+- **全栈三目标验证、安全审计与体积核验**：
+  - `#![forbid(unsafe_code)]`：`0` `unsafe`、`0` 生产 `.unwrap()/.expect()`。
+  - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
+  - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**84/84**（69 单元测试 + 15 集成测试）全绿。
+  - 双档 `release-lite` 体积：`lite` = **767.4 KiB (`785,808 B`, `<= 840 KB`)**、`full` = **2.21 MiB (`2,321,344 B`, `<= 2.56 MiB`)**。

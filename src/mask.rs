@@ -4,6 +4,7 @@
 //! - Mask-driven rock hardness painting & selective terrain/erosion/scatter modulation
 
 use crate::field::HeightField;
+use crate::hydrology::compute_watersheds;
 use crate::parallel::par_for_each_row_mut;
 use std::collections::BTreeMap;
 
@@ -631,6 +632,29 @@ pub fn mask_insolation(hf: &HeightField, latitude_deg: f32) -> MaskField {
         width: field.width,
         height: field.height,
         values: field.insolation,
+    }
+}
+
+/// Procedural selector encoding the top `top_k` hydrological drainage basins (watersheds)
+/// into distinct normalized `[0.0, 1.0]` levels (`0.0` = outside top-K, `rank / K` for top-K).
+pub fn mask_watershed(hf: &HeightField, top_k: usize) -> MaskField {
+    let ws = compute_watersheds(hf, top_k.max(1));
+    let denom = ws.basins.len().max(1) as f32;
+    let values = ws
+        .basin_ids
+        .iter()
+        .map(|&id| {
+            if id == 0 {
+                0.0
+            } else {
+                (id as f32 / denom).clamp(0.0, 1.0)
+            }
+        })
+        .collect();
+    MaskField {
+        width: ws.width,
+        height: ws.height,
+        values,
     }
 }
 
