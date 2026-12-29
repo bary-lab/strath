@@ -769,3 +769,19 @@
   - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
   - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**234/234**（189 单元测试 + 45 集成测试）全绿！
   - 双档 `release-lite` 体积：`lite` = **864.9 KiB (`885,680 B`, `<= 875 KiB`)**、`full` = **2.31 MiB (`2,420,960 B`, `<= 2.38 MiB`)**。
+
+## `v3.5.34` — 历史性里程碑：正式跨入 **100 DSL 算子殿堂** + 双向无损 JSON 管线 IR (`strath ir`) + **246/246** 双模式测试全绿（最终封版）
+- **压轴 3 大旗舰算子，正式达成 100 DSL 算子里程碑（97 → 100 DSL 算子，MCP `strath_list` 精确暴露 `ops.len() == 100`！）**：
+  - **#98 `canyon_slot`**（[`src/tectonics.rs`](./src/tectonics.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs)）：Antelope/Zion 风格狭缝峡谷深切算子（`CanyonSlotConfig`、`apply_canyon_slot`），在高原台面沿任意方位与双谐波蜿蜒度深切窄壁陡崖峡谷（带沉积岩阶梯侧壁与谷底冲积/浅溪），支持 `mask=<name>`；解析单测验证谷心深度显著下切（`> 180 m`）、谷壁陡峭（`> 35°`）、远离谷道的高原面严格零扰动（`delta == 0.0`）且位级确定。
+  - **#99 `estuary`**（[`src/tectonics.rs`](./src/tectonics.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs)）：Savenije (2005) 指数展宽潮汐漏斗河口与潮间带滩涂算子（`EstuaryConfig`、`apply_estuary`），沿出海方位按 $W(s) = W_{\text{head}}(W_{\text{mouth}}/W_{\text{head}})^s$ 指数展宽入海口，雕琢加深潮下主河槽与海平面附近平缓潮间带淤泥滩涂，支持 `mask=<name>`；解析单测验证出海端开口宽度严格超过上游端 `2×` 以上（东西/南北多方位均成立）、潮间带平滑过渡且位级确定。
+  - **#100 `mask_biome_index`**（[`src/mask.rs`](./src/mask.rs), [`src/dsl.rs`](./src/dsl.rs), [`src/mcp.rs`](./src/mcp.rs), [`src/wasm_api.rs`](./src/wasm_api.rs)）：第 100 号收官算子！Whittaker / Holdridge 生态植被肥力遮罩（`BiomeIndexConfig`、`BiomeIndexField`、`compute_biome_index`、`mask_biome_index`），融合海拔生物温度直减率、区域降水与汇水湿润度、陡崖坡度上限与松散沉积物土层厚度输出 `[0, 1]` 连续植被肥力遮罩，并将 `biome: {mean_fertility, vegetated_pct, barren_pct}` 透传至 `wasm_api::generate_and_eval_json`；解析单测严格验证“低中海拔缓坡湿润冲积区 > 高海拔严寒区 / 陡峭绝壁 / 水下零肥力”与干湿气候敏感性。
+- **双向无损 JSON 管线中间表示（[`src/dsl.rs`](./src/dsl.rs), [`src/lib.rs`](./src/lib.rs), [`src/main.rs`](./src/main.rs), [`src/wasm_api.rs`](./src/wasm_api.rs)）**：
+  - 公开 `pipeline_to_ir_json(source: &str) -> Result<String, StrathError>` 与 `ir_json_to_pipeline(json: &str) -> Result<String, StrathError>`：零新增外部依赖、零 `HashMap` 引入，采用纯手写 RFC 8259 字节游标支持 UTF-16 代理对与字符串/数值/布尔参数解析、严格畸形 JSON 零 Panic 拒斥；
+  - 新增 CLI `strath ir <input.strath|input.json> [--to-json | --to-dsl] [--out <file>]`（默认按 `.json`/`.strath` 扩展名自动识别方向）与 `wasm_api::strath_dsl_to_ir_json` / `strath_ir_to_dsl_json`；
+  - 严格验证全部 4 大内置预设与复杂多步遮罩管线经 `DSL → IR JSON → DSL` 往返后地形高度场与原 DSL **位级完全一致（`max_abs_diff == 0.0`）**。
+- **Rust 1.101 Clippy 全仓清理 & `__DATA_CONST` 分页守卫 & 封版门禁核验**：
+  - 同步清零 `tests/integration.rs`、`src/io/dem.rs`、`src/level.rs`、`src/field.rs`、`src/hydrology.rs`、`src/gpu.rs` 与 `src/mask.rs` 中全部 `clippy::needless_range_loop` 隐患并压缩 `__DATA_CONST` 至 `49,048 B <= 49,152 B`（稳定守住 3 个 Mach-O 分页！）。
+  - `#![forbid(unsafe_code)]`：`0` `unsafe`、`0` 生产 `.unwrap()/.expect()`。
+  - `wasm32-unknown-unknown` 检查 + 双模式严格 Clippy (`-D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings`)：**0 警告**。
+  - `RUSTFLAGS="-D warnings" cargo test`（`full` Metal GPU & `lite` CPU 双模式）：**246/246**（200 单元测试 + 46 集成测试）全绿！
+  - 双档 `release-lite` 体积：`lite` = **881.2 KiB (`902,304 B`, `<= 895 KiB`)**、`full` = **2.32 MiB (`2,437,584 B`, `<= 2.40 MiB`)**。

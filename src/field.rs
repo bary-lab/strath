@@ -273,13 +273,14 @@ impl HeightField {
         let (lo, hi) = self.elevation_range();
         let span = (hi - lo).max(1e-6);
         let target_span = max_m - min_m;
-        for i in 0..self.len() {
-            let h = self.bedrock[i] + self.sediment[i];
+        let ratio = target_span / span;
+        for (bv, sv) in self.bedrock.iter_mut().zip(&mut self.sediment) {
+            let h = *bv + *sv;
             let t = (h - lo) / span;
             let new_h = min_m + t * target_span;
-            let sed_scaled = self.sediment[i] * (target_span / span);
-            self.sediment[i] = sed_scaled.max(0.0);
-            self.bedrock[i] = new_h - self.sediment[i];
+            let sed_scaled = (*sv * ratio).max(0.0);
+            *sv = sed_scaled;
+            *bv = new_h - sed_scaled;
         }
     }
 

@@ -22,4 +22,4 @@ pub mod tiling;
 pub mod volumetric;
 pub mod wasm_api;
 
-pub use dsl::{StrathError, format_pipeline_dsl};
+pub use dsl::{StrathError, format_pipeline_dsl, ir_json_to_pipeline, pipeline_to_ir_json};

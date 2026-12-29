@@ -4,8 +4,8 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Instant;
 use strath::dsl::{
-    benchmark_pipeline, execute_pipeline, format_pipeline_dsl, inspect_pipeline, parse_dsl,
-    preset_dsl, preset_names,
+    benchmark_pipeline, execute_pipeline, format_pipeline_dsl, inspect_pipeline,
+    ir_json_to_pipeline, parse_dsl, pipeline_to_ir_json, preset_dsl, preset_names,
 };
 use strath::erosion::{DropletConfig, ShallowWaterConfig, ThermalConfig};
 use strath::eval::{
@@ -63,6 +63,8 @@ fn print_usage() {
             "                 [--res <N>] [--seed <S>] [--cpu] [--tx-height 30] [--rx-height 20]\n",
             "                 [--freq-ghz 2.4] [--samples 257] [--earth-curvature] [--json]\n",
             "  strath inspect [<file.strath> | --dsl <file> | --preset <name>] [--res <N>] [--json]\n",
+            "  strath fmt     <file.strath> [--check | --write]\n",
+            "  strath ir      <input.strath|input.json> [--to-json | --to-dsl] [--out <file>]\n",
             "  strath fmt     <input.strath> [--check | --write]\n",
             "  strath bench   [<file.strath> | --dsl <file> | --preset <name>] [--res 256] [--cpu] [--json]\n",
             "                 [--sizes 1024,2048,4096] [--iters 200] [--droplets 250000] [--cpu-compare]\n",
@@ -1128,6 +1130,45 @@ fn cmd_fmt(args: &[String]) -> Result<(), String> {
 }
 
 #[inline(never)]
+fn cmd_ir(args: &[String]) -> Result<(), String> {
+    const VFLAGS: &str = "--out";
+    let (positional, flag_args) = split_positional_and_flags("ir", args, VFLAGS)?;
+    let parsed = ParsedArgs::parse("ir", &flag_args, VFLAGS, "--to-json --to-dsl")?;
+    let to_json = parsed.has("--to-json");
+    let to_dsl = parsed.has("--to-dsl");
+    if to_json && to_dsl {
+        return Err("`strath ir` cannot combine `--to-json` and `--to-dsl`".into());
+    }
+    let path_str = positional.ok_or_else(|| {
+        "usage: `strath ir <input.strath|input.json> [--to-json | --to-dsl] [--out <file>]`"
+            .to_string()
+    })?;
+    let path = Path::new(path_str);
+    let src = std::fs::read_to_string(path).map_err(|e| io_err("read", path, e))?;
+    let is_json_in = if to_dsl {
+        true
+    } else if to_json {
+        false
+    } else {
+        path_str
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("json"))
+    };
+    let output = if is_json_in {
+        ir_json_to_pipeline(&src)?
+    } else {
+        pipeline_to_ir_json(&src)?
+    };
+    if let Some(out_str) = parsed.str_opt("--out") {
+        let out_path = Path::new(out_str);
+        std::fs::write(out_path, &output).map_err(|e| io_err("write", out_path, e))?;
+    } else {
+        print!("{output}");
+    }
+    Ok(())
+}
+
+#[inline(never)]
 fn cmd_bench(args: &[String]) -> Result<(), String> {
     const VFLAGS: &str = "--sizes --iters --droplets --preset --dsl --res --seed";
     let (positional, flag_args) = split_positional_and_flags("bench", args, VFLAGS)?;
@@ -1310,6 +1351,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "los" => cmd_los(rest),
         "inspect" => cmd_inspect(rest),
         "fmt" => cmd_fmt(rest),
+        "ir" => cmd_ir(rest),
         "bench" => cmd_bench(rest),
         "mcp" => {
             let _ = ParsedArgs::parse("mcp", rest, "", "")?;

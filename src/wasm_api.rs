@@ -5,8 +5,8 @@
 //! with zero filesystem calls, zero `unsafe`, and zero panics on malformed user input.
 
 use crate::dsl::{
-    benchmark_pipeline, execute_pipeline, format_pipeline_dsl, inspect_pipeline, parse_dsl,
-    preset_dsl,
+    benchmark_pipeline, execute_pipeline, format_pipeline_dsl, inspect_pipeline,
+    ir_json_to_pipeline, parse_dsl, pipeline_to_ir_json, preset_dsl,
 };
 use crate::eval::{
     LosLinkConfig, analyze_los_link, compute_terrain_diff, evaluate_terrain, extract_profile,
@@ -244,6 +244,13 @@ pub fn generate_and_eval_json(
         ),
         None => "null".to_string(),
     };
+    let biome_idx_json = match &pkg.biome_index {
+        Some(bi) => format!(
+            "{{\"mean_fertility\":{:.4},\"vegetated_pct\":{:.2},\"barren_pct\":{:.2}}}",
+            bi.mean_fertility, bi.vegetated_pct, bi.barren_pct
+        ),
+        None => "null".to_string(),
+    };
     let lava_json: Vec<String> = pkg
         .lava_flows
         .iter()
@@ -340,6 +347,7 @@ pub fn generate_and_eval_json(
             "  \"traversability\": {},\n",
             "  \"ridges\": {},\n",
             "  \"snowline\": {},\n",
+            "  \"biome\": {},\n",
             "  \"lava_flows\": [{}],\n",
             "  \"eval\": {}\n",
             "}}"
@@ -382,6 +390,7 @@ pub fn generate_and_eval_json(
         trav_json,
         ridges_json,
         snowline_json,
+        biome_idx_json,
         lava_json.join(","),
         eval.to_json()
     ))
@@ -407,6 +416,25 @@ pub fn strath_format_dsl_json(dsl: &str) -> Result<String, String> {
         changed,
         pipe.stages.len(),
         escape_json_str(&formatted)
+    ))
+}
+
+/// Converts a `.strath` pipeline DSL string (or built-in preset name) into lossless JSON Pipeline
+/// IR purely in memory (WASM-safe, zero file I/O).
+pub fn strath_dsl_to_ir_json(dsl_or_preset: &str) -> Result<String, String> {
+    let src = resolve_dsl_source(dsl_or_preset, 512, None)?;
+    pipeline_to_ir_json(&src)
+}
+
+/// Converts a lossless JSON Pipeline IR string back into canonical formatted `.strath` DSL purely
+/// in memory, returning an RFC 8259 JSON envelope `{status, stage_count, dsl}`.
+pub fn strath_ir_to_dsl_json(ir_json: &str) -> Result<String, String> {
+    let dsl = ir_json_to_pipeline(ir_json)?;
+    let pipe = parse_dsl(&dsl)?;
+    Ok(format!(
+        "{{\"status\":\"ok\",\"stage_count\":{},\"dsl\":\"{}\"}}",
+        pipe.stages.len(),
+        escape_json_str(&dsl)
     ))
 }
 
@@ -1246,5 +1274,50 @@ world res=64 size=2048 max_h=2400 sea=0 seed=97
 
         assert!(strath_format_dsl_json("").is_err());
         assert!(strath_format_dsl_json("world res=64 | ridged broken").is_err());
+    }
+
+    #[test]
+    fn wasm_api_supports_100th_op_biome_index_canyon_slot_estuary_and_ir_roundtrip() {
+        let dsl = "\
+world res=64 size=2048 max_h=2400 sea=0 seed=100
+| fbm freq=1.2 oct=4 amp=900 mode=replace
+| normalize min=40 max=1200
+| canyon_slot x=0.35 y=0.5 azimuth=0 length=1200 width=95 depth=240 meander=55 freq=1.5 strata=5 seed=100
+| estuary x=0.75 y=0.5 azimuth=90 length=950 head_width=70 mouth_width=460 depth=22 tidal_flat=3.5 sea_level=0 seed=100
+| mask_biome_index treeline=1600 max_slope=42 moisture=1.15 sediment_weight=0.25 out=biome_mask
+| hydro fill_lakes=false carve=0
+| biome theme=canyon
+";
+        let out = generate_and_eval_json(dsl, 64, None).unwrap();
+        let parsed = parse_json(&out).unwrap();
+        let bi = parsed.get("biome").expect("biome telemetry must exist");
+        assert!(bi.get("mean_fertility").and_then(JsonVal::as_f64).unwrap_or(0.0) > 0.05);
+        assert!(bi.get("vegetated_pct").and_then(JsonVal::as_f64).unwrap_or(0.0) > 5.0);
+        assert!(bi.get("barren_pct").and_then(JsonVal::as_f64).is_some());
+
+        let ir = strath_dsl_to_ir_json(dsl).unwrap();
+        let back_env = strath_ir_to_dsl_json(&ir).unwrap();
+        let back_parsed = parse_json(&back_env).unwrap();
+        assert_eq!(back_parsed.get("status").and_then(JsonVal::as_str), Some("ok"));
+        assert_eq!(back_parsed.get("stage_count").and_then(JsonVal::as_f64), Some(8.0));
+        let back_dsl = back_parsed.get("dsl").and_then(JsonVal::as_str).unwrap();
+        let out2 = generate_and_eval_json(back_dsl, 64, None).unwrap();
+        assert_eq!(out, out2, "WASM IR roundtrip must produce identical JSON output");
+    }
+
+    #[test]
+    fn wasm_api_ir_roundtrips_all_builtin_presets_and_rejects_bad_inputs() {
+        for preset in ["alpine", "canyon", "volcanic", "highland"] {
+            let ir = strath_dsl_to_ir_json(preset).unwrap();
+            let env = strath_ir_to_dsl_json(&ir).unwrap();
+            let parsed = parse_json(&env).unwrap();
+            let dsl = parsed.get("dsl").and_then(JsonVal::as_str).unwrap();
+            let insp1 = inspect_dsl_json(preset, Some(256)).unwrap();
+            let insp2 = inspect_dsl_json(dsl, Some(256)).unwrap();
+            assert_eq!(insp1, insp2, "WASM IR roundtrip inspect mismatch for `{preset}`");
+        }
+        assert!(strath_dsl_to_ir_json("").is_err());
+        assert!(strath_ir_to_dsl_json("").is_err());
+        assert!(strath_ir_to_dsl_json("{\"ir_version\":1,\"stages\":[]}").is_err());
     }
 }

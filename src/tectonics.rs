@@ -3029,6 +3029,316 @@ pub fn apply_salt_flat(hf: &mut HeightField, cfg: SaltFlatConfig) {
     }
 }
 
+/// Configuration for narrow steep-walled slot canyon incision (`canyon_slot`, DSL op #98).
+#[derive(Debug, Clone, Copy)]
+pub struct CanyonSlotConfig {
+    /// Center X in normalized `[0, 1]` or meters if `> 1.0` (default `0.5`).
+    pub x: f32,
+    /// Center Y in normalized `[0, 1]` or meters if `> 1.0` (default `0.5`).
+    pub y: f32,
+    /// Canyon axis azimuth in compass degrees (`0=N`, `90=E`, `180=S`, `270=W`, default `90.0`).
+    pub azimuth_deg: f32,
+    /// Total slot canyon length in meters (default `2400.0`).
+    pub length_m: f32,
+    /// Rim-to-rim slot canyon width in meters (default `65.0`).
+    pub width_m: f32,
+    /// Vertical canyon incision depth in meters (default `260.0`).
+    pub depth_m: f32,
+    /// Lateral sinuous meander amplitude in meters (default `120.0`).
+    pub meander_amp_m: f32,
+    /// Number of sinuous meander cycles along canyon length (default `2.0`).
+    pub meander_freq: f32,
+    /// Subtle sedimentary rock strata ledge count along canyon walls (`0..=16`, default `5`).
+    pub strata_steps: u32,
+    /// Deterministic seed controlling meander phase (default `42`).
+    pub seed: u32,
+}
+
+impl Default for CanyonSlotConfig {
+    fn default() -> Self {
+        Self {
+            x: 0.5,
+            y: 0.5,
+            azimuth_deg: 90.0,
+            length_m: 2400.0,
+            width_m: 65.0,
+            depth_m: 260.0,
+            meander_amp_m: 120.0,
+            meander_freq: 2.0,
+            strata_steps: 5,
+            seed: 42,
+        }
+    }
+}
+
+/// Carves a narrow, steep-walled Antelope/Zion-style slot canyon with sinuous meanders, subtle
+/// sedimentary wall ledges, and a thin alluvial floor while leaving distant plateau terrain
+/// completely untouched (`delta == 0.0` outside the canyon envelope).
+#[inline(never)]
+pub fn apply_canyon_slot(hf: &mut HeightField, cfg: CanyonSlotConfig) {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    if w < 3 || h < 3 || cfg.depth_m <= 0.0 {
+        return;
+    }
+
+    let world = hf.scale.world_size_m.max(1.0);
+    let cell_m = hf.cell_size_m().max(0.25);
+    let cx = if cfg.x.abs() <= 1.0 { cfg.x * world } else { cfg.x };
+    let cy = if cfg.y.abs() <= 1.0 { cfg.y * world } else { cfg.y };
+    let half_len = (cfg.length_m * 0.5).clamp(cell_m * 2.0, world * 2.0);
+    let half_w = (cfg.width_m * 0.5).clamp(cell_m * 0.75, world * 0.5);
+    let depth = cfg.depth_m.clamp(1.0, 2500.0);
+    let m_amp = cfg.meander_amp_m.clamp(0.0, world * 0.45);
+    let m_freq = cfg.meander_freq.clamp(0.0, 12.0);
+    let steps = cfg.strata_steps.min(16) as f32;
+
+    let az = cfg.azimuth_deg.to_radians();
+    let dir_x = az.sin();
+    let dir_y = -az.cos();
+    let perp_x = az.cos();
+    let perp_y = az.sin();
+
+    let phase1 = ((cfg.seed.wrapping_mul(747_796_405) ^ 0x9E37_79B9) & 0xFFFF) as f32
+        * (std::f32::consts::TAU / 65_536.0);
+    let phase2 = ((cfg.seed.wrapping_mul(2_891_336_453) ^ 0x517C_C1B7) & 0xFFFF) as f32
+        * (std::f32::consts::TAU / 65_536.0);
+    let end_taper = (half_len * 0.14).max(half_w * 1.2);
+    let max_reach_across = half_w + m_amp + cell_m;
+
+    let bed = &mut hf.bedrock[..n];
+    let sed = &mut hf.sediment[..n];
+    let hard = &mut hf.hardness[..n];
+    let rdep = &mut hf.river_depth[..n];
+
+    for y in 0..h {
+        let dy = y as f32 * cell_m - cy;
+        let row_off = y * w;
+        let b_row = &mut bed[row_off..row_off + w];
+        let s_row = &mut sed[row_off..row_off + w];
+        let hd_row = &mut hard[row_off..row_off + w];
+        let rd_row = &mut rdep[row_off..row_off + w];
+        for (x, (((bv, sv), hdv), rdv)) in b_row
+            .iter_mut()
+            .zip(s_row)
+            .zip(hd_row)
+            .zip(rd_row)
+            .enumerate()
+        {
+            let dx = x as f32 * cell_m - cx;
+            let along = dx * dir_x + dy * dir_y;
+            let abs_along = along.abs();
+            if abs_along >= half_len {
+                continue;
+            }
+            let across = dx * perp_x + dy * perp_y;
+            if across.abs() >= max_reach_across {
+                continue;
+            }
+
+            let t_end = 1.0 - smoothstep(half_len - end_taper, half_len, abs_along);
+            if t_end <= 1e-5 {
+                continue;
+            }
+
+            let s = (along + half_len) / (2.0 * half_len);
+            let center_off = m_amp
+                * t_end
+                * (0.72 * (std::f32::consts::TAU * m_freq * s + phase1).sin()
+                    + 0.28 * (std::f32::consts::TAU * 2.0 * m_freq * s + phase2).sin());
+            let dist = (across - center_off).abs();
+            let u = dist / half_w;
+            if u >= 1.0 {
+                continue;
+            }
+
+            let raw_wall = smoothstep(0.22, 0.96, u).powf(1.55);
+            let wall = if steps > 0.0 && u > 0.22 && u < 0.96 {
+                let ledge = (raw_wall * steps * std::f32::consts::TAU).sin() * (0.045 / steps.sqrt());
+                (raw_wall + ledge).clamp(0.0, 1.0)
+            } else {
+                raw_wall
+            };
+            let cut = depth * (1.0 - wall) * t_end;
+            if cut > 1e-5 {
+                let from_sed = (*sv).min(cut);
+                *sv -= from_sed;
+                *bv -= cut - from_sed;
+
+                if u < 0.30 {
+                    let floor_w = (1.0 - u / 0.30) * t_end;
+                    *sv += 1.6 * floor_w;
+                    let r = 1.8 * floor_w;
+                    if r > *rdv {
+                        *rdv = r;
+                    }
+                    *hdv = (*hdv * (1.0 - 0.35 * floor_w)).clamp(0.15, 0.95);
+                } else {
+                    *hdv = (*hdv + 0.18 * (1.0 - u) * t_end).clamp(0.15, 0.98);
+                }
+            }
+        }
+    }
+}
+
+/// Configuration for exponentially flared tidal funnel estuary & intertidal mudflats (`estuary`, DSL op #99).
+#[derive(Debug, Clone, Copy)]
+pub struct EstuaryConfig {
+    /// Estuary center X in normalized `[0, 1]` or meters if `> 1.0` (default `0.5`).
+    pub x: f32,
+    /// Estuary center Y in normalized `[0, 1]` or meters if `> 1.0` (default `0.5`).
+    pub y: f32,
+    /// Seaward direction azimuth in compass degrees (`0=N`, `90=E`, `180=S`, `270=W`, default `90.0`).
+    pub azimuth_deg: f32,
+    /// Total estuarine reach length from upstream river head to seaward mouth in meters (default `1600.0`).
+    pub length_m: f32,
+    /// Narrow upstream river-head width in meters (default `70.0`).
+    pub head_width_m: f32,
+    /// Wide exponentially flared seaward mouth width in meters (default `520.0`).
+    pub mouth_width_m: f32,
+    /// Subtidal main channel depth below sea level at the mouth in meters (default `24.0`).
+    pub depth_m: f32,
+    /// Intertidal mudflat elevation band half-range around sea level in meters (default `3.5`).
+    pub tidal_flat_m: f32,
+    /// Optional sea level override in meters (`None` = use `hf.scale.sea_level_m`).
+    pub sea_level_m: Option<f32>,
+    /// Deterministic seed controlling gentle tidal channel sinuosity (default `42`).
+    pub seed: u32,
+}
+
+impl Default for EstuaryConfig {
+    fn default() -> Self {
+        Self {
+            x: 0.5,
+            y: 0.5,
+            azimuth_deg: 90.0,
+            length_m: 1600.0,
+            head_width_m: 70.0,
+            mouth_width_m: 520.0,
+            depth_m: 24.0,
+            tidal_flat_m: 3.5,
+            sea_level_m: None,
+            seed: 42,
+        }
+    }
+}
+
+/// Sculpts a convergent tidal funnel estuary (`W(s) = W_head * (W_mouth / W_head)^s`, Savenije 2005)
+/// flaring exponentially toward `azimuth_deg`, with a deepening subtidal main channel and smoothly
+/// graded intertidal silt mudflats near sea level.
+#[inline(never)]
+pub fn apply_estuary(hf: &mut HeightField, cfg: EstuaryConfig) {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    if w < 3 || h < 3 || cfg.length_m <= 0.0 {
+        return;
+    }
+
+    let world = hf.scale.world_size_m.max(1.0);
+    let cell_m = hf.cell_size_m().max(0.25);
+    let cx = if cfg.x.abs() <= 1.0 { cfg.x * world } else { cfg.x };
+    let cy = if cfg.y.abs() <= 1.0 { cfg.y * world } else { cfg.y };
+    let len = cfg.length_m.clamp(cell_m * 4.0, world * 2.5);
+    let half_len = len * 0.5;
+    let head_w = cfg.head_width_m.clamp(cell_m * 1.5, world * 0.5);
+    let mouth_w = cfg.mouth_width_m.clamp(head_w * 1.1, world * 1.2);
+    let flare_ratio = mouth_w / head_w;
+    let depth = cfg.depth_m.clamp(1.0, 300.0);
+    let flat_band = cfg.tidal_flat_m.clamp(0.25, 30.0);
+    let sea = cfg.sea_level_m.unwrap_or(hf.scale.sea_level_m);
+
+    let az = cfg.azimuth_deg.to_radians();
+    let dir_x = az.sin();
+    let dir_y = -az.cos();
+    let perp_x = az.cos();
+    let perp_y = az.sin();
+
+    let phase = ((cfg.seed.wrapping_mul(1_597_334_677) ^ 0xA5A5_5A5A) & 0xFFFF) as f32
+        * (std::f32::consts::TAU / 65_536.0);
+    let heights = hf.combined_heights();
+
+    let bed = &mut hf.bedrock[..n];
+    let sed = &mut hf.sediment[..n];
+    let hard = &mut hf.hardness[..n];
+    let rdep = &mut hf.river_depth[..n];
+
+    for y in 0..h {
+        let dy = y as f32 * cell_m - cy;
+        let row_off = y * w;
+        let h_row = &heights[row_off..row_off + w];
+        let b_row = &mut bed[row_off..row_off + w];
+        let s_row = &mut sed[row_off..row_off + w];
+        let hd_row = &mut hard[row_off..row_off + w];
+        let rd_row = &mut rdep[row_off..row_off + w];
+        for (x, ((((&z, bv), sv), hdv), rdv)) in h_row
+            .iter()
+            .zip(b_row)
+            .zip(s_row)
+            .zip(hd_row)
+            .zip(rd_row)
+            .enumerate()
+        {
+            if !z.is_finite() {
+                continue;
+            }
+            let dx = x as f32 * cell_m - cx;
+            let along = dx * dir_x + dy * dir_y;
+            if along < -half_len || along > half_len {
+                continue;
+            }
+
+            let s = ((along + half_len) / len).clamp(0.0, 1.0);
+            let head_taper = smoothstep(0.0, 0.10, s);
+            let half_w = 0.5 * head_w * flare_ratio.powf(s);
+            let sinuosity = (half_w * 0.14) * (std::f32::consts::TAU * 1.15 * s + phase).sin();
+            let across = dx * perp_x + dy * perp_y - sinuosity;
+            let u = across.abs() / half_w.max(1.0);
+            if u >= 1.35 {
+                continue;
+            }
+
+            let bank_blend = (1.0 - smoothstep(0.95, 1.35, u)) * head_taper;
+            if bank_blend <= 1e-5 {
+                continue;
+            }
+
+            let chan_depth = depth * (0.42 + 0.58 * s);
+            let target_z = if u < 0.48 {
+                let cu = u / 0.48;
+                let bed_shape = 1.0 - smoothstep(0.0, 1.0, cu);
+                sea - chan_depth * bed_shape - flat_band * 0.25 * (1.0 - bed_shape)
+            } else {
+                let fu = ((u - 0.48) / 0.52).clamp(0.0, 1.0);
+                sea - flat_band * 0.25 + flat_band * 1.25 * smoothstep(0.0, 1.0, fu)
+            };
+
+            let new_z = z + (target_z - z) * bank_blend;
+            let delta = new_z - z;
+            if delta < 0.0 {
+                let cut = -delta;
+                let from_sed = (*sv).min(cut);
+                *sv -= from_sed;
+                *bv -= cut - from_sed;
+            } else {
+                *sv += delta;
+            }
+
+            if u < 1.0 {
+                let silt_w = (1.0 - u) * head_taper;
+                *hdv = (*hdv * (1.0 - 0.45 * silt_w)).clamp(0.12, 0.95);
+                if new_z < sea {
+                    let wd = (sea - new_z) * head_taper;
+                    if wd > *rdv {
+                        *rdv = wd;
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[inline]
 pub fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
@@ -4128,5 +4438,175 @@ mod tests {
             }
         }
         assert!(p_max - p_min > 0.05 && p_max - p_min <= 0.50);
+    }
+
+    #[test]
+    fn canyon_slot_carves_deep_steep_slot_leaves_far_plateau_untouched_and_is_deterministic() {
+        let scale = WorldScale {
+            world_size_m: 1280.0,
+            max_elevation_m: 1000.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let mut a = HeightField::new(65, 65, scale);
+        a.bedrock.fill(800.0);
+        let mut b = a.clone();
+
+        let cfg = CanyonSlotConfig {
+            x: 0.5,
+            y: 0.5,
+            azimuth_deg: 90.0,
+            length_m: 900.0,
+            width_m: 90.0,
+            depth_m: 260.0,
+            meander_amp_m: 45.0,
+            meander_freq: 1.5,
+            strata_steps: 5,
+            seed: 19,
+        };
+        apply_canyon_slot(&mut a, cfg);
+        apply_canyon_slot(&mut b, cfg);
+
+        assert_eq!(a.count_non_finite(), 0);
+        assert_eq!(a.bedrock, b.bedrock);
+        assert_eq!(a.sediment, b.sediment);
+
+        let hs = a.combined_heights();
+        let min_center = (20..=44)
+            .map(|y| hs[y * 65 + 32])
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            800.0 - min_center > 180.0,
+            "slot canyon should carve deeply: min_center={min_center}"
+        );
+
+        let cell_m = a.cell_size_m();
+        let mut max_wall_deg = 0.0f32;
+        for y in 20..=44 {
+            let dz = (hs[(y + 1) * 65 + 32] - hs[(y - 1) * 65 + 32]).abs() / (2.0 * cell_m);
+            max_wall_deg = max_wall_deg.max(dz.atan().to_degrees());
+        }
+        assert!(
+            max_wall_deg > 35.0,
+            "slot canyon walls should be steep (>35 deg), got {max_wall_deg:.1} deg"
+        );
+
+        for y in (0..=6).chain(58..65) {
+            for x in 0..65 {
+                assert!(
+                    (hs[y * 65 + x] - 800.0).abs() < 1e-5,
+                    "far plateau perturbed at ({x},{y}): {}",
+                    hs[y * 65 + x]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn estuary_flares_exponentially_toward_sea_with_smooth_tidal_flats_and_is_deterministic() {
+        let scale = WorldScale {
+            world_size_m: 1280.0,
+            max_elevation_m: 300.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let mut a = HeightField::new(65, 65, scale);
+        for y in 0..65 {
+            for x in 0..65 {
+                let u = x as f32 / 64.0;
+                a.bedrock[y * 65 + x] = 45.0 * (1.0 - 0.65 * u);
+            }
+        }
+        let mut b = a.clone();
+
+        let cfg = EstuaryConfig {
+            x: 0.5,
+            y: 0.5,
+            azimuth_deg: 90.0,
+            length_m: 1000.0,
+            head_width_m: 80.0,
+            mouth_width_m: 560.0,
+            depth_m: 26.0,
+            tidal_flat_m: 3.5,
+            sea_level_m: Some(0.0),
+            seed: 42,
+        };
+        apply_estuary(&mut a, cfg);
+        apply_estuary(&mut b, cfg);
+
+        assert_eq!(a.count_non_finite(), 0);
+        assert_eq!(a.bedrock, b.bedrock);
+        assert_eq!(a.sediment, b.sediment);
+
+        let hs = a.combined_heights();
+        let upstream_w = (0..65).filter(|&y| hs[y * 65 + 18] <= 4.0).count();
+        let mouth_w = (0..65).filter(|&y| hs[y * 65 + 52] <= 4.0).count();
+        assert!(
+            upstream_w >= 2 && mouth_w >= upstream_w * 2,
+            "estuary must flare strongly seaward: upstream_w={upstream_w}, mouth_w={mouth_w}"
+        );
+
+        let intertidal_cnt = (0..65)
+            .filter(|&y| (-5.0..=5.0).contains(&hs[y * 65 + 52]))
+            .count();
+        assert!(
+            intertidal_cnt >= 4,
+            "estuary should form graded intertidal tidal flats near sea level: count={intertidal_cnt}"
+        );
+    }
+
+    #[test]
+    fn canyon_slot_and_estuary_honor_north_south_azimuth_orientation() {
+        let scale = WorldScale {
+            world_size_m: 1280.0,
+            max_elevation_m: 1000.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        // North-South slot canyon (azimuth=0) cuts along x = 32, leaving x <= 6 and x >= 58 untouched
+        let mut slot = HeightField::new(65, 65, scale);
+        slot.bedrock.fill(700.0);
+        apply_canyon_slot(
+            &mut slot,
+            CanyonSlotConfig {
+                azimuth_deg: 0.0,
+                length_m: 850.0,
+                width_m: 80.0,
+                depth_m: 200.0,
+                meander_amp_m: 25.0,
+                ..CanyonSlotConfig::default()
+            },
+        );
+        let hs = slot.combined_heights();
+        let center_drop = 700.0
+            - (22..=42)
+                .map(|x| hs[32 * 65 + x])
+                .fold(f32::INFINITY, f32::min);
+        assert!(center_drop > 150.0, "N-S slot canyon should cut deeply: {center_drop}");
+        assert!((hs[32 * 65 + 4] - 700.0).abs() < 1e-5);
+        assert!((hs[32 * 65 + 60] - 700.0).abs() < 1e-5);
+
+        // South-flaring estuary (azimuth=180) is wider at y=52 than at y=18
+        let mut est = HeightField::new(65, 65, scale);
+        est.bedrock.fill(25.0);
+        apply_estuary(
+            &mut est,
+            EstuaryConfig {
+                azimuth_deg: 180.0,
+                length_m: 1000.0,
+                head_width_m: 70.0,
+                mouth_width_m: 500.0,
+                depth_m: 22.0,
+                sea_level_m: Some(0.0),
+                ..EstuaryConfig::default()
+            },
+        );
+        let eh = est.combined_heights();
+        let north_w = (0..65).filter(|&x| eh[18 * 65 + x] <= 4.0).count();
+        let south_w = (0..65).filter(|&x| eh[52 * 65 + x] <= 4.0).count();
+        assert!(
+            north_w >= 2 && south_w >= north_w * 2,
+            "southward estuary must flare wider toward +y: north_w={north_w}, south_w={south_w}"
+        );
     }
 }

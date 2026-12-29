@@ -1834,9 +1834,9 @@ mod tests {
         // All lake surface elevations must lie on a single flat mirror plane
         let mut lo = f32::INFINITY;
         let mut hi = f32::NEG_INFINITY;
-        for i in 0..hf.len() {
-            if hf.lake[i] > 0.5 {
-                let s = hf.elevation_idx(i) + hf.lake[i];
+        for (i, &lk) in hf.lake.iter().enumerate() {
+            if lk > 0.5 {
+                let s = hf.elevation_idx(i) + lk;
                 lo = lo.min(s);
                 hi = hi.max(s);
             }

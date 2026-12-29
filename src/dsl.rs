@@ -37,7 +37,8 @@ use crate::level::{
 };
 use crate::mask::{
     AlpineZone, AlpineZonesConfig, AlpineZonesField, AspectConfig, AspectField, AvalancheConfig,
-    AvalancheField, CurvatureKind, CurvatureMode, CurvatureZtConfig, CurvatureZtField, FloodConfig,
+    AvalancheField, BiomeIndexConfig, BiomeIndexField, CurvatureKind, CurvatureMode,
+    CurvatureZtConfig, CurvatureZtField, FloodConfig,
     FloodField, FloodMode, GeomorphonConfig, Hemisphere, HillshadeConfig, HillshadeField,
     HillshadeMode, InsolationConfig, InsolationField, LandslideConfig, MaskCombineOp, MaskRegister,
     MultiViewshedConfig, MultiViewshedField, MultiViewshedMode, OpennessConfig, OpennessField,
@@ -47,8 +48,8 @@ use crate::mask::{
     SvfField, TpiConfig, TpiField, TpiMode, TraversabilityConfig, TraversabilityField, TwiConfig,
     TwiField, ViewshedConfig, VrmConfig, VrmField, WildfireConfig, WildfireField,
     WindExposureConfig, WindExposureField, apply_hardness_mask, mask_alpine_zones, mask_aspect,
-    mask_avalanche, mask_blur, mask_cavity, mask_combine, mask_curvature, mask_curvature_zt,
-    mask_distance_to_stream, mask_flood, mask_flow, mask_height, mask_hillshade,
+    mask_avalanche, mask_biome_index, mask_blur, mask_cavity, mask_combine, mask_curvature,
+    mask_curvature_zt, mask_distance_to_stream, mask_flood, mask_flow, mask_height, mask_hillshade,
     mask_insolation_with_config, mask_landform, mask_landslide, mask_openness, mask_prominence,
     mask_ridges, mask_slope, mask_snow_drift, mask_snowline, mask_soil_erosion, mask_spi,
     mask_suitability, mask_svf, mask_tpi, mask_traversability, mask_twi, mask_viewshed,
@@ -56,16 +57,17 @@ use crate::mask::{
 };
 use crate::noise::FractalParams;
 use crate::tectonics::{
-    AtollConfig, BadlandsConfig, BlendMode, CanyonMeanderConfig, CirqueConfig,
-    ContourTerracesConfig, FaultScarpConfig, FjordCarveConfig, ImpactCraterConfig, KarstConfig,
-    LavaFlowConfig, LavaFlowResult, LochConfig, MesaStrataConfig, MoraineConfig, SaltFlatConfig,
-    SandDunesConfig, StrataConfig, StratovolcanoConfig, TectonicConfig, VolcanoConfig, apply_atoll,
-    apply_badlands, apply_canyon_meander, apply_canyon_river_ribbon, apply_cirque,
-    apply_contour_terraces, apply_domain_warp, apply_fault_scarp, apply_fbm, apply_fjord_carve,
-    apply_glacial_valley, apply_highland_escarpment, apply_impact_crater, apply_island_archipelago,
-    apply_karst_dissolve, apply_lava_flow, apply_mesa_strata, apply_moraine, apply_ridged,
-    apply_river_or_loch_basin, apply_salt_flat, apply_sand_dunes, apply_strata_terrace,
-    apply_stratovolcano, apply_swiss, apply_tectonic_voronoi, apply_volcano_caldera,
+    AtollConfig, BadlandsConfig, BlendMode, CanyonMeanderConfig, CanyonSlotConfig, CirqueConfig,
+    ContourTerracesConfig, EstuaryConfig, FaultScarpConfig, FjordCarveConfig, ImpactCraterConfig,
+    KarstConfig, LavaFlowConfig, LavaFlowResult, LochConfig, MesaStrataConfig, MoraineConfig,
+    SaltFlatConfig, SandDunesConfig, StrataConfig, StratovolcanoConfig, TectonicConfig,
+    VolcanoConfig, apply_atoll, apply_badlands, apply_canyon_meander, apply_canyon_river_ribbon,
+    apply_canyon_slot, apply_cirque, apply_contour_terraces, apply_domain_warp, apply_estuary,
+    apply_fault_scarp, apply_fbm, apply_fjord_carve, apply_glacial_valley,
+    apply_highland_escarpment, apply_impact_crater, apply_island_archipelago, apply_karst_dissolve,
+    apply_lava_flow, apply_mesa_strata, apply_moraine, apply_ridged, apply_river_or_loch_basin,
+    apply_salt_flat, apply_sand_dunes, apply_strata_terrace, apply_stratovolcano, apply_swiss,
+    apply_tectonic_voronoi, apply_volcano_caldera,
 };
 
 /// Canonical error type for `strath` DSL parsing, formatting, and pipeline execution.
@@ -179,6 +181,8 @@ pub struct TerrainPackage {
     pub ridges: Option<RidgesField>,
     /// Optional topoclimatic aspect-shifted snowline & snowpack (`mask_snowline`) metrics.
     pub snowline: Option<SnowlineField>,
+    /// Optional Whittaker / Holdridge ecological vegetation fertility (`mask_biome_index`) metrics.
+    pub biome_index: Option<BiomeIndexField>,
     /// Terrain-routed viscous basalt lava flows (`lava_flow`) telemetry.
     pub lava_flows: Vec<LavaFlowResult>,
     pub theme: BiomeTheme,
@@ -520,6 +524,486 @@ pub fn format_pipeline_dsl(source: &str) -> Result<String, StrathError> {
     Ok(out)
 }
 
+/// Serializes a `.strath` terrain DSL pipeline into a deterministic, lossless RFC 8259 JSON IR
+/// (`{"ir_version":1,"engine":"strath","stages":[{"op":"...","args":{...}},...]}`).
+///
+/// Zero `HashMap` allocations are introduced; keys are canonically ordered so roundtripping via
+/// [`ir_json_to_pipeline`] reproduces a bit-identical terrain field.
+#[inline(never)]
+pub fn pipeline_to_ir_json(source: &str) -> Result<String, StrathError> {
+    let normalized = source.replace('\r', "");
+    let pipe = parse_dsl(&normalized)?;
+    let mut out = String::with_capacity(normalized.len() * 2 + 64);
+    out.push_str("{\"ir_version\":1,\"engine\":\"strath\",\"stages\":[");
+    for (si, st) in pipe.stages.iter().enumerate() {
+        if si > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"op\":\"");
+        out.push_str(&crate::json::escape_json_str(&st.op));
+        out.push_str("\",\"args\":{");
+        let mut pairs: Vec<(&str, &str)> = st
+            .args
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        crate::parallel::sort_slice_by(&mut pairs, |a, b| {
+            if st.op == "world" {
+                world_key_rank(a.0)
+                    .cmp(&world_key_rank(b.0))
+                    .then_with(|| a.0.cmp(b.0))
+            } else {
+                a.0.cmp(b.0)
+            }
+        });
+        for (ai, (k, v)) in pairs.into_iter().enumerate() {
+            if ai > 0 {
+                out.push(',');
+            }
+            out.push('"');
+            out.push_str(&crate::json::escape_json_str(k));
+            out.push_str("\":\"");
+            out.push_str(&crate::json::escape_json_str(v));
+            out.push('"');
+        }
+        out.push_str("}}");
+    }
+    out.push_str("]}\n");
+    Ok(out)
+}
+
+/// Minimal hand-written zero-`HashMap` JSON cursor dedicated to [`ir_json_to_pipeline`].
+type IrStage = (String, Vec<(String, String)>);
+
+struct IrJsonCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> IrJsonCursor<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            bytes: src.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws();
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn expect_byte(&mut self, expected: u8) -> Result<(), StrathError> {
+        self.skip_ws();
+        match self.bytes.get(self.pos).copied() {
+            Some(b) if b == expected => {
+                self.pos += 1;
+                Ok(())
+            }
+            Some(b) => Err(format!(
+                "IR JSON syntax error at byte {}: expected `{}`, found `{}`",
+                self.pos, expected as char, b as char
+            )),
+            None => Err(format!(
+                "IR JSON unexpected EOF at byte {} (expected `{}`)",
+                self.pos, expected as char
+            )),
+        }
+    }
+
+    fn read_hex4(&mut self) -> Result<u16, StrathError> {
+        let mut val = 0u16;
+        for _ in 0..4 {
+            let b = self
+                .bytes
+                .get(self.pos)
+                .copied()
+                .ok_or_else(|| "IR JSON truncated \\uXXXX escape".to_string())?;
+            self.pos += 1;
+            let d = match b {
+                b'0'..=b'9' => (b - b'0') as u16,
+                b'a'..=b'f' => (b - b'a' + 10) as u16,
+                b'A'..=b'F' => (b - b'A' + 10) as u16,
+                _ => return Err(format!("IR JSON invalid hex digit `{}` in \\uXXXX", b as char)),
+            };
+            val = (val << 4) | d;
+        }
+        Ok(val)
+    }
+
+    fn parse_string(&mut self) -> Result<String, StrathError> {
+        self.expect_byte(b'"')?;
+        let mut out = String::new();
+        while let Some(&b) = self.bytes.get(self.pos) {
+            self.pos += 1;
+            match b {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    let esc = self
+                        .bytes
+                        .get(self.pos)
+                        .copied()
+                        .ok_or_else(|| "IR JSON unterminated escape".to_string())?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000C}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let u1 = self.read_hex4()?;
+                            if (0xD800..=0xDBFF).contains(&u1) {
+                                if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                    return Err("IR JSON unpaired UTF-16 high surrogate".into());
+                                }
+                                self.pos += 2;
+                                let u2 = self.read_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&u2) {
+                                    return Err("IR JSON invalid UTF-16 low surrogate".into());
+                                }
+                                let cp = 0x10000
+                                    + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00));
+                                let ch = char::from_u32(cp)
+                                    .ok_or_else(|| "IR JSON invalid Unicode scalar".to_string())?;
+                                out.push(ch);
+                            } else {
+                                let ch = char::from_u32(u1 as u32)
+                                    .ok_or_else(|| "IR JSON invalid Unicode scalar".to_string())?;
+                                out.push(ch);
+                            }
+                        }
+                        other => {
+                            return Err(format!("IR JSON invalid escape `\\{}`", other as char));
+                        }
+                    }
+                }
+                0x00..=0x1F => return Err("IR JSON unescaped control character in string".into()),
+                _ => {
+                    // Decode full UTF-8 sequence starting at `self.pos - 1`
+                    let start = self.pos - 1;
+                    let slice = std::str::from_utf8(&self.bytes[start..])
+                        .map_err(|_| "IR JSON invalid UTF-8 in string".to_string())?;
+                    let ch = slice
+                        .chars()
+                        .next()
+                        .ok_or_else(|| "IR JSON empty UTF-8 char".to_string())?;
+                    self.pos = start + ch.len_utf8();
+                    out.push(ch);
+                }
+            }
+        }
+        Err("IR JSON unterminated string".into())
+    }
+
+    fn parse_scalar_as_string(&mut self) -> Result<String, StrathError> {
+        match self.peek() {
+            Some(b'"') => self.parse_string(),
+            Some(b't') => {
+                if self.bytes.get(self.pos..self.pos + 4) == Some(b"true") {
+                    self.pos += 4;
+                    Ok("true".to_string())
+                } else {
+                    Err(format!("IR JSON invalid literal at byte {}", self.pos))
+                }
+            }
+            Some(b'f') => {
+                if self.bytes.get(self.pos..self.pos + 5) == Some(b"false") {
+                    self.pos += 5;
+                    Ok("false".to_string())
+                } else {
+                    Err(format!("IR JSON invalid literal at byte {}", self.pos))
+                }
+            }
+            Some(b'-' | b'0'..=b'9') => {
+                let start = self.pos;
+                if self.bytes.get(self.pos) == Some(&b'-') {
+                    self.pos += 1;
+                }
+                let mut digits = 0usize;
+                while let Some(&b) = self.bytes.get(self.pos) {
+                    if b.is_ascii_digit() {
+                        self.pos += 1;
+                        digits += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if digits == 0 {
+                    return Err(format!("IR JSON invalid number at byte {start}"));
+                }
+                if self.bytes.get(self.pos) == Some(&b'.') {
+                    self.pos += 1;
+                    let mut frac = 0usize;
+                    while let Some(&b) = self.bytes.get(self.pos) {
+                        if b.is_ascii_digit() {
+                            self.pos += 1;
+                            frac += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if frac == 0 {
+                        return Err(format!("IR JSON invalid fraction at byte {start}"));
+                    }
+                }
+                if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
+                    self.pos += 1;
+                    if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
+                        self.pos += 1;
+                    }
+                    let mut exp = 0usize;
+                    while let Some(&b) = self.bytes.get(self.pos) {
+                        if b.is_ascii_digit() {
+                            self.pos += 1;
+                            exp += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if exp == 0 {
+                        return Err(format!("IR JSON invalid exponent at byte {start}"));
+                    }
+                }
+                std::str::from_utf8(&self.bytes[start..self.pos])
+                    .map(str::to_string)
+                    .map_err(|_| "IR JSON invalid UTF-8 number".to_string())
+            }
+            Some(other) => Err(format!(
+                "IR JSON expected string/number/bool arg value at byte {}, found `{}`",
+                self.pos, other as char
+            )),
+            None => Err("IR JSON unexpected EOF while parsing value".into()),
+        }
+    }
+
+    fn skip_any(&mut self, depth: usize) -> Result<(), StrathError> {
+        if depth > 64 {
+            return Err("IR JSON nesting depth exceeded".into());
+        }
+        match self.peek() {
+            Some(b'"') => {
+                let _ = self.parse_string()?;
+                Ok(())
+            }
+            Some(b'{') => {
+                self.pos += 1;
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                loop {
+                    let _ = self.parse_string()?;
+                    self.expect_byte(b':')?;
+                    self.skip_any(depth + 1)?;
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b'}') => {
+                            self.pos += 1;
+                            return Ok(());
+                        }
+                        _ => return Err("IR JSON malformed object".into()),
+                    }
+                }
+            }
+            Some(b'[') => {
+                self.pos += 1;
+                if self.peek() == Some(b']') {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.skip_any(depth + 1)?;
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b']') => {
+                            self.pos += 1;
+                            return Ok(());
+                        }
+                        _ => return Err("IR JSON malformed array".into()),
+                    }
+                }
+            }
+            Some(b'n') => {
+                if self.bytes.get(self.pos..self.pos + 4) == Some(b"null") {
+                    self.pos += 4;
+                    Ok(())
+                } else {
+                    Err("IR JSON invalid literal".into())
+                }
+            }
+            _ => {
+                let _ = self.parse_scalar_as_string()?;
+                Ok(())
+            }
+        }
+    }
+
+    fn parse_stage(&mut self) -> Result<IrStage, StrathError> {
+        self.expect_byte(b'{')?;
+        let mut op: Option<String> = None;
+        let mut args: Vec<(String, String)> = Vec::new();
+        if self.peek() == Some(b'}') {
+            return Err("IR JSON stage object cannot be empty (missing `op`)".into());
+        }
+        loop {
+            let key = self.parse_string()?;
+            self.expect_byte(b':')?;
+            match key.as_str() {
+                "op" => {
+                    let s = self.parse_string()?;
+                    let trimmed = s.trim().to_ascii_lowercase();
+                    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+                        return Err(format!("IR JSON invalid stage op `{s}`"));
+                    }
+                    op = Some(trimmed);
+                }
+                "args" => {
+                    self.expect_byte(b'{')?;
+                    if self.peek() != Some(b'}') {
+                        loop {
+                            let ak = self.parse_string()?;
+                            let ak_norm = ak.trim().to_ascii_lowercase();
+                            if ak_norm.is_empty()
+                                || ak_norm.chars().any(|c| c.is_whitespace() || c == '=')
+                            {
+                                return Err(format!("IR JSON invalid arg key `{ak}`"));
+                            }
+                            self.expect_byte(b':')?;
+                            let av = self.parse_scalar_as_string()?;
+                            if let Some(slot) = args.iter_mut().find(|(k, _)| *k == ak_norm) {
+                                slot.1 = av;
+                            } else {
+                                args.push((ak_norm, av));
+                            }
+                            match self.peek() {
+                                Some(b',') => self.pos += 1,
+                                Some(b'}') => {
+                                    self.pos += 1;
+                                    break;
+                                }
+                                _ => return Err("IR JSON expected `,` or `}` in stage args".into()),
+                            }
+                        }
+                    } else {
+                        self.pos += 1;
+                    }
+                }
+                _ => self.skip_any(1)?,
+            }
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return Err("IR JSON expected `,` or `}` in stage object".into()),
+            }
+        }
+        let op_name = op.ok_or_else(|| "IR JSON stage missing required string field `op`".to_string())?;
+        Ok((op_name, args))
+    }
+}
+
+/// Converts a `strath` JSON Pipeline IR (produced by [`pipeline_to_ir_json`]) back into canonical,
+/// formatted `.strath` DSL source using a zero-`HashMap`, zero-panic hand-written parser.
+#[inline(never)]
+pub fn ir_json_to_pipeline(json: &str) -> Result<String, StrathError> {
+    let mut cur = IrJsonCursor::new(json);
+    cur.expect_byte(b'{')?;
+    let mut stages: Option<Vec<IrStage>> = None;
+    if cur.peek() == Some(b'}') {
+        return Err("IR JSON root object missing `stages` array".into());
+    }
+    loop {
+        let key = cur.parse_string()?;
+        cur.expect_byte(b':')?;
+        match key.as_str() {
+            "ir_version" => {
+                let ver = cur.parse_scalar_as_string()?;
+                if ver != "1" {
+                    return Err(format!("unsupported IR JSON `ir_version`: `{ver}` (expected 1)"));
+                }
+            }
+            "stages" => {
+                cur.expect_byte(b'[')?;
+                let mut list = Vec::new();
+                if cur.peek() != Some(b']') {
+                    loop {
+                        list.push(cur.parse_stage()?);
+                        match cur.peek() {
+                            Some(b',') => cur.pos += 1,
+                            Some(b']') => {
+                                cur.pos += 1;
+                                break;
+                            }
+                            _ => return Err("IR JSON expected `,` or `]` in `stages`".into()),
+                        }
+                    }
+                } else {
+                    cur.pos += 1;
+                }
+                stages = Some(list);
+            }
+            _ => cur.skip_any(1)?,
+        }
+        match cur.peek() {
+            Some(b',') => cur.pos += 1,
+            Some(b'}') => {
+                cur.pos += 1;
+                break;
+            }
+            _ => return Err("IR JSON expected `,` or `}` in root object".into()),
+        }
+    }
+    if cur.peek().is_some() {
+        return Err(format!("IR JSON trailing content at byte {}", cur.pos));
+    }
+
+    let stages = stages.ok_or_else(|| "IR JSON missing required `stages` array".to_string())?;
+    if stages.is_empty() {
+        return Err("IR JSON `stages` array cannot be empty".into());
+    }
+
+    let mut dsl = String::new();
+    for (idx, (op, mut args)) in stages.into_iter().enumerate() {
+        crate::parallel::sort_slice_by(&mut args, |a, b| {
+            if op == "world" {
+                world_key_rank(&a.0)
+                    .cmp(&world_key_rank(&b.0))
+                    .then_with(|| a.0.cmp(&b.0))
+            } else {
+                a.0.cmp(&b.0)
+            }
+        });
+        if idx > 0 {
+            dsl.push_str("| ");
+        }
+        dsl.push_str(&op);
+        for (k, v) in args {
+            dsl.push(' ');
+            dsl.push_str(&k);
+            dsl.push('=');
+            dsl.push_str(&format_dsl_value(&v));
+        }
+        dsl.push('\n');
+    }
+    format_pipeline_dsl(&dsl)
+}
+
 #[inline(never)]
 fn get_arg<'a>(args: &'a HashMap<String, String>, key: &str) -> Option<&'a str> {
     args.get(key).map(String::as_str)
@@ -700,9 +1184,9 @@ fn lookup_pipe_kv<'a>(table: &'a str, key: &str) -> Option<&'a str> {
 
 const MASKED_STAGE_OPS: &str = concat!(
     "import_dem|import_geojson|ridged|swiss|fbm|warp|tectonic|strata|mesa_strata|",
-    "volcano|stratovolcano|impact_crater|canyon|canyon_river|glacial_valley|fjord|",
+    "volcano|stratovolcano|impact_crater|canyon|canyon_river|canyon_slot|glacial_valley|fjord|",
     "cirque|moraine|island|atoll|salt_flat|highland|karst_dissolve|badlands|fault_scarp|",
-    "contour_terraces|alluvial_fan|braided_river|fjord_carve|coastal_erosion|glacial_carve|",
+    "contour_terraces|alluvial_fan|braided_river|estuary|fjord_carve|coastal_erosion|glacial_carve|",
     "scree|river_meander|river_delta|sand_dunes|loch|normalize|flatten_spline|stamp_plateau|auto_road"
 );
 
@@ -715,7 +1199,8 @@ const DEFAULT_MASK_OUTS: &str = concat!(
     "mask_soil_erosion=rusle_mask|mask_svf=svf_mask|mask_openness=openness_mask|",
     "mask_distance_to_stream=riparian_mask|mask_hillshade=shade_mask|mask_avalanche=avalanche_mask|",
     "mask_spi=spi_mask|mask_vrm=vrm_mask|mask_aspect=aspect_mask|mask_alpine_zones=zone_mask|",
-    "mask_prominence=peaks_mask|mask_traversability=trav_mask|mask_ridges=ridge_mask|mask_snowline=snow_mask"
+    "mask_prominence=peaks_mask|mask_traversability=trav_mask|mask_ridges=ridge_mask|",
+    "mask_snowline=snow_mask|mask_biome_index=biome_mask"
 );
 
 struct FieldSnapshot {
@@ -762,6 +1247,7 @@ struct ExecState {
     traversability: Option<TraversabilityField>,
     ridges: Option<RidgesField>,
     snowline: Option<SnowlineField>,
+    biome_index: Option<BiomeIndexField>,
     lava_flows: Vec<LavaFlowResult>,
 }
 
@@ -804,6 +1290,7 @@ impl ExecState {
             traversability: None,
             ridges: None,
             snowline: None,
+            biome_index: None,
             lava_flows: Vec::new(),
         })
     }
@@ -1400,6 +1887,19 @@ fn exec_mask_stage(s: &mut ExecState, st: &Stage) -> Result<bool, String> {
             let (m, sfield) = mask_snowline(hf, cfg);
             masks.insert(out_name, m);
             s.snowline = Some(sfield);
+        }
+        "mask_biome_index" => {
+            let out_name = arg_out(&st.args, "biome_mask");
+            let d = BiomeIndexConfig::default();
+            let cfg = BiomeIndexConfig {
+                treeline_m: get_f32(&st.args, "treeline", d.treeline_m),
+                max_slope_deg: get_f32(&st.args, "max_slope", d.max_slope_deg),
+                moisture: get_f32(&st.args, "moisture", d.moisture),
+                sediment_weight: get_f32(&st.args, "sediment_weight", d.sediment_weight),
+            };
+            let (m, bfield) = mask_biome_index(hf, cfg);
+            masks.insert(out_name, m);
+            s.biome_index = Some(bfield);
         }
         "mask_combine" => {
             let a_name = req_arg(&st.args, "a", "mask_combine")?;
@@ -2214,6 +2714,46 @@ fn exec_terrain_stage(s: &mut ExecState, st: &Stage, stage_seed: u32) -> Result<
             };
             apply_salt_flat(hf, cfg);
         }
+        "canyon_slot" => {
+            let d = CanyonSlotConfig::default();
+            let cfg = CanyonSlotConfig {
+                x: get_opt_f32(&st.args, "x")
+                    .or_else(|| get_opt_f32(&st.args, "cx"))
+                    .unwrap_or(d.x),
+                y: get_opt_f32(&st.args, "y")
+                    .or_else(|| get_opt_f32(&st.args, "cy"))
+                    .unwrap_or(d.y),
+                azimuth_deg: get_f32(&st.args, "azimuth", d.azimuth_deg),
+                length_m: get_f32(&st.args, "length", d.length_m),
+                width_m: get_f32(&st.args, "width", d.width_m),
+                depth_m: get_f32(&st.args, "depth", d.depth_m),
+                meander_amp_m: get_f32(&st.args, "meander", d.meander_amp_m),
+                meander_freq: get_f32(&st.args, "freq", d.meander_freq),
+                strata_steps: get_u32(&st.args, "strata", d.strata_steps),
+                seed: stage_seed,
+            };
+            apply_canyon_slot(hf, cfg);
+        }
+        "estuary" => {
+            let d = EstuaryConfig::default();
+            let cfg = EstuaryConfig {
+                x: get_opt_f32(&st.args, "x")
+                    .or_else(|| get_opt_f32(&st.args, "cx"))
+                    .unwrap_or(d.x),
+                y: get_opt_f32(&st.args, "y")
+                    .or_else(|| get_opt_f32(&st.args, "cy"))
+                    .unwrap_or(d.y),
+                azimuth_deg: get_f32(&st.args, "azimuth", d.azimuth_deg),
+                length_m: get_f32(&st.args, "length", d.length_m),
+                head_width_m: get_f32(&st.args, "head_width", d.head_width_m),
+                mouth_width_m: get_f32(&st.args, "mouth_width", d.mouth_width_m),
+                depth_m: get_f32(&st.args, "depth", d.depth_m),
+                tidal_flat_m: get_f32(&st.args, "tidal_flat", d.tidal_flat_m),
+                sea_level_m: get_opt_f32(&st.args, "sea_level"),
+                seed: stage_seed,
+            };
+            apply_estuary(hf, cfg);
+        }
         "scree" => {
             let d = ScreeConfig::default();
             let cfg = ScreeConfig {
@@ -2369,6 +2909,7 @@ pub fn execute_pipeline(
         traversability: st.traversability,
         ridges: st.ridges,
         snowline: st.snowline,
+        biome_index: st.biome_index,
         lava_flows: st.lava_flows,
         theme: st.theme,
         backend_name: format!("{} ({})", dev.name, dev.backend),
@@ -3108,5 +3649,121 @@ world res=64 size=2048 max_h=2400 sea=0 seed=97
         assert!(format_pipeline_dsl("# only comments\r\n   ").is_err());
         assert!(format_pipeline_dsl("world res=64 | ridged badtoken").is_err());
         assert!(format_pipeline_dsl("world res=64 | import_dem path=\"unterminated").is_err());
+    }
+
+    #[test]
+    fn dsl_100_op_pipeline_combines_canyon_slot_estuary_and_biome_index() {
+        let dsl = "\
+world res=64 size=2048 max_h=2400 sea=0 seed=100
+| fbm freq=1.2 oct=4 amp=900 mode=replace
+| normalize min=40 max=1200
+| canyon_slot x=0.35 y=0.5 azimuth=0 length=1200 width=95 depth=240 meander=55 freq=1.5 strata=5 seed=100
+| estuary x=0.75 y=0.5 azimuth=90 length=950 head_width=70 mouth_width=460 depth=22 tidal_flat=3.5 sea_level=0 seed=100
+| mask_biome_index treeline=1600 max_slope=42 moisture=1.15 sediment_weight=0.25 out=biome_mask
+| hydro fill_lakes=false carve=0
+| biome theme=canyon
+";
+        let pipe = parse_dsl(dsl).unwrap();
+        let pkg = execute_pipeline(&pipe, ComputeBackend::Cpu, Some(64)).unwrap();
+        assert_eq!(pkg.field.count_non_finite(), 0);
+        assert!(pkg.masks.get("biome_mask").is_some());
+        let bi = pkg.biome_index.as_ref().expect("biome_index telemetry must be recorded");
+        assert!(bi.mean_fertility > 0.05 && bi.mean_fertility <= 1.0);
+        assert!(bi.vegetated_pct > 5.0);
+    }
+
+    #[test]
+    fn ir_json_roundtrip_all_presets_and_complex_pipeline_bit_identical() {
+        for &name in preset_names() {
+            let src = preset_dsl(name, 48, Some(42)).unwrap();
+            let ir = pipeline_to_ir_json(&src).expect("preset must serialize to IR JSON");
+            let dsl2 = ir_json_to_pipeline(&ir).expect("IR JSON must deserialize back to DSL");
+            let ir2 = pipeline_to_ir_json(&dsl2).expect("canonical IR must re-serialize cleanly");
+            assert_eq!(ir, ir2, "IR JSON must be canonical fixed point for preset `{name}`");
+
+            let p1 = parse_dsl(&src).unwrap();
+            let p2 = parse_dsl(&dsl2).unwrap();
+            let r1 = execute_pipeline(&p1, ComputeBackend::Cpu, Some(48)).unwrap();
+            let r2 = execute_pipeline(&p2, ComputeBackend::Cpu, Some(48)).unwrap();
+            let max_diff = r1
+                .field
+                .combined_heights()
+                .iter()
+                .zip(r2.field.combined_heights().iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert_eq!(max_diff, 0.0, "preset `{name}` IR roundtrip must be bit-identical");
+        }
+
+        // Complex pipeline with quoted strings, nested brackets, masks, and new 100-op stages
+        let complex = "\
+# leading note\r\n\
+world res=48 size=2048 max_h=1800 sea=0 seed=100\r\n\
+| ridged freq=1.4 oct=4 amp=1200 mode=replace\r\n\
+| normalize min=60 max=1500\r\n\
+| canyon_slot x=0.4 y=0.5 azimuth=90 length=1000 width=90 depth=220 meander=50 freq=1.5 strata=4\r\n\
+| estuary x=0.75 y=0.5 azimuth=90 length=800 head_width=65 mouth_width=400 depth=20\r\n\
+| mask_biome_index treeline=1500 max_slope=42 moisture=1.1 out=fert\r\n\
+| mask_suitability weights=\"fert:0.7,fert:0.3\" max_slope=30 top_k=2 min_sep=120 out=sites\r\n\
+| hydro fill_lakes=false carve=0\r\n";
+        let ir = pipeline_to_ir_json(complex).unwrap();
+        let dsl2 = ir_json_to_pipeline(&ir).unwrap();
+        let r1 = execute_pipeline(&parse_dsl(complex).unwrap(), ComputeBackend::Cpu, Some(48)).unwrap();
+        let r2 = execute_pipeline(&parse_dsl(&dsl2).unwrap(), ComputeBackend::Cpu, Some(48)).unwrap();
+        assert_eq!(r1.field.bedrock, r2.field.bedrock);
+        assert_eq!(r1.field.sediment, r2.field.sediment);
+    }
+
+    #[test]
+    fn ir_json_accepts_numeric_and_bool_args_and_rejects_malformed_without_panicking() {
+        let hand_ir = r#"{"ir_version":1,"stages":[{"op":"world","args":{"res":48,"tileable":false,"seed":9}},{"op":"fbm","args":{"amp":400,"oct":3}}]}"#;
+        let dsl = ir_json_to_pipeline(hand_ir).expect("numeric/bool IR args must convert cleanly");
+        assert!(dsl.contains("world res=48 tileable=false seed=9"));
+        assert!(dsl.contains("| fbm amp=400 oct=3"));
+
+        for bad in [
+            "",
+            "{}",
+            "[]",
+            r#"{"ir_version":2,"stages":[]}"#,
+            r#"{"ir_version":1,"stages":[]}"#,
+            r#"{"ir_version":1,"stages":[{"args":{}}]}"#,
+            r#"{"ir_version":1,"stages":[{"op":"bad op","args":{}}]}"#,
+            r#"{"ir_version":1,"stages":[{"op":"world","args":{"res":[1,2]}}]}"#,
+            r#"{"ir_version":1,"stages":[{"op":"world"}]} trailing"#,
+            r#"{"ir_version":1,"stages":[{"op":"world","args":{"k":"\uD800"}}]}"#,
+        ] {
+            assert!(
+                ir_json_to_pipeline(bad).is_err(),
+                "malformed IR JSON must return Err: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn ir_json_handles_unicode_escapes_and_mask_modulation_for_canyon_slot_and_estuary() {
+        let ir = r#"{"ir_version":1,"stages":[{"op":"world","args":{"res":48,"size":1280,"seed":11}},{"op":"\u0066bm","args":{"amp":300,"oct":3,"mode":"replace"}}]}"#;
+        let dsl = ir_json_to_pipeline(ir).expect("unicode escape in op should decode cleanly");
+        assert!(dsl.contains("| fbm amp=300 mode=replace oct=3"));
+
+        let masked_dsl = "\
+world res=48 size=1280 max_h=1000 sea=0 seed=100
+| fbm freq=1.0 oct=3 amp=100 mode=replace
+| normalize min=200 max=600
+| mask_height min=420 max=600 falloff=20 out=high_only
+| canyon_slot x=0.5 y=0.5 azimuth=90 length=900 width=90 depth=180 mask=high_only
+| estuary x=0.5 y=0.5 azimuth=90 length=900 head_width=60 mouth_width=360 depth=20 mask=!high_only
+| mask_biome_index treeline=1500 out=fert
+| hydro fill_lakes=false carve=0
+";
+        let ir2 = pipeline_to_ir_json(masked_dsl).unwrap();
+        let dsl2 = ir_json_to_pipeline(&ir2).unwrap();
+        let p1 = parse_dsl(masked_dsl).unwrap();
+        let p2 = parse_dsl(&dsl2).unwrap();
+        let r1 = execute_pipeline(&p1, ComputeBackend::Cpu, Some(48)).unwrap();
+        let r2 = execute_pipeline(&p2, ComputeBackend::Cpu, Some(48)).unwrap();
+        assert_eq!(r1.field.bedrock, r2.field.bedrock);
+        assert_eq!(r1.field.sediment, r2.field.sediment);
+        assert!(r1.masks.get("fert").is_some());
     }
 }

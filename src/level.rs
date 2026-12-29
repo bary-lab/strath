@@ -451,18 +451,23 @@ fn grade_elevation(
 }
 
 fn commit_graded_heights(hf: &mut HeightField, orig: &[f32], updated: &[f32]) {
-    for i in 0..hf.len() {
-        let delta = updated[i] - orig[i];
+    for (((&o, &u), sv), bv) in orig
+        .iter()
+        .zip(updated)
+        .zip(&mut hf.sediment)
+        .zip(&mut hf.bedrock)
+    {
+        let delta = u - o;
         if delta.abs() <= 1e-6 {
             continue;
         }
         if delta < 0.0 {
             let cut = -delta;
-            let from_sed = cut.min(hf.sediment[i]);
-            hf.sediment[i] -= from_sed;
-            hf.bedrock[i] -= cut - from_sed;
+            let from_sed = cut.min(*sv);
+            *sv -= from_sed;
+            *bv -= cut - from_sed;
         } else {
-            hf.bedrock[i] += delta;
+            *bv += delta;
         }
     }
 }

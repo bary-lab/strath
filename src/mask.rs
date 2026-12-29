@@ -3040,29 +3040,41 @@ pub fn compute_rusle(hf: &HeightField, cfg: RusleConfig) -> RusleField {
         let y0 = y.saturating_sub(1);
         let y1 = (y + 1).min(h - 1);
         let dy_m = ((y1 - y0).max(1) as f32) * cell_m;
-        for x in 0..w {
-            let i = y * w + x;
-            let z = heights[i];
-            if !z.is_finite() || z <= sea || hf.lake[i] > 0.25 {
+        let ru = &heights[y0 * w..(y0 + 1) * w];
+        let rc = &heights[y * w..(y + 1) * w];
+        let rd = &heights[y1 * w..(y1 + 1) * w];
+        let lk_row = &hf.lake[y * w..(y + 1) * w];
+        let ca_row = &twi.specific_catchment_m[y * w..(y + 1) * w];
+        let ls_row = &mut ls_factor[y * w..(y + 1) * w];
+        let lo_row = &mut loss_t_ha_yr[y * w..(y + 1) * w];
+        for (x, ((((&z, &lk), &ca), ls_out), lo_out)) in rc
+            .iter()
+            .zip(lk_row)
+            .zip(ca_row)
+            .zip(ls_row)
+            .zip(lo_row)
+            .enumerate()
+        {
+            if !z.is_finite() || z <= sea || lk > 0.25 {
                 continue;
             }
             let x0 = x.saturating_sub(1);
             let x1 = (x + 1).min(w - 1);
             let dx_m = ((x1 - x0).max(1) as f32) * cell_m;
-            let gx = (heights[y * w + x1] - heights[y * w + x0]) / dx_m;
-            let gy = (heights[y1 * w + x] - heights[y0 * w + x]) / dy_m;
+            let gx = (rc.get(x1).copied().unwrap_or(z) - rc.get(x0).copied().unwrap_or(z)) / dx_m;
+            let gy = (rd.get(x).copied().unwrap_or(z) - ru.get(x).copied().unwrap_or(z)) / dy_m;
             let tan_b = gx.hypot(gy);
             let sin_b = tan_b / (1.0 + tan_b * tan_b).sqrt();
 
-            let a_m = twi.specific_catchment_m[i].max(0.0);
+            let a_m = ca.max(0.0);
             let ls = if a_m > 0.0 && sin_b > 1e-6 {
                 (a_m / 22.13).powf(0.4) * (sin_b / 0.0896).powf(1.3)
             } else {
                 0.0
             };
             let loss = if ls.is_finite() { rkcp * ls } else { 0.0 };
-            ls_factor[i] = ls;
-            loss_t_ha_yr[i] = loss;
+            *ls_out = ls;
+            *lo_out = loss;
 
             land_cells += 1;
             loss_sum += loss as f64;
@@ -5834,6 +5846,162 @@ pub fn mask_snowline(hf: &HeightField, cfg: SnowlineConfig) -> (MaskField, Snowl
     (mask, field)
 }
 
+/// Configuration for Whittaker / Holdridge ecological biome fertility mask (`mask_biome_index`, DSL op #100).
+#[derive(Debug, Clone, Copy)]
+pub struct BiomeIndexConfig {
+    /// Alpine treeline elevation in meters where thermal stress limits lush growth (default `2200.0`).
+    pub treeline_m: f32,
+    /// Cliff slope angle in degrees above which bare rock cannot sustain vegetation (default `42.0`).
+    pub max_slope_deg: f32,
+    /// Regional climate precipitation / humidity multiplier (`0.1..=3.0`, default `1.0`).
+    pub moisture: f32,
+    /// Edaphic soil/sediment thickness contribution weight (`0.0..=0.6`, default `0.25`).
+    pub sediment_weight: f32,
+}
+
+impl Default for BiomeIndexConfig {
+    fn default() -> Self {
+        Self {
+            treeline_m: 2200.0,
+            max_slope_deg: 42.0,
+            moisture: 1.0,
+            sediment_weight: 0.25,
+        }
+    }
+}
+
+/// Whittaker / Holdridge continuous vegetation fertility field & summary telemetry (`mask_biome_index`).
+#[derive(Debug, Clone)]
+pub struct BiomeIndexField {
+    pub width: usize,
+    pub height: usize,
+    /// Continuous vegetation fertility in `[0.0, 1.0]` per cell (`0.0` underwater or barren cliff/ice).
+    pub fertility: Vec<f32>,
+    /// Mean fertility across the entire terrain (`[0.0, 1.0]`).
+    pub mean_fertility: f32,
+    /// Percentage of cells supporting meaningful vegetation (`fertility >= 0.35`).
+    pub vegetated_pct: f32,
+    /// Percentage of barren/aquatic cells (`fertility < 0.15`).
+    pub barren_pct: f32,
+}
+
+/// Computes a continuous `[0.0, 1.0]` Whittaker / Holdridge ecological vegetation fertility mask
+/// fusing elevation biotemperature lapse rate, moisture/hydrological wetness, cliff slope cutoff,
+/// and loose sediment/soil depth.
+#[inline(never)]
+pub fn compute_biome_index(hf: &HeightField, cfg: BiomeIndexConfig) -> BiomeIndexField {
+    let w = hf.width;
+    let h = hf.height;
+    let n = w * h;
+    if w < 2 || h < 2 {
+        return BiomeIndexField {
+            width: w,
+            height: h,
+            fertility: vec![0.0; n],
+            mean_fertility: 0.0,
+            vegetated_pct: 0.0,
+            barren_pct: 100.0,
+        };
+    }
+
+    let cell_m = hf.cell_size_m().max(0.25);
+    let sea = hf.scale.sea_level_m;
+    let treeline = cfg.treeline_m.max(sea + 100.0);
+    let tree_span = (treeline - sea).max(100.0);
+    let max_slope = cfg.max_slope_deg.clamp(10.0, 80.0);
+    let moist_base = cfg.moisture.clamp(0.1, 3.0);
+    let sed_w = cfg.sediment_weight.clamp(0.0, 0.6);
+
+    let heights = hf.combined_heights();
+    let sed = &hf.sediment[..n];
+    let flow = &hf.flow[..n];
+    let lake = &hf.lake[..n];
+
+    let mut fertility = vec![0.0f32; n];
+    let mut sum_f = 0.0f64;
+    let mut veg_cnt = 0usize;
+    let mut bar_cnt = 0usize;
+
+    let smooth = |e0: f32, e1: f32, x: f32| -> f32 {
+        let t = ((x - e0) / (e1 - e0).max(1e-6)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+
+    for y in 0..h {
+        let ym = y.saturating_sub(1);
+        let yp = (y + 1).min(h - 1);
+        let dy_m = ((yp - ym).max(1) as f32) * cell_m;
+        let ru = &heights[ym * w..(ym + 1) * w];
+        let rc = &heights[y * w..(y + 1) * w];
+        let rd = &heights[yp * w..(yp + 1) * w];
+        let s_row = &sed[y * w..(y + 1) * w];
+        let fl_row = &flow[y * w..(y + 1) * w];
+        let lk_row = &lake[y * w..(y + 1) * w];
+        let out_row = &mut fertility[y * w..(y + 1) * w];
+
+        for (x, ((((&z, &sd), &fl), &lk), out)) in rc
+            .iter()
+            .zip(s_row)
+            .zip(fl_row)
+            .zip(lk_row)
+            .zip(out_row)
+            .enumerate()
+        {
+            if !z.is_finite() || z <= sea || lk > 0.25 {
+                *out = 0.0;
+                bar_cnt += 1;
+                continue;
+            }
+            let xm = x.saturating_sub(1);
+            let xp = (x + 1).min(w - 1);
+            let dx_m = ((xp - xm).max(1) as f32) * cell_m;
+            let gx = (rc.get(xp).copied().unwrap_or(z) - rc.get(xm).copied().unwrap_or(z)) / dx_m;
+            let gy = (rd.get(x).copied().unwrap_or(z) - ru.get(x).copied().unwrap_or(z)) / dy_m;
+            let slope_deg = gx.hypot(gy).atan().to_degrees();
+
+            let rel_h = (z - sea) / tree_span;
+            let thermal = 1.0 - smooth(0.55, 1.20, rel_h);
+            let slope_ok = 1.0 - smooth(max_slope * 0.55, max_slope * 1.15, slope_deg);
+            let hydro_boost = (fl.max(0.0).ln_1p() * 0.07).min(0.45);
+            let moist_raw = moist_base * (0.72 + 0.28 * slope_ok) + hydro_boost;
+            let moisture_f = (moist_raw / (moist_raw + 0.40)).clamp(0.0, 1.0);
+            let soil_f = (1.0 - sed_w) + sed_w * (sd.max(0.0) / (sd.max(0.0) + 1.5));
+
+            let val = (thermal * slope_ok * moisture_f * soil_f).clamp(0.0, 1.0);
+            *out = val;
+            sum_f += val as f64;
+            if val >= 0.35 {
+                veg_cnt += 1;
+            }
+            if val < 0.15 {
+                bar_cnt += 1;
+            }
+        }
+    }
+
+    BiomeIndexField {
+        width: w,
+        height: h,
+        fertility,
+        mean_fertility: (sum_f / n as f64) as f32,
+        vegetated_pct: (veg_cnt as f32 * 100.0) / n as f32,
+        barren_pct: (bar_cnt as f32 * 100.0) / n as f32,
+    }
+}
+
+/// Procedural selector computing a `[0.0, 1.0]` Whittaker/Holdridge vegetation fertility mask
+/// plus ecological summary telemetry (`mask_biome_index`, DSL op #100).
+#[inline(never)]
+pub fn mask_biome_index(hf: &HeightField, cfg: BiomeIndexConfig) -> (MaskField, BiomeIndexField) {
+    let field = compute_biome_index(hf, cfg);
+    let mask = MaskField {
+        width: field.width,
+        height: field.height,
+        values: field.fertility.clone(),
+    };
+    (mask, field)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8106,5 +8274,113 @@ mod tests {
         valley.bedrock.fill(1100.0);
         let sf_val = compute_snowline(&valley, cfg_n);
         assert_eq!(sf_val.snow[16 * 33 + 16], 0.0);
+    }
+
+    #[test]
+    fn biome_index_ranks_low_gentle_humid_above_high_frigid_and_steep_cliff() {
+        let scale = WorldScale {
+            world_size_m: 1280.0,
+            max_elevation_m: 3500.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let cfg = BiomeIndexConfig {
+            treeline_m: 2000.0,
+            max_slope_deg: 42.0,
+            moisture: 1.2,
+            sediment_weight: 0.25,
+        };
+
+        let mut valley = HeightField::new(33, 33, scale);
+        valley.bedrock.fill(400.0);
+        valley.sediment.fill(3.0);
+        valley.flow.fill(80.0);
+        let (m_val, f_val) = mask_biome_index(&valley, cfg);
+        let val_score = m_val.values[16 * 33 + 16];
+
+        let mut alpine = HeightField::new(33, 33, scale);
+        alpine.bedrock.fill(2800.0);
+        alpine.sediment.fill(0.5);
+        let (m_alp, f_alp) = mask_biome_index(&alpine, cfg);
+        let alp_score = m_alp.values[16 * 33 + 16];
+
+        let mut cliff = HeightField::new(33, 33, scale);
+        for y in 0..33 {
+            for x in 0..33 {
+                cliff.bedrock[y * 33 + x] = 200.0 + (x as f32) * 75.2;
+            }
+        }
+        let (m_clf, f_clf) = mask_biome_index(&cliff, cfg);
+        let clf_score = m_clf.values[16 * 33 + 16];
+
+        assert!(
+            val_score > 0.65,
+            "low gentle humid valley should be fertile: {val_score:.3}"
+        );
+        assert!(
+            alp_score < 0.05,
+            "high frigid alpine plateau should be nearly barren: {alp_score:.3}"
+        );
+        assert!(
+            clf_score < 0.05,
+            "steep sheer cliff should be barren: {clf_score:.3}"
+        );
+        assert!(val_score > alp_score + 0.50 && val_score > clf_score + 0.50);
+        assert!(f_val.vegetated_pct > 95.0 && f_alp.barren_pct > 95.0 && f_clf.barren_pct > 90.0);
+
+        let arid = BiomeIndexConfig {
+            moisture: 0.25,
+            ..cfg
+        };
+        let (m_arid, _) = mask_biome_index(&valley, arid);
+        assert!(
+            m_val.values[16 * 33 + 16] > m_arid.values[16 * 33 + 16] + 0.15,
+            "humid climate should exceed arid fertility: humid={}, arid={}",
+            m_val.values[16 * 33 + 16],
+            m_arid.values[16 * 33 + 16]
+        );
+    }
+
+    #[test]
+    fn biome_index_zero_underwater_and_sediment_boosts_fertility() {
+        let scale = WorldScale {
+            world_size_m: 1280.0,
+            max_elevation_m: 2500.0,
+            sea_level_m: 0.0,
+            tileable: false,
+        };
+        let cfg = BiomeIndexConfig {
+            treeline_m: 2000.0,
+            max_slope_deg: 42.0,
+            moisture: 1.0,
+            sediment_weight: 0.35,
+        };
+
+        // Underwater ocean & deep lake must yield exact 0.0 fertility
+        let mut wet = HeightField::new(33, 33, scale);
+        wet.bedrock.fill(-20.0);
+        let f_ocean = compute_biome_index(&wet, cfg);
+        assert_eq!(f_ocean.mean_fertility, 0.0);
+        assert!((f_ocean.barren_pct - 100.0).abs() < 1e-4);
+
+        let mut lake_hf = HeightField::new(33, 33, scale);
+        lake_hf.bedrock.fill(300.0);
+        lake_hf.lake.fill(5.0);
+        let f_lake = compute_biome_index(&lake_hf, cfg);
+        assert_eq!(f_lake.mean_fertility, 0.0);
+
+        // Thick alluvial soil/sediment boosts fertility over bare bedrock at same elevation
+        let mut bare = HeightField::new(33, 33, scale);
+        bare.bedrock.fill(350.0);
+        let mut fertile = bare.clone();
+        fertile.sediment.fill(4.5);
+        let f_bare = compute_biome_index(&bare, cfg);
+        let f_fert = compute_biome_index(&fertile, cfg);
+        assert!(
+            f_fert.mean_fertility > f_bare.mean_fertility + 0.10,
+            "alluvial sediment should raise fertility: fertile={:.3}, bare={:.3}",
+            f_fert.mean_fertility,
+            f_bare.mean_fertility
+        );
     }
 }

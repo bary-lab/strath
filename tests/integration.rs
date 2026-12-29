@@ -1287,8 +1287,8 @@ world res=64 size=2048 max_h=1600 sea=0 seed=60
     for px in rgba.chunks_exact(4) {
         let sum = px[0] as u16 + px[1] as u16 + px[2] as u16 + px[3] as u16;
         assert_eq!(sum, 255, "every splatmap pixel must sum strictly to 255");
-        for c in 0..4 {
-            max_ch[c] = max_ch[c].max(px[c]);
+        for (mc, &pv) in max_ch.iter_mut().zip(px) {
+            *mc = (*mc).max(pv);
         }
     }
     // All 4 ecological layers must actively contribute on the ridged alpine world
@@ -1426,9 +1426,9 @@ world res=64 size=2048 max_h=1000 sea=0 seed=61
     let pkg = strath::dsl::execute_pipeline(&pipe, strath::gpu::ComputeBackend::Cpu, None).unwrap();
     let ins = pkg.insolation.expect("insolation field must be populated");
     assert!(ins.mean_kwh > 0.5 && ins.max_kwh > ins.mean_kwh);
-    for i in 0..src.len() {
+    for (i, &b) in src.bedrock.iter().enumerate() {
         assert!(
-            (pkg.field.elevation_idx(i) - src.bedrock[i]).abs() < 0.05,
+            (pkg.field.elevation_idx(i) - b).abs() < 0.05,
             "import_png DSL roundtrip exceeded 0.05m"
         );
     }
@@ -2558,8 +2558,8 @@ fn v3523_72_ops_multi_viewshed_and_geotiff_import_closed_loop_cli() {
     let pkg = strath::dsl::execute_pipeline(&pipe, strath::gpu::ComputeBackend::Cpu, Some(64)).unwrap();
     assert!((pkg.field.scale.world_size_m - 1575.0).abs() < 1e-3);
     let mut max_err = 0.0f32;
-    for i in 0..src_hf.len() {
-        max_err = max_err.max((src_hf.bedrock[i] - pkg.field.bedrock[i]).abs());
+    for (&sb, &pb) in src_hf.bedrock.iter().zip(&pkg.field.bedrock) {
+        max_err = max_err.max((sb - pb).abs());
     }
     assert!(max_err < 1e-4, "CLI GeoTIFF closed-loop max error {max_err:.6}m >= 1e-4m");
     let mv = pkg.multi_viewshed.as_ref().expect("multi_viewshed must be populated");
@@ -3351,7 +3351,7 @@ fn v3533_97_ops_moraine_salt_flat_scree_snowline_and_fmt_cli() {
         .get("dsl_ops")
         .and_then(|v| v.as_array())
         .expect("dsl_ops must be a JSON array");
-    assert_eq!(ops.len(), 97, "strath v3.5.33 must expose exact 97 DSL operators");
+    assert!(ops.len() >= 97, "strath v3.5.33 must expose >= 97 DSL operators");
     for expected in ["moraine", "salt_flat", "scree", "mask_snowline"] {
         assert!(
             ops.iter().any(|o| o.as_str() == Some(expected)),
@@ -3436,6 +3436,144 @@ fn v3533_97_ops_moraine_salt_flat_scree_snowline_and_fmt_cli() {
         String::from_utf8_lossy(&build.stderr)
     );
     assert!(out_dir.join("masks/snow_mask.png").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v3534_100_ops_milestone_canyon_slot_estuary_biome_index_and_ir_cli() {
+    let bin = env!("CARGO_BIN_EXE_strath");
+    let dir = std::env::temp_dir().join("strath_integration_v3534_100_ops_ir");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Historic milestone: MCP `strath_list` MUST advertise exact 100 DSL operators!
+    let mut srv = strath::mcp::McpServer::new();
+    let list_resp = srv
+        .handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"strath_list","arguments":{}}}"#)
+        .unwrap();
+    let outer = parse_json(&list_resp).unwrap();
+    let text = outer
+        .get("result")
+        .and_then(|r| r.get("content"))
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|x| x.get("text"))
+        .and_then(|t| t.as_str())
+        .unwrap();
+    let inner = parse_json(text).unwrap();
+    let ops = inner
+        .get("dsl_ops")
+        .and_then(|v| v.as_array())
+        .expect("dsl_ops must be a JSON array");
+    assert_eq!(ops.len(), 100, "strath v3.5.34 must expose EXACT 100 DSL operators!");
+    for expected in ["canyon_slot", "estuary", "mask_biome_index"] {
+        assert!(
+            ops.iter().any(|o| o.as_str() == Some(expected)),
+            "missing DSL operator `{expected}`"
+        );
+    }
+
+    // 2. Write a 100-op pipeline combining canyon_slot, estuary & mask_biome_index
+    let dsl_path = dir.join("world_100ops.strath");
+    let dsl = "\
+world res=64 size=2048 max_h=2400 sea=0 seed=100
+| fbm freq=1.2 oct=4 amp=900 mode=replace
+| normalize min=40 max=1200
+| canyon_slot x=0.35 y=0.5 azimuth=0 length=1200 width=95 depth=240 meander=55 freq=1.5 strata=5 seed=100
+| estuary x=0.75 y=0.5 azimuth=90 length=950 head_width=70 mouth_width=460 depth=22 tidal_flat=3.5 sea_level=0 seed=100
+| mask_biome_index treeline=1600 max_slope=42 moisture=1.15 sediment_weight=0.25 out=biome_mask
+| hydro fill_lakes=false carve=0
+| biome theme=canyon
+";
+    std::fs::write(&dsl_path, dsl).unwrap();
+
+    // 3. CLI `strath ir`: auto-detect .strath -> .json, then .json -> .strath, plus stdout & flag conflict error
+    let ir_path = dir.join("world_100ops.ir.json");
+    let rt_dsl_path = dir.join("world_100ops.roundtrip.strath");
+
+    let to_ir = Command::new(bin)
+        .args(["ir", dsl_path.to_str().unwrap(), "--out", ir_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        to_ir.status.success(),
+        "strath ir (DSL -> JSON) failed: {}",
+        String::from_utf8_lossy(&to_ir.stderr)
+    );
+    let ir_text = std::fs::read_to_string(&ir_path).unwrap();
+    let ir_val = parse_json(&ir_text).expect("IR output must be valid RFC 8259 JSON");
+    assert_eq!(ir_val.get("ir_version").and_then(|v| v.as_f64()), Some(1.0));
+    assert_eq!(
+        ir_val.get("stages").and_then(|v| v.as_array()).map(<[_]>::len),
+        Some(8)
+    );
+
+    let to_dsl = Command::new(bin)
+        .args(["ir", ir_path.to_str().unwrap(), "--out", rt_dsl_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        to_dsl.status.success(),
+        "strath ir (JSON -> DSL) failed: {}",
+        String::from_utf8_lossy(&to_dsl.stderr)
+    );
+    let rt_dsl = std::fs::read_to_string(&rt_dsl_path).unwrap();
+
+    // Verify stdout mode with explicit --to-json matches file output
+    let to_ir_stdout = Command::new(bin)
+        .args(["ir", dsl_path.to_str().unwrap(), "--to-json"])
+        .output()
+        .unwrap();
+    assert!(to_ir_stdout.status.success());
+    assert_eq!(String::from_utf8_lossy(&to_ir_stdout.stdout), ir_text);
+
+    // Reject conflicting flags cleanly
+    let bad_flags = Command::new(bin)
+        .args(["ir", dsl_path.to_str().unwrap(), "--to-json", "--to-dsl"])
+        .output()
+        .unwrap();
+    assert!(!bad_flags.status.success());
+
+    // Reject malformed JSON cleanly with non-zero exit (zero panic)
+    let bad_json_path = dir.join("broken.json");
+    std::fs::write(&bad_json_path, r#"{"ir_version":1,"stages":"not-an-array"}"#).unwrap();
+    let bad_ir = Command::new(bin)
+        .args(["ir", bad_json_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!bad_ir.status.success());
+
+    // 4. Verify exact bit-identical terrain heightfields before & after CLI IR roundtrip
+    let p_orig = strath::dsl::parse_dsl(dsl).unwrap();
+    let p_rt = strath::dsl::parse_dsl(&rt_dsl).unwrap();
+    let r_orig = strath::dsl::execute_pipeline(&p_orig, strath::gpu::ComputeBackend::Cpu, Some(64)).unwrap();
+    let r_rt = strath::dsl::execute_pipeline(&p_rt, strath::gpu::ComputeBackend::Cpu, Some(64)).unwrap();
+    assert_eq!(r_orig.field.bedrock, r_rt.field.bedrock);
+    assert_eq!(r_orig.field.sediment, r_rt.field.sediment);
+
+    // 5. Build roundtripped 100-op pipeline and verify biome_mask export
+    let out_dir = dir.join("out");
+    let build = Command::new(bin)
+        .args([
+            "build",
+            "--dsl",
+            rt_dsl_path.to_str().unwrap(),
+            "--res",
+            "64",
+            "--cpu",
+            "--export-masks",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "v3.5.34 build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    assert!(out_dir.join("masks/biome_mask.png").exists());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

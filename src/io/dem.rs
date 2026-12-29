@@ -1098,9 +1098,14 @@ NODATA_value -9999
 
         let mut max_err_r16 = 0.0f32;
         let mut max_err_png = 0.0f32;
-        for i in 0..src_hf.len() {
-            max_err_r16 = max_err_r16.max((src_hf.bedrock[i] - dst_r16.bedrock[i]).abs());
-            max_err_png = max_err_png.max((src_hf.bedrock[i] - dst_png.bedrock[i]).abs());
+        for ((&sb, &rb), &pb) in src_hf
+            .bedrock
+            .iter()
+            .zip(&dst_r16.bedrock)
+            .zip(&dst_png.bedrock)
+        {
+            max_err_r16 = max_err_r16.max((sb - rb).abs());
+            max_err_png = max_err_png.max((sb - pb).abs());
         }
         assert!(
             max_err_r16 < 0.05,
@@ -1172,8 +1177,8 @@ NODATA_value -9999
             dst.scale.world_size_m
         );
         let mut max_err = 0.0f32;
-        for i in 0..src.len() {
-            max_err = max_err.max((src.bedrock[i] - dst.bedrock[i]).abs());
+        for (&sb, &db) in src.bedrock.iter().zip(&dst.bedrock) {
+            max_err = max_err.max((sb - db).abs());
         }
         assert!(
             max_err < 1e-4,

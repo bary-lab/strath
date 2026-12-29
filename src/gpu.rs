@@ -1701,12 +1701,20 @@ fn coastal_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     fn unpack_state(hf: &mut HeightField, sa: &[[f32; 4]], sb: &[[f32; 4]]) {
-        for i in 0..hf.len() {
-            hf.bedrock[i] = sa[i][0];
-            hf.sediment[i] = sa[i][1].max(0.0);
-            hf.wear[i] = sb[i][1].max(0.0);
-            hf.deposition[i] = sb[i][2].max(0.0);
-            hf.water[i] = sb[i][3].max(0.0);
+        for (((((bv, sv), wv), dv), wtv), (a, b)) in hf
+            .bedrock
+            .iter_mut()
+            .zip(&mut hf.sediment)
+            .zip(&mut hf.wear)
+            .zip(&mut hf.deposition)
+            .zip(&mut hf.water)
+            .zip(sa.iter().zip(sb.iter()))
+        {
+            *bv = a[0];
+            *sv = a[1].max(0.0);
+            *wv = b[1].max(0.0);
+            *dv = b[2].max(0.0);
+            *wtv = b[3].max(0.0);
         }
     }
 
